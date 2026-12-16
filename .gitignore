@@ -1,0 +1,21 @@
+# build output
+node_modules/
+dist/
+target/
+app/src-tauri/resources/engine/
+app/src-tauri/gen/
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+# secrets and local data: never commit
+.env
+.env.*
+*.key
+*.pem
+*.sqlite*
+# local tools
+.superpowers/
+.claude/
+.DS_Store
