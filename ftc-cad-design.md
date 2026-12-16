@@ -2,15 +2,15 @@
 
 Working name: **FTC CAD**. Date: 2026-12-15. Status: approved by Vlad on 2026-12-16.
 
-How to read the labels: **[Vlad]** = Vlad said it. **[Call]** = chosen for him, he can change it. **[Notes]** = from his own project notes.
+How to read the labels: **[Vlad]** = Vlad said it. **[Call]** = chosen for Vlad, who can change it. **[Notes]** = from Vlad's own project notes.
 
 ## 1. What it is and why
 
-A Windows CAD app for designing FTC robots and their subsystems (claw, arm, intake, slide mount, turret) with an AI assistant. Vlad types what he wants, the model changes in 3D, and he exports files to build from.
+A Windows CAD app for designing FTC robots and their subsystems (claw, arm, intake, slide mount, turret) with an AI assistant. Vlad types a request, the model changes in 3D, and Vlad exports files to build from.
 
 - **One user, several laptops, each on a different thing.** [Vlad]
 - **The AI command line tools don't run on the laptop.** Claude Code and Codex run on a Jetson (8 GB RAM) that Vlad has logged in. The app talks to the Jetson over an API. [Vlad]
-- **He picks the AI model**, and each one shows its current CAD rank as a number. [Vlad]
+- **Vlad picks the AI model**, and each one shows its current CAD rank as a number. [Vlad]
 - **Nice to look at and use, and fine on decent, not crazy, hardware.** [Vlad]
 
 ## 2. Goals, non-goals, failures
@@ -31,7 +31,7 @@ A Windows CAD app for designing FTC robots and their subsystems (claw, arm, inta
 
 ## 3. Constraints
 
-- **Jetson:** 8 GB RAM, assumed to be an Orin Nano on a current system image (Ubuntu 20.04 or newer, which Claude Code requires). [Call] It must not do heavy geometry. In Vlad's notes, one full robot export took 15 to 20 minutes and CAD jobs overheated his server. [Notes]
+- **Jetson:** 8 GB RAM, assumed to be an Orin Nano on a current system image (Ubuntu 20.04 or newer, which Claude Code requires). [Call] It must not do heavy geometry. In Vlad's notes, one full robot export took 15 to 20 minutes and CAD jobs overheated the server. [Notes]
 - **Laptops:** target is Windows 11, Intel or AMD chip, 16 GB RAM, built-in graphics, and Vlad is allowed to install software on them. [Call] The CAD engine has no package for Windows on ARM (Snapdragon).
 - **Logins:** Anthropic's published rules don't allow routing other people's requests through one person's Claude plan. They don't directly cover an app only its owner uses. OpenAI's terms forbid sharing an account and don't mention this setup; its Codex docs recommend API keys for automated jobs such as CI. So this stays single-user. If teammates join, they need their own logins or API keys.
 - **If Codex can't be used** (rules, or it can't be locked down), the app runs with Claude only. Paid API keys are never switched on without asking Vlad. [Call]
@@ -44,11 +44,11 @@ A Windows CAD app for designing FTC robots and their subsystems (claw, arm, inta
 |---|---|---|
 | **A. Own app, CAD on the laptop** (picked by Vlad) | Laptop does geometry and drawing; Jetson runs the AI and stores projects | Bigger install, but fast, and works with the Jetson off |
 | B. Everything on the Jetson | Laptop is a thin window | Tiny install, but all laptops share 8 GB and nothing works offline |
-| C. AI helper for Onshape | Build only the assistant | Least work, but not his own app; his notes also record yearly API caps and a failed robot upload |
+| C. AI helper for Onshape | Build only the assistant | Least work, but not Vlad's own app; the notes also record yearly API caps and a failed robot upload |
 
-**CAD engine: build123d, not CadQuery or OpenSCAD.** [Call] Vlad was told CadQuery when he picked A; this is a change.
+**CAD engine: build123d, not CadQuery or OpenSCAD.** [Call] Vlad was told CadQuery when picking A; this is a change.
 - OpenSCAD can't open or save STEP, which is what FTC parts come in.
-- build123d and CadQuery share the same geometry engine. Vlad's own December research picked build123d, and his existing robot tools use it. [Notes]
+- build123d and CadQuery share the same geometry engine. Vlad's own December research picked build123d, and Vlad's existing robot tools use it. [Notes]
 - build123d 0.14.0's engine has ready-made packages for both Windows and the Jetson's chip (checked on PyPI, 2026-12-15).
 
 ## 5. How it fits together
@@ -73,7 +73,7 @@ A Windows CAD app for designing FTC robots and their subsystems (claw, arm, inta
 ```
 
 **What happens when Vlad types "make the hole 5 mm wider":**
-1. The app sends the message, the current design code and whatever he has clicked on to the Jetson.
+1. The app sends the message, the current design code and whatever is selected to the Jetson.
 2. The Jetson starts the chosen model's CLI. The CLI gets only our CAD tools.
 3. The AI edits the code. To test it, it calls a tool; the Jetson passes that call back to **the laptop that asked**, which runs the code, measures it and takes pictures.
 4. The AI sees the real result (errors, sizes, pictures), fixes problems and finishes.
@@ -140,7 +140,7 @@ So the laptop does all geometry and the Jetson stays light.
 - **API server** [Call]: Python (FastAPI), WebSocket for live progress, SQLite plus a project folder on disk, started automatically at boot.
 - **Network:** listens only on the Tailscale private network Vlad already uses. Never on the public internet.
 - **Pairing:** each laptop is added once with a short code shown on the Jetson. Each gets its own key, which can be removed.
-- **AI logins:** Vlad logs in to both CLIs on the Jetson himself. The app never sees or stores those passwords or tokens.
+- **AI logins:** Vlad logs in to both CLIs on the Jetson in person. The app never sees or stores those passwords or tokens.
 - **Jobs:** two AI jobs at a time, the rest wait in a visible queue. [Call] Measure memory in stage 1 and adjust. Every job has a Stop button.
 - **Laptop drops mid-job:** the AI keeps thinking until it needs the laptop, then waits up to 30 minutes. After that the job stops, and the unfinished change is saved as a draft. The last good version is untouched.
 - **Projects:** every kept change is a numbered version that can be restored. One laptop edits a project at a time; a second one opens it read-only with a "Take over" button. If two laptops still end up with different versions, both are kept and Vlad picks.
@@ -183,12 +183,12 @@ The Jetson checks for new versions daily. A new version replaces the old one in 
 - **Not used for the rank:** CADGenBench. Its feed is live, but entries mix models with many different toolkits under free-form names, so it can't be turned into a model list reliably.
 - **Only models that work:** the server tests each model on Vlad's logins and greys out ones that fail.
 - **No silent swaps:** if a model is out of limit or fails, the app stops and asks. This is Vlad's standing rule. [Notes]
-- **"My FTC test"** (stage 3): 10 fixed FTC parts run through this app to rank models on Vlad's own kind of work. It is also how a brand-new model gets a number: the app offers "Test it now" when one appears. It uses plan limits, so it runs only when he presses the button. These scores show as a separate "My rank", never mixed with the public one.
+- **"My FTC test"** (stage 3): 10 fixed FTC parts run through this app to rank models on Vlad's own kind of work. It is also how a brand-new model gets a number: the app offers "Test it now" when one appears. It uses plan limits, so it runs only when Vlad presses the button. These scores show as a separate "My rank", never mixed with the public one.
 
 ## 9. FTC parts and checks
 
 **Vendor parts**
-- **Search covers parts already in the library.** It starts with the 93 parts Vlad has on `vlad-desktop` (copied, with his OK) and grows as he adds more. There is no search of the whole goBILDA catalogue, because their site blocks automated search. [Notes]
+- **Search covers parts already in the library.** It starts with the 93 parts Vlad has on `vlad-desktop` (copied, with Vlad's OK) and grows as more are added. There is no search of the whole goBILDA catalogue, because their site blocks automated search. [Notes]
 - **Adding a part:** paste a goBILDA or REV part number or product link. The Jetson downloads the official STEP once, records its fingerprint and source, and shares it with all laptops. Other brands by importing the file.
 - **Vendor parts must be loaded from real files.** The AI's tools give it real hole positions and sizes, and it is told to say so when a part is missing. Anything named like a vendor part but not loaded from a file is flagged in red. The app can't stop the AI typing a wrong number in its own printed parts, which is why the checks exist. An earlier robot failed because about 100 part sizes were estimates. [Notes]
 

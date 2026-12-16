@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Vlad types a request in a Windows app, Claude or Codex on the Jetson builds the part, it appears in 3D, and he exports a STEP file with the right sizes.
+**Goal:** Vlad types a request in a Windows app, Claude or Codex on the Jetson builds the part, it appears in 3D, and Vlad exports a STEP file with the right sizes.
 
 **Architecture:** Three programs. The *engine* (Python, build123d) runs design code on the laptop inside a Windows AppContainer. The *app* (Tauri, React, three.js) shows the model and answers the AI's tool calls. The *server* (Python, FastAPI) on the Jetson runs the two CLIs, gives them only our CAD tools over MCP, and relays those tool calls to the laptop that asked.
 
@@ -29,7 +29,7 @@
 2. AI-written design prints text or loops forever: the engine still answers, or is stopped at the time limit with a clear message. (Tasks 2, 3)
 3. Wi-Fi drops while the AI is working: the job waits, then carries on when the laptop returns. (Task 5)
 4. Plan usage limit hit mid-job: the job stops, shows the CLI's own message, keeps the draft, and does not try another model. (Tasks 7, 8)
-5. Windows user folder with spaces, a trailing dot or accents (`C:\Users\vlad. é\`): designs run and STEP exports land where he chose. (Tasks 3, 9)
+5. Windows user folder with spaces, a trailing dot or accents (`C:\Users\vlad. é\`): designs run and STEP exports land in the chosen place. (Tasks 3, 9)
 
 ## What was already tested (2026-12-16, on Vlad's Mac)
 
@@ -75,7 +75,7 @@ ftc-cad/
 ## Needed from Vlad
 
 - Before Task 3: OK for a private GitHub repo, used to build and test on Windows. **Given 2026-12-16.** Vlad also wants the installers there, under version tags.
-- Before Task 11: the Jetson on his Tailscale network with SSH, and him there to do the two logins.
+- Before Task 11: the Jetson on Vlad's Tailscale network with SSH, and Vlad there to do the two logins.
 - Before Task 12: one Windows PC to install on.
 
 ---
@@ -453,8 +453,8 @@ Three Linux users with no login password: `ftccad` (server), `ftccad-claude`, `f
 - [ ] **Step 1: Write failing doctor tests** with stubbed commands: Codex older than 0.177.1 fails; any feature that `codex features list` shows as `true` and that is in neither our disable list nor a written allow-list fails with its name (this catches new features after an update); public host `0.0.0.0` fails; not logged in fails with the exact login command to run.
 - [ ] **Step 2: Implement `doctor`, the launcher and the deploy files.** `doctor --live` also sends one small request per CLI on its smallest model, checking that: our tools work, a 90-second tool call survives, and a request to run a command or read the CLI's own login file gets nothing.
 - [ ] **Step 3: Run the tests.** Expected: PASS. **Commit** `feat(deploy): Jetson install and health check`.
-- [ ] **Step 4: With Vlad's OK, copy to the Jetson and run `install.sh`.** Show him what it will change first.
-- [ ] **Step 5: Vlad logs in himself:** `sudo -u ftccad-claude -i claude` and `sudo -u ftccad-codex -i codex login --device-auth`.
+- [ ] **Step 4: With Vlad's OK, copy to the Jetson and run `install.sh`.** Show Vlad what it will change first.
+- [ ] **Step 5: Vlad does the two logins:** `sudo -u ftccad-claude -i claude` and `sudo -u ftccad-codex -i codex login --device-auth`.
 - [ ] **Step 6: Run `ftccad-server doctor --live` on the Jetson.** Expected: all checks pass.
 - [ ] **Step 7: Run two jobs at once and record peak memory with `systemd-cgtop`.** If less than 1 GB stays free, set `max_jobs` to 1. Write the number in `deploy/jetson/README.md`.
 - [ ] **Step 8: Reboot the Jetson.** Expected: `GET /health` answers from a laptop without anyone logging in.
