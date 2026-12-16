@@ -6,6 +6,7 @@ app/src-tauri/resources/engine/
 app/src-tauri/gen/
 # Python
 .venv/
+build/
 __pycache__/
 *.egg-info/
 .pytest_cache/

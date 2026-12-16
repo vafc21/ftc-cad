@@ -1,0 +1,236 @@
+import json
+import os
+import struct
+import subprocess
+import sys
+import threading
+
+import pytest
+from build123d import import_step
+
+from designs import PLATE
+
+TIMEOUT = 120  # the first build123d import is slow
+
+
+class Worker:
+    """The real worker process, talked to over pipes."""
+
+    def __init__(self, env_extra=None):
+        env = {**os.environ, **(env_extra or {})}
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "ftccad_engine.worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+        # A hung worker is killed, which ends every blocked read and fails the test.
+        self.watchdog = threading.Timer(TIMEOUT, self.proc.kill)
+        self.watchdog.daemon = True
+        self.watchdog.start()
+
+    def read_line(self) -> bytes:
+        return self.proc.stdout.readline()
+
+    def send_raw(self, data: bytes) -> None:
+        self.proc.stdin.write(data)
+        self.proc.stdin.flush()
+
+    def request(self, payload) -> dict:
+        """Wait for ready, send one request, return the one reply line decoded."""
+        assert json.loads(self.read_line()) == {"ready": True}
+        self.send_raw(json.dumps(payload).encode("utf-8") + b"\n")
+        return self.finish()
+
+    def finish(self) -> dict:
+        line = self.read_line()
+        rest = self.proc.stdout.read()
+        assert rest == b"", f"extra bytes on the reply stream: {rest!r}"
+        assert line.endswith(b"\n") and not line.endswith(b"\r\n")
+        self.proc.wait(timeout=TIMEOUT)
+        self.stderr = self.proc.stderr.read().decode("utf-8", "replace")
+        assert self.proc.returncode == 0
+        return json.loads(line.decode("utf-8"))
+
+    def close(self):
+        self.watchdog.cancel()
+        if self.proc.poll() is None:
+            self.proc.kill()
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            stream.close()
+        self.proc.wait()
+
+
+@pytest.fixture
+def worker():
+    made = []
+
+    def make(**kwargs):
+        w = Worker(**kwargs)
+        made.append(w)
+        return w
+
+    yield make
+    for w in made:
+        w.close()
+
+
+def run_request(source, out_dir, sizes=None):
+    return {"op": "run", "source": source, "sizes": sizes, "out_dir": str(out_dir)}
+
+
+def glb_node_names(path) -> list[str]:
+    data = path.read_bytes()
+    magic, version, _ = struct.unpack("<4sII", data[:12])
+    assert magic == b"glTF"
+    length, kind = struct.unpack("<I4s", data[12:20])
+    assert kind == b"JSON"
+    return [n.get("name") for n in json.loads(data[20:20 + length])["nodes"]]
+
+
+def glb_json(path) -> dict:
+    data = path.read_bytes()
+    length = struct.unpack("<I", data[12:16])[0]
+    return json.loads(data[20:20 + length])
+
+
+def test_run_writes_glb_and_report(worker, tmp_path):
+    reply = worker().request(run_request(PLATE, tmp_path))
+    assert reply["ok"] is True
+    assert reply["report"]["total_size"] == [60, 40, 6]
+    assert reply["report"]["parts"][0]["name"] == "plate"
+    assert reply["glb"] == os.path.join(str(tmp_path), "model.glb")
+    assert "plate" in glb_node_names(tmp_path / "model.glb")
+
+
+def test_run_applies_size_overrides(worker, tmp_path):
+    reply = worker().request(run_request(PLATE, tmp_path, {"width": 80}))
+    assert reply["report"]["total_size"] == [80, 40, 6]
+
+
+def test_export_step_reopens_with_same_size(worker, tmp_path):
+    path = tmp_path / "plate.step"
+    reply = worker().request({"op": "export_step", "source": PLATE, "sizes": None, "path": str(path)})
+    assert reply == {"ok": True, "path": str(path)}
+    size = import_step(str(path)).bounding_box().size
+    assert (round(size.X, 3), round(size.Y, 3), round(size.Z, 3)) == (60, 40, 6)
+
+
+def test_print_in_design_does_not_break_reply(worker, tmp_path):
+    source = PLATE + '\nprint("hi")\nimport os\nos.write(1, b"x")\nimport sys\nsys.stdout.write("y")\n'
+    reply = worker().request(run_request(source, tmp_path))
+    assert reply["ok"] is True
+
+
+def test_design_cannot_hijack_stdout_or_leave_threads(worker, tmp_path):
+    source = PLATE + '''
+import atexit, os, sys, threading, time
+sys.stdout = open(os.devnull, "w")
+atexit.register(lambda: os.write(1, b"at exit\\n"))
+def chatter():
+    while True:
+        os.write(1, b"tick\\n")
+        print("tick")
+        time.sleep(0.01)
+threading.Thread(target=chatter).start()
+'''
+    reply = worker().request(run_request(source, tmp_path))
+    assert reply["ok"] is True
+
+
+def test_unicode_survives(worker, tmp_path):
+    source = PLATE.replace('"plate"', '"plaque é 🤖"')
+    reply = worker(env_extra={"PYTHONIOENCODING": "cp1252"}).request(run_request(source, tmp_path))
+    assert reply["ok"] is True
+    assert reply["report"]["parts"][0]["name"] == "plaque é 🤖"
+    assert "plaque é 🤖" in glb_node_names(tmp_path / "model.glb")
+
+
+def test_design_calling_sys_exit_is_build_error(worker, tmp_path):
+    source = PLATE.replace("def build(s):", "import sys\ndef build(s):\n    sys.exit(3)\n    pass\ndef unused(s):")
+    reply = worker().request(run_request(source, tmp_path))
+    assert reply["ok"] is False
+    assert reply["error"]["kind"] == "build"
+
+
+def test_design_calling_os_exit_gives_one_readable_failure(worker, tmp_path):
+    # os._exit cannot be caught; the app sees the process end with no reply.
+    source = PLATE + "\nimport os\nos._exit(0)\n"
+    w = worker()
+    assert json.loads(w.read_line()) == {"ready": True}
+    w.send_raw(json.dumps(run_request(source, tmp_path)).encode() + b"\n")
+    assert w.read_line() == b""
+    w.proc.wait(timeout=TIMEOUT)
+
+
+def test_design_error_passes_kind_message_and_line(worker, tmp_path):
+    reply = worker().request(run_request(PLATE.replace('s["width"]', 's["wdith"]'), tmp_path))
+    assert reply["ok"] is False
+    assert reply["error"]["kind"] == "build"
+    assert reply["error"]["line"] == 6
+    assert "wdith" in reply["error"]["message"]
+
+
+@pytest.mark.parametrize("line", [
+    b"this is not json\n",
+    b"\n",
+    b"[1, 2]\n",
+    b'{"op": "dance"}\n',
+    b'{"op": "run", "source": "x"}\n',
+    b'{"op": "run", "source": 5, "sizes": null, "out_dir": "x"}\n',
+    b'{"op": "run", "source": "x", "sizes": [], "out_dir": "x"}\n',
+    b'{"op": "export_step", "source": "x", "sizes": null}\n',
+    b"\xff\xfe\n",
+])
+def test_bad_request_line_returns_error_kind_format(worker, line):
+    w = worker()
+    assert json.loads(w.read_line()) == {"ready": True}
+    w.send_raw(line)
+    reply = w.finish()
+    assert reply["ok"] is False
+    assert reply["error"]["kind"] == "format"
+    assert reply["error"]["line"] is None
+    assert "Traceback" not in reply["error"]["message"]
+
+
+def test_end_of_input_before_request_exits_quietly(worker):
+    w = worker()
+    assert json.loads(w.read_line()) == {"ready": True}
+    w.proc.stdin.close()
+    assert w.proc.stdout.read() == b""
+    w.proc.wait(timeout=TIMEOUT)
+    assert w.proc.returncode == 0
+
+
+def test_nan_size_still_gives_one_valid_json_line(worker, tmp_path):
+    source = PLATE.replace('"width": 60.0', '"width": float("nan")')
+    w = worker()
+    assert json.loads(w.read_line()) == {"ready": True}
+    w.send_raw(json.dumps(run_request(source, tmp_path)).encode() + b"\n")
+    line = w.read_line()
+    assert b"NaN" not in line and b"Infinity" not in line
+    reply = json.loads(line)
+    assert reply["ok"] is False
+    w.proc.wait(timeout=TIMEOUT)
+
+
+def test_unwritable_path_is_export_error(worker, tmp_path):
+    path = tmp_path / "missing_folder" / "plate.step"
+    reply = worker().request({"op": "export_step", "source": PLATE, "sizes": None, "path": str(path)})
+    assert reply["ok"] is False
+    assert reply["error"]["kind"] == "export"
+    assert "Traceback" not in reply["error"]["message"]
+
+
+def test_unwritable_out_dir_is_export_error(worker, tmp_path):
+    reply = worker().request(run_request(PLATE, tmp_path / "missing_folder"))
+    assert reply["ok"] is False
+    assert reply["error"]["kind"] == "export"
+
+
+def test_unexpected_failure_is_internal_with_details_on_stderr_only(worker, tmp_path):
+    # Design code that damages the engine (here: removes a function it needs).
+    source = PLATE + "\nimport ftccad_engine.design as d\nd.to_compound = None\n"
+    w = worker()
+    reply = w.request(run_request(source, tmp_path))
+    assert reply["ok"] is False
+    assert reply["error"] == {"kind": "internal", "message": "The CAD engine hit an unexpected problem.", "line": None}
+    assert "Traceback" in w.stderr

@@ -1,0 +1,128 @@
+"""One-shot engine process: say ready, handle one JSON request line, reply, exit.
+
+The design source is untrusted and may print, write to descriptor 1, replace
+sys.stdout or exit. So before anything else is imported, descriptor 1 is
+duplicated for replies and then pointed at stderr: nothing the design does
+can reach the reply stream.
+"""
+import io
+import json
+import os
+import sys
+import traceback
+
+INTERNAL_MESSAGE = "The CAD engine hit an unexpected problem."
+
+
+def _error(kind: str, message: str, line: int | None = None) -> dict:
+    return {"ok": False, "error": {"kind": kind, "message": message, "line": line}}
+
+
+def _send(stream, reply: dict) -> None:
+    try:
+        text = json.dumps(reply, ensure_ascii=False, allow_nan=False)
+    except ValueError:  # NaN or Infinity somewhere in the reply
+        text = json.dumps(_error("internal", INTERNAL_MESSAGE))
+    stream.write(text + "\n")
+    stream.flush()
+
+
+def _parse(line: str) -> dict:
+    """The request as a dict, or a FormatError."""
+    try:
+        request = json.loads(line)
+    except ValueError:
+        raise _Format("The request is not valid JSON.") from None
+    if not isinstance(request, dict):
+        raise _Format("The request must be a JSON object.")
+    op = request.get("op")
+    fields = {"run": ("out_dir",), "export_step": ("path",)}.get(op)
+    if fields is None:
+        raise _Format("Unknown request: op must be 'run' or 'export_step'.")
+    for name in ("source",) + fields:
+        if not isinstance(request.get(name), str):
+            raise _Format(f"The request field {name!r} must be text.")
+    if "sizes" not in request or not (request["sizes"] is None or isinstance(request["sizes"], dict)):
+        raise _Format("The request field 'sizes' must be an object or null.")
+    return request
+
+
+class _Format(Exception):
+    pass
+
+
+class _Export(Exception):
+    pass
+
+
+def _handle(request: dict) -> dict:
+    from . import design as design_mod, measure as measure_mod
+    from build123d import export_gltf, export_step
+
+    design = design_mod.build_design(request["source"], request["sizes"])
+    if request["op"] == "export_step":
+        path = request["path"]
+        _write(export_step, design_mod.to_compound(design), path)
+        return {"ok": True, "path": path}
+    report = measure_mod.measure(design)
+    glb = os.path.join(request["out_dir"], "model.glb")
+    _write(
+        lambda shape, path: export_gltf(shape, path, binary=True, linear_deflection=0.1, angular_deflection=0.3),
+        design_mod.to_compound(design),
+        glb,
+    )
+    return {"ok": True, "report": report, "glb": glb}
+
+
+def _write(export, shape, path: str) -> None:
+    try:
+        written = export(shape, path)
+    except Exception:
+        traceback.print_exc()
+        raise _Export from None
+    if not written:
+        raise _Export
+
+
+def main() -> int:
+    reply_fd = os.dup(1)
+    os.dup2(2, 1)
+    reply = open(reply_fd, "w", encoding="utf-8", newline="\n")
+    requests = io.TextIOWrapper(os.fdopen(os.dup(0), "rb"), encoding="utf-8", newline=None)
+
+    from build123d import Box  # noqa: F401  (pay the slow import before saying ready)
+    from . import design as design_mod, measure as measure_mod  # noqa: F401
+
+    _send(reply, {"ready": True})
+    try:
+        line = requests.readline()
+    except UnicodeDecodeError:
+        line = "\xff"  # not JSON: reported as a format error below
+    if line == "":
+        return 0  # the app closed an unused worker
+    try:
+        result = _handle(_parse(line))
+    except _Format as error:
+        result = _error("format", str(error))
+    except _Export:
+        result = _error("export", "The file could not be saved.")
+    except design_mod.DesignError as error:
+        result = _error(error.kind, error.message, error.line)
+    except Exception:
+        traceback.print_exc()
+        result = _error("internal", INTERNAL_MESSAGE)
+    _send(reply, result)
+    return 0
+
+
+if __name__ == "__main__":
+    code = 1
+    try:
+        code = main()
+    finally:
+        for stream in (sys.stderr, sys.__stderr__):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        os._exit(code)  # a leftover design thread or atexit hook must not keep us alive or print
