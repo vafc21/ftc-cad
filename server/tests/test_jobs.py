@@ -769,9 +769,9 @@ async def test_a_result_survives_restarts_until_it_is_dismissed(rig, tmp_path):
     for _ in range(2):   # seeing it is not enough
         jobs, laptop = await restarted(rig)
         assert laptop.got == [
-            JobStateMsg(job_id=job, project_id=rig.project, state="done"),
+            JobProposal(job_id=job, project_id=rig.project, base_version=1, source=PLATE, report=report_for(PLATE)),
             JobText(job_id=job, text="The plate is ready.", reset=True),
-            JobProposal(job_id=job, project_id=rig.project, base_version=1, source=PLATE, report=report_for(PLATE))]
+            JobStateMsg(job_id=job, project_id=rig.project, state="done")]
     jobs.dismiss(laptop.id, job)
     again = await Laptop(laptop.hub, laptop.id).join()
     assert again.got == []   # the same server

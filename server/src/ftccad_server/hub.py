@@ -107,12 +107,11 @@ class Hub:
         # sent by its own task, behind this replay, and never twice.
         replay: list[ServerMessage | _Call] = []
         for kept in laptop.kept.values():
-            if kept.state:
-                replay.append(kept.state)
-            if kept.text:
-                replay.append(JobText(job_id=kept.job_id, text=kept.text, reset=True))
-            if kept.proposal:
-                replay.append(kept.proposal)
+            text = JobText(job_id=kept.job_id, text=kept.text, reset=True) if kept.text else None
+            # As live, the change comes before the end, so a line that breaks in between never shows
+            # an end without its change. Text can't come first: it does not name its project.
+            order = (kept.proposal, text, kept.state) if kept.proposal else (kept.state, text)
+            replay += [message for message in order if message is not None]
         replay += laptop.calls.values()
         if old is not None:
             old._gone.set()

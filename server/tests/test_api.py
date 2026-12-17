@@ -24,7 +24,7 @@ from fake_cli import PLATE, fake_adapters
 from ftccad_server.app import create_app, serve
 from ftccad_server.config import ConfigError, Settings
 from ftccad_server.protocol import (
-    ErrorMsg, JobDismiss, JobProposal, JobStart, JobStop, ToolCall, dump, parse_server,
+    ErrorMsg, JobDismiss, JobProposal, JobStart, JobStateMsg, JobStop, JobText, ToolCall, dump, parse_server,
 )
 from ftccad_server.store import Busy, Store
 from test_jobs import Launches, Messages, good, locked, report_for, running
@@ -462,9 +462,11 @@ async def test_a_result_survives_a_restart_until_the_laptop_has_dealt_with_it(tm
         (tmp_path / "go").touch()
         await asyncio.wait(server.app.state.jobs._tasks)
     async with serving(tmp_path, before=server) as server, server.ws() as desk, server.http() as http:
-        proposal = await desk.got.until(lambda m: isinstance(m, JobProposal))
-        assert proposal == JobProposal(job_id=job, project_id=server.project, base_version=1, source=PLATE,
-                                       report=report_for(PLATE))
+        await desk.got.end(job)
+        proposal = JobProposal(job_id=job, project_id=server.project, base_version=1, source=PLATE,
+                               report=report_for(PLATE))
+        assert [type(m) for m in desk.got] == [JobProposal, JobText, JobStateMsg]   # the change before the end
+        assert desk.got.proposals(job) == [proposal]
         assert desk.got.states(job) == ["done"] and desk.got.text(job) == "The plate is ready."
         if answer == "keep":
             kept = await http.post(f"/projects/{server.project}/versions",

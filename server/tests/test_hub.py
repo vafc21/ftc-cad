@@ -162,7 +162,33 @@ async def test_proposal_made_while_offline_arrives_on_reconnect():
     await hub.send("desk", state(job, value="done"))
     await hub.send("desk", proposal)
     socket, _ = await join(hub)
-    assert socket.sent == [state(job, value="done"), proposal]
+    assert socket.sent == [proposal, state(job, value="done")]
+
+
+@pytest.mark.parametrize("value", ["running", "done"])
+async def test_a_line_that_breaks_in_the_replay_never_shows_an_end_without_its_change(value):
+    """As live: the change, then the end. What comes first names the project, which text does not."""
+    hub = Hub()
+    job, new = uid(), uid()
+    proposal = JobProposal(job_id=job, project_id=PROJECT, base_version=2, source="x = 1", report=REPORT)
+    for message in (state(job, value="queued"), state(job), JobText(job_id=job, text="Ready."), proposal,
+                    state(job, value=value)):
+        await hub.send("desk", message)
+    whole = [proposal, JobText(job_id=job, text="Ready.", reset=True), state(job, value=value)]
+    for cut in range(4):
+        socket, sent = FakeSocket(), []
+
+        async def breaks(message):
+            if len(sent) == cut:
+                raise ConnectionError
+            sent.append(message)
+
+        await hub.connect("desk", breaks, socket.close)
+        assert sent == whole[:cut]
+    await hub.send("desk", state(new, value="queued"))
+    await hub.send("desk", JobText(job_id=new, text="Hello"))
+    socket, _ = await join(hub)   # nothing of the older job, and `queued` comes first
+    assert socket.sent == [state(new, value="queued"), JobText(job_id=new, text="Hello", reset=True)]
 
 
 async def test_second_connection_from_same_laptop_replaces_first():
