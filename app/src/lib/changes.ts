@@ -31,29 +31,48 @@ const MAX_KINDS = 3;
 const differs = (a: number, b: number) => Math.abs(a - b) >= TOLERANCE;
 const isSame = (a: readonly number[], b: readonly number[]) => !a.some((value, i) => differs(value, b[i]));
 
+/** The only part of the design that every new project starts with, see the server's start_design. */
+const START = "start_here";
+
 export function whatChanged(before: Report | null, after: Report): Changes {
   const newSize = sides(after.total_size);
   if (!before) return { intro: null, lines: [{ what: "Size", how: `${newSize} mm` }], more: 0 };
+  const isStart = ({ parts }: Report) => parts.length === 1 && parts[0].name === START;
+  if (isStart(before) && !(isStart(after) && isSame(before.total_size, after.total_size))) {
+    const how = `${newSize} mm, ${count(after.parts.length, "part")}, ${count(after.holes.length, "hole")}`;
+    return { intro: null, lines: [{ what: "New design", how }], more: 0 };
+  }
 
   const hasSize = isSame(before.total_size, after.total_size);
   const size = { what: "Size", how: hasSize ? "no change" : `${sides(before.total_size)} → ${newSize} mm` };
-  const counts = (what: string, a: number, b: number) => ({ what, how: a === b ? `${a}, as before` : `${a} → ${b}` });
+  const counts = (what: string, a: number, b: number) => ({ what, how: a === b ? `${a} (same)` : `${a} → ${b}` });
 
-  const oldParts = new Map(before.parts.map((part) => [part.name, part]));
+  // A part that was only named anew is the same part, with its holes where they were.
+  const renames = findRenames(before, after);
+  const rename = (part: string) => renames.get(part) ?? part;
+  const old = {
+    ...before,
+    parts: before.parts.map((part) => ({ ...part, name: rename(part.name) })),
+    holes: before.holes.map((hole) => ({ ...hole, part: rename(hole.part) })),
+  };
+  const oldParts = new Map(old.parts.map((part) => [part.name, part]));
   const kept = after.parts.filter(({ name }) => oldParts.has(name));
   if (kept.length * 2 < Math.max(before.parts.length, after.parts.length)) {
     // Comparing single holes and parts would mislead.
+    const isSameCount = before.parts.length === after.parts.length;
     const parts = counts("Parts", before.parts.length, after.parts.length);
     const holes = counts("Holes", before.holes.length, after.holes.length);
-    return { intro: "Most parts are new or have new names.", lines: [parts, holes, size], more: 0 };
+    const intro = isSameCount ? null : "The parts were made again, so single changes can't be listed.";
+    return { intro, lines: [parts, holes, size], more: 0 };
   }
 
-  const { pairs, added, removed } = matchHoles(before.holes, after.holes);
+  const { pairs, added, removed } = matchHoles(old.holes, after.holes);
   const wider = pairs.filter(([a, b]) => differs(a.diameter, b.diameter));
   const deeper = pairs.filter(([a, b]) => !differs(a.diameter, b.diameter) && differs(a.depth, b.depth));
   const lines = [
     ...holeLines(wider, after, "diameter", (a, b, holes) => `${holes} ${digits(a.diameter)} → ${digits(b.diameter)} mm`),
     ...holeLines(deeper, after, "depth", (a, b, holes) => `${holes}, depth ${digits(a.depth)} → ${digits(b.depth)} mm`),
+    ...[...renames].map(([from, to]) => ({ what: from, how: `now named ${to}` })),
   ];
   if (before.parts.length !== after.parts.length) {
     lines.push(counts("Parts", before.parts.length, after.parts.length));
@@ -75,6 +94,48 @@ export function whatChanged(before: Report | null, after: Report): Changes {
   }
   const shown = lines.length < MAX_LINES ? lines : lines.slice(0, MAX_LINES - 1);
   return { intro: null, lines: [...shown, size], more: lines.length - shown.length };
+}
+
+/**
+ * Pairs parts whose names are gone with parts whose names are new: first by holes at the same place,
+ * then by the same size and volume. Only pairs that are unmistakable. Returns old name to new name.
+ */
+function findRenames(before: Report, after: Report): Map<string, string> {
+  const oldNames = new Set(before.parts.map(({ name }) => name));
+  const newNames = new Set(after.parts.map(({ name }) => name));
+  const gone = before.parts.filter(({ name }) => !newNames.has(name));
+  const added = after.parts.filter(({ name }) => !oldNames.has(name));
+  const renames = new Map<string, string>();
+  if (gone.length === 0 || added.length === 0) return renames;
+
+  const isUnique = (from: string, to: string, all: [string, string][]) =>
+    all.filter(([a]) => a === from).length === 1 && all.filter(([, b]) => b === to).length === 1;
+  const take = (found: [string, string][]) => {
+    for (const [from, to] of found) {
+      const isFree = !renames.has(from) && ![...renames.values()].includes(to);
+      if (isFree && isUnique(from, to, found)) renames.set(from, to);
+    }
+  };
+
+  const goneNames = new Set(gone.map(({ name }) => name));
+  const addedNames = new Set(added.map(({ name }) => name));
+  const byPlace = new Set<string>();
+  const oldHoles = before.holes.filter(({ part }) => goneNames.has(part));
+  for (const hole of after.holes.filter(({ part }) => addedNames.has(part))) {
+    for (const old of oldHoles) {
+      if (isSame(old.center, hole.center) && isSame(old.axis, hole.axis)) byPlace.add(JSON.stringify([old.part, hole.part]));
+    }
+  }
+  take([...byPlace].map((pair) => JSON.parse(pair)));
+
+  const bySize: [string, string][] = [];
+  for (const old of gone) {
+    for (const part of added) {
+      if (isSame(old.size, part.size) && Math.abs(old.volume - part.volume) < 0.01) bySize.push([old.name, part.name]);
+    }
+  }
+  take(bySize.filter(([from, to]) => !renames.has(from) && ![...renames.values()].includes(to)));
+  return renames;
 }
 
 /** The same change of several holes in a part is one line. */

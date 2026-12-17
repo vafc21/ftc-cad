@@ -7,7 +7,7 @@ import fixtures from "./fixtures/reports.json";
 const reports = fixtures as unknown as Record<keyof typeof fixtures, Report>;
 type Name = keyof typeof fixtures;
 
-const NEW_PARTS = "Most parts are new or have new names.";
+const MADE_AGAIN = "The parts were made again, so single changes can't be listed.";
 const SAME = "Measured size, parts and holes are the same.";
 
 /** As on screen, one text for each line. */
@@ -34,10 +34,51 @@ test.for<[Name, Name, string[]]>([
       "Size: 80 x 95 x 24 → 80 x 90 x 24 mm",
     ],
   ],
-  ["cube", "plate", [NEW_PARTS, "Parts: 1, as before", "Holes: 0 → 2", "Size: 10 x 10 x 10 → 60 x 40 x 6 mm"]],
-  ["plate", "claw", [NEW_PARTS, "Parts: 1 → 3", "Holes: 2 → 6", "Size: 60 x 40 x 6 → 80 x 95 x 24 mm"]],
-  ["claw", "clawRenamed", [NEW_PARTS, "Parts: 3, as before", "Holes: 6, as before", "Size: no change"]],
+  // The start design of every new project is a cube: only the new design is told.
+  ["cube", "plate", ["New design: 60 x 40 x 6 mm, 1 part, 2 holes"]],
+  ["cube", "claw", ["New design: 80 x 95 x 24 mm, 3 parts, 6 holes"]],
+  ["plate", "claw", [MADE_AGAIN, "Parts: 1 → 3", "Holes: 2 → 6", "Size: 60 x 40 x 6 → 80 x 95 x 24 mm"]],
+  ["claw", "clawRenamed", ["left finger: now named arm a", "right finger: now named arm b", "Size: no change"]],
 ])("from %s to %s", ([before, after, expected]) => expect(said(before, after)).toEqual(expected));
+
+/** The report with these parts renamed, as an assistant might do in an edit. */
+function renamed(name: Name, names: Record<string, string>): Report {
+  const report = structuredClone(reports[name]);
+  for (const part of report.parts) part.name = names[part.name] ?? part.name;
+  for (const hole of report.holes) hole.part = names[hole.part] ?? hole.part;
+  return report;
+}
+
+test("a renamed part is said, and its holes have not moved", () => {
+  const after = renamed("claw", { "left finger": "finger left" });
+  const { intro, lines } = whatChanged(reports.claw, after);
+  expect(intro).toBeNull();
+  expect(lines.map(({ what, how }) => `${what}: ${how}`)).toEqual([
+    "left finger: now named finger left",
+    "Size: no change",
+  ]);
+});
+
+test("a renamed part still shows what changed in its holes", () => {
+  const after = renamed("clawWiderHoles", { "left finger": "finger left" });
+  const { lines } = whatChanged(reports.claw, after);
+  expect(lines.map(({ what, how }) => `${what}: ${how}`)).toEqual([
+    "finger left: hole 4 → 9 mm",
+    "right finger: hole 4 → 9 mm",
+    "left finger: now named finger left",
+    "Size: no change",
+  ]);
+});
+
+test("parts that are only named anew, with nothing to pair them by, are counted", () => {
+  const after = structuredClone(reports.plate);
+  after.parts[0].name = "base";
+  after.parts[0].volume += 50;
+  after.holes = after.holes.map((hole) => ({ ...hole, part: "base", center: [hole.center[0] + 3, 0, 0] }));
+  const { intro, lines } = whatChanged(reports.plate, after);
+  expect(intro).toBeNull(); // the same number of parts
+  expect(lines.map(({ what, how }) => `${what}: ${how}`)).toEqual(["Parts: 1 (same)", "Holes: 2 (same)", "Size: no change"]);
+});
 
 test("a plate that grows to one side keeps its holes, although their middle moves", () => {
   expect(said("upwards", "thickerUpwards")).toEqual([
