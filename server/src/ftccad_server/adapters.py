@@ -18,6 +18,8 @@ EFFORTS = ("medium", "high", "max")
 MCP_TIMEOUT_MS = "2000000"
 
 # Codex features switched off so the AI gets our CAD tools and nothing else.
+# `shell_tool` is what removes the shell: `unified_exec` stays on even when listed
+# (seen with `codex features list` on 0.164.0, 0.176.0-alpha.10, 0.178.0-alpha.5).
 # `code_mode_host` must stay ON: without it no tool works at all.
 CODEX_DISABLED_FEATURES = (
     "shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot",
@@ -51,7 +53,10 @@ class Failed:
 
 @dataclass
 class Finished:
-    pass
+    """The job ended well. `answer` is Claude's final result text (None for Codex);
+    Claude sometimes does not stream its answer, so the job runner shows `answer`
+    only when the job produced no visible text."""
+    answer: str | None = None
 
 
 @dataclass
@@ -94,15 +99,21 @@ def stdin_text(message: str, guide: str, first: bool) -> bytes:
 
 # ---- failure classification ---------------------------------------------------
 
-_TOO_LONG = re.compile(r"prompt is too long|context (window|length)|too many tokens", re.I)
+_TOO_LONG = re.compile(
+    r"\b(prompt|input|message|conversation|chat)\b.{0,20}\btoo long\b|\btoo long\b.{0,20}\bmodel\b"
+    r"|context (window|length|limit)|too many tokens", re.I | re.S)
 _LIMIT = re.compile(
     r"\b(usage|session|weekly|rate|daily|monthly|message|token|hourly|\d+-hour)\s+limits?\b"
-    r"|\bhit your\b.*\blimit\b|\blimit reached\b|\bquota\b|too many requests|\b429\b", re.I | re.S)
+    r"|\b(hit|reached|exceeded)\b.{0,60}\blimit\b|\blimit reached\b|\bquota\b|too many requests|\b429\b"
+    r"|credit balance|out of credits?|\bcredits?\b.{0,20}\b(low|exhausted|ran out)\b", re.I | re.S)
 _LOGIN = re.compile(
     r"\blog(ged)?[ -]?in\b|\blogin\b|\bsign(ed)?[ -]?(in|out)\b|\b401\b"
-    r"|\bauthentication\b|\bunauthorized\b", re.I)
+    r"|authenticat|\boauth\b|\bunauthorized\b"
+    r"|\bsession has expired\b|\btoken\b.{0,30}\bexpired\b|\bexpired\b.{0,15}\btoken\b", re.I | re.S)
+_CAPACITY = re.compile(r"\b(at capacity|overloaded)\b", re.I)
 _MODEL = re.compile(r"\bmodels?\b", re.I)
-_SESSION = re.compile(r"\bsession\b|no conversation found|no rollout found", re.I)
+# Only the phrases the programs really print; a lost chat makes Task 8 erase it.
+_SESSION = re.compile(r"no conversation found|no rollout found", re.I)
 
 
 def classify(message: str) -> Literal["limit", "model", "login", "session", "other"]:
@@ -112,6 +123,8 @@ def classify(message: str) -> Literal["limit", "model", "login", "session", "oth
         return "limit"
     if _LOGIN.search(message):
         return "login"
+    if _CAPACITY.search(message):
+        return "other"
     if _MODEL.search(message):
         return "model"
     if _SESSION.search(message):
@@ -145,7 +158,7 @@ def _base_env(job_token: str) -> dict[str, str]:
 def _load(line: str) -> dict | None:
     try:
         obj = json.loads(line)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     return obj if isinstance(obj, dict) and isinstance(obj.get("type"), str) else None
 
@@ -207,9 +220,10 @@ class ClaudeAdapter:
                 # tool calls) add a harmless extra blank gap.
                 return [Text("\n\n")]
         elif kind == "result":
-            if obj.get("is_error"):
+            if obj.get("is_error") is not False:
                 return [self._failed(obj)]
-            return [Finished()]
+            answer = obj.get("result")
+            return [Finished(answer if isinstance(answer, str) and answer.strip() else None)]
         # "assistant" lines repeat the streamed text (or carry an error that the
         # following "result" line reports), so they are ignored.
         return []
@@ -229,11 +243,11 @@ class ClaudeAdapter:
 
 def _codex_message(raw: object) -> str:
     """Codex nests a JSON error inside the message text; unwrap it when present."""
-    if not isinstance(raw, str):
-        return "Codex reported an error."
+    if not isinstance(raw, str) or not raw.strip():
+        return "Codex stopped with an error."
     try:
         obj = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return raw
     if isinstance(obj, dict):
         err = obj.get("error")

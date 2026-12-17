@@ -43,7 +43,9 @@ def jl(obj):
 def test_claude_ok_fixture():
     ev = run(ClaudeAdapter(), "claude-ok.jsonl")
     assert ev[0] == Session("263576cd-6812-4875-95e2-07e822ecb102")
-    assert ev[-1] == Finished()
+    assert ev[-1] == Finished(
+        "Main colour in the picture: red.\n"
+        "NO SHELL (I have no shell tool, so I did not list files in /).")
     assert joined(ev) == (
         "Main colour in the picture: red.\n"
         "NO SHELL (I have no shell tool, so I did not list files in /)."
@@ -55,6 +57,7 @@ def test_codex_ok_fixture():
     ev = run(CodexAdapter(), "codex-ok.jsonl")
     assert ev[0] == Session("01a27d69-95b8-77d1-a72d-1eee3e368d91")
     assert ev[-1] == Finished()
+    assert ev[-1].answer is None
     texts = [e.text for e in ev if isinstance(e, Text) and e.text.strip()]
     assert len(texts) == 3
     assert texts[0].startswith("I’ll first identify")
@@ -123,6 +126,21 @@ def test_limit_kind(text):
     ("Authentication failed", "login"),
     ("The model gpt-9 does not exist", "model"),
     ("No conversation found with session ID: x", "session"),
+    ("thread/resume failed: no rollout found for thread id x", "session"),
+    ("Failed to authenticate: OAuth session expired and could not be refreshed", "login"),
+    ("Your session has expired. Please reauthenticate.", "login"),
+    ("OAuth token has expired", "login"),
+    ("Failed to authenticate. API Error: 403", "login"),
+    ("streamable HTTP session expired with 404 Not Found", "other"),
+    ("failed to write session file: No space left on device", "other"),
+    ("You've reached your Fable limit for this week. Switch models?", "limit"),
+    ("You have hit your Opus weekly limit", "limit"),
+    ("Context limit reached", "other"),
+    ("input is too long for requested model", "other"),
+    ("Credit balance is too low", "limit"),
+    ("You're out of credits", "limit"),
+    ("rate limit reached for model X", "limit"),
+    ("model is at capacity", "other"),
     ("prompt is too long", "other"),
     ("exceeds the context window of the model", "other"),
     ("something odd happened", "other"),
@@ -133,11 +151,42 @@ def test_classify(text, kind):
     assert classify(text) == kind
 
 
+@pytest.mark.parametrize("flag", [None, "missing", 0, "false", "", 1])
+def test_claude_result_needs_clear_is_error_false(flag):
+    obj = {"type": "result", "subtype": "success", "result": "x"}
+    if flag != "missing":
+        obj["is_error"] = flag
+    ev = ClaudeAdapter().parse(jl(obj))
+    assert len(ev) == 1 and isinstance(ev[0], Failed)
+
+
+def test_claude_finished_carries_answer():
+    a = ClaudeAdapter()
+    assert a.parse(jl({"type": "result", "is_error": False, "result": "hi"})) == [Finished("hi")]
+    assert a.parse(jl({"type": "result", "is_error": False})) == [Finished(None)]
+    assert a.parse(jl({"type": "result", "is_error": False, "result": ""})) == [Finished(None)]
+
+
+def test_deeply_nested_json_is_ignored():
+    deep = "[" * 100000
+    for a in (ClaudeAdapter(), CodexAdapter()):
+        assert a.parse(deep) == []
+    x = CodexAdapter().parse(jl({"type": "error", "message": deep}))
+    assert x == [Trouble(deep)]
+
+
+def test_codex_empty_failure_has_fallback_message():
+    ev = CodexAdapter().parse(jl({"type": "turn.failed"}))
+    assert ev == [Failed("other", "Codex stopped with an error.")]
+    ev = CodexAdapter().parse(jl({"type": "turn.failed", "error": {"message": ""}}))
+    assert ev == [Failed("other", "Codex stopped with an error.")]
+
+
 def test_claude_error_result_is_failed_whatever_subtype():
     ev = ClaudeAdapter().parse(jl({"type": "result", "subtype": "error_max_turns", "is_error": True}))
     assert len(ev) == 1 and isinstance(ev[0], Failed) and ev[0].kind == "other" and ev[0].message
     ev = ClaudeAdapter().parse(jl({"type": "result", "subtype": "success", "is_error": False, "result": "x"}))
-    assert ev == [Finished()]
+    assert ev == [Finished("x")]
 
 
 def test_codex_error_item_is_trouble():
@@ -178,6 +227,7 @@ def test_claude_session_only_from_init():
     assert a.parse(jl({"type": "system", "subtype": "init", "session_id": SID})) == [Session(SID)]
     assert a.parse(jl({"type": "system", "subtype": "other", "session_id": SID})) == []
     assert a.parse(jl({"type": "result", "is_error": False, "session_id": SID})) == [Finished()]
+    assert a.parse(jl({"type": "result", "is_error": True, "session_id": SID, "errors": ["x"]})) == [Failed("other", "x")]
 
 
 # ---- commands ---------------------------------------------------------------
