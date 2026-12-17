@@ -1,0 +1,66 @@
+{
+  "type": "tool.result",
+  "call_id": "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36",
+  "ok": true,
+  "report": {
+    "sizes": {
+      "plate_width": 96.0,
+      "plate_thickness": 3.0,
+      "hole_diameter": 8.0
+    },
+    "total_size": [
+      96.0,
+      48.0,
+      3.0
+    ],
+    "parts": [
+      {
+        "name": "plate",
+        "size": [
+          96.0,
+          48.0,
+          3.0
+        ],
+        "volume": 13608.2,
+        "valid": true
+      }
+    ],
+    "holes": [
+      {
+        "part": "plate",
+        "diameter": 8.0,
+        "center": [
+          -32.0,
+          0.0,
+          0.0
+        ],
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "depth": 3.0
+      },
+      {
+        "part": "plate",
+        "diameter": 8.0,
+        "center": [
+          32.0,
+          0.0,
+          0.0
+        ],
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "depth": 3.0
+      }
+    ],
+    "poses": [
+      "flat",
+      "folded"
+    ],
+    "connections": 0
+  }
+}

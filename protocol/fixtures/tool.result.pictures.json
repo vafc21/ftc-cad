@@ -1,0 +1,15 @@
+{
+  "type": "tool.result",
+  "call_id": "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36",
+  "ok": true,
+  "pictures": [
+    {
+      "view": "iso",
+      "png_base64": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mM4YaMBRAwQCgAjXgSxhgLRkwAAAABJRU5ErkJggg=="
+    },
+    {
+      "view": "top",
+      "png_base64": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mPQqDgBRAwQCgAk7gWhGYaOqgAAAABJRU5ErkJggg=="
+    }
+  ]
+}

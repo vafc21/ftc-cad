@@ -1,0 +1,8 @@
+{
+  "type": "job.start",
+  "project_id": "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85",
+  "base_version": 3,
+  "message": "Make the plate 96 mm wide with two 8 mm holes.\nCall it \"drive plate\" — it's for the café robot 🤖",
+  "model": "claude-sonnet-5-5",
+  "effort": "high"
+}

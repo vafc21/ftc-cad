@@ -6,10 +6,10 @@ build-backend = "setuptools.build_meta"
 name = "ftccad-server"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = ["pydantic>=2.7,<3"]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "pytest-asyncio>=0.24", "pytest-timeout>=2.3"]
 
 [project.scripts]
 ftccad-server = "ftccad_server.admin:main"
@@ -22,3 +22,6 @@ ftccad_server = ["start_design.py.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+timeout = 30

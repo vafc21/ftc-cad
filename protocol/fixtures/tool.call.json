@@ -1,0 +1,8 @@
+{
+  "type": "tool.call",
+  "call_id": "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36",
+  "job_id": "4f6b1c52-8a0e-4d2b-9c7a-3e5d1b9f2a60",
+  "project_id": "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85",
+  "tool": "run_design",
+  "source": "from build123d import *\n\nSIZES = {\"plate_width\": 96.0}\n"
+}

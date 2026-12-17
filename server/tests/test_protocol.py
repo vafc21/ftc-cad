@@ -1,0 +1,211 @@
+import json
+import typing
+from pathlib import Path
+
+import pytest
+
+from ftccad_server import protocol
+from ftccad_server.protocol import BadMessage, parse_client, parse_server
+
+FIXTURES = Path(__file__).resolve().parents[2] / "protocol" / "fixtures"
+CLIENT_TYPES = {"job.start", "job.stop", "tool.result"}
+SERVER_TYPES = {"job.state", "job.text", "tool.call", "job.proposal", "error"}
+
+
+def fixture(name):
+    return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def fixture_files():
+    return sorted(FIXTURES.glob("*.json"))
+
+
+def parser_for(data):
+    return parse_client if data["type"] in CLIENT_TYPES else parse_server
+
+
+def type_names(union):
+    """The `type` strings of a discriminated union of models."""
+    members = typing.get_args(typing.get_args(union)[0])
+    return {typing.get_args(m.model_fields["type"].annotation)[0] for m in members}
+
+
+@pytest.mark.parametrize("path", fixture_files(), ids=lambda p: p.stem)
+def test_every_fixture_round_trips(path):
+    text = path.read_text(encoding="utf-8")
+    data = json.loads(text)
+    message = parser_for(data)(text)
+    assert json.loads(protocol.dump(message)) == data
+
+
+def test_every_message_type_has_a_fixture():
+    in_code = type_names(protocol.ClientMessage) | type_names(protocol.ServerMessage)
+    assert in_code == CLIENT_TYPES | SERVER_TYPES
+    # a fixture is named for its type, with a suffix for variants: tool.result.run
+    covered = {t for t in in_code if any(p.stem == t or p.stem.startswith(t + ".") for p in fixture_files())}
+    assert covered == in_code, f"no fixture for {in_code - covered}"
+
+
+def test_job_start_fixture_has_the_awkward_characters():
+    text = fixture("job.start")["message"]
+    assert '"' in text and "\n" in text and "é" in text and "\U0001F916" in text
+
+
+def test_picture_fixtures_hold_real_pngs():
+    import base64
+    for picture in fixture("tool.result.pictures")["pictures"]:
+        assert base64.b64decode(picture["png_base64"]).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def bad(data):
+    with pytest.raises(BadMessage) as caught:
+        parse_client(json.dumps(data))
+    return str(caught.value)
+
+
+def test_bad_json_and_unknown_types_raise_one_plain_error():
+    for text in ["", "not json", "[]", "null", '{"type": "job.nope"}', "{}", "NaN"]:
+        with pytest.raises(BadMessage):
+            parse_client(text)
+    with pytest.raises(BadMessage, match="not valid JSON"):
+        parse_client("{oops")
+
+
+def test_server_only_messages_are_refused_from_the_app():
+    with pytest.raises(BadMessage):
+        parse_client(json.dumps(fixture("job.state")))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("project_id", "not-a-uuid"),
+    ("project_id", "0B7E9C3A-52D1-4F8E-A6B4-7C2D9E1F3A85"),
+    ("project_id", "0b7e9c3a-52d1-1f8e-a6b4-7c2d9e1f3a85"),  # not version 4
+    ("base_version", 0),
+    ("base_version", "3"),
+    ("base_version", 3.5),
+    ("base_version", True),
+    ("effort", "low"),
+    ("effort", "ultra"),
+    ("message", 5),
+    ("model", None),
+])
+def test_job_start_refuses_bad_values(field, value):
+    data = fixture("job.start")
+    data[field] = value
+    bad(data)
+
+
+def test_effort_accepts_each_allowed_value():
+    for effort in ["medium", "high", "max"]:
+        data = fixture("job.start")
+        data["effort"] = effort
+        assert parse_client(json.dumps(data)).effort == effort
+
+
+def test_missing_field_is_refused():
+    data = fixture("job.start")
+    del data["message"]
+    assert "message" in bad(data)
+
+
+def test_unknown_extra_fields_are_dropped():
+    data = fixture("job.stop")
+    data["sneaky"] = {"a": 1}
+    message = parse_client(json.dumps(data))
+    assert "sneaky" not in json.loads(protocol.dump(message))
+
+
+def test_unknown_fields_inside_a_report_are_dropped():
+    data = fixture("tool.result.run")
+    data["report"]["extra"] = 1
+    data["report"]["parts"][0]["extra"] = "x"
+    data["report"]["holes"][0]["extra"] = "x"
+    dumped = json.loads(protocol.dump(parse_client(json.dumps(data))))
+    assert dumped == fixture("tool.result.run")
+
+
+@pytest.mark.parametrize("bad_number", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_non_finite_numbers_in_a_report_are_refused(bad_number):
+    for path in [("sizes", "plate_width"), ("total_size", 0), ("parts", 0, "volume"),
+                 ("parts", 0, "size", 1), ("holes", 0, "diameter"), ("holes", 1, "center", 2),
+                 ("holes", 0, "axis", 0), ("holes", 0, "depth")]:
+        data = fixture("tool.result.run")
+        target = data["report"]
+        for step in path[:-1]:
+            target = target[step]
+        target[path[-1]] = "@@"
+        text = json.dumps(data).replace('"@@"', bad_number)
+        with pytest.raises(BadMessage):
+            parse_client(text)
+
+
+def test_report_with_wrong_shape_is_refused():
+    for edit in [
+        lambda r: r.update(total_size=[1.0, 2.0]),
+        lambda r: r.update(connections="0"),
+        lambda r: r.update(poses=[1]),
+        lambda r: r.pop("holes"),
+        lambda r: r["parts"][0].update(valid="yes"),
+        lambda r: r["sizes"].update(w="wide"),
+    ]:
+        data = fixture("tool.result.run")
+        edit(data["report"])
+        bad(data)
+
+
+def test_tool_result_consistency():
+    run = fixture("tool.result.run")
+    pictures = fixture("tool.result.pictures")
+    error = fixture("tool.result.error")
+    cases = [
+        {**run, "ok": False},                                  # failed, but a report
+        {**run, "error": error["error"]},                      # ok, with an error
+        {**run, "pictures": pictures["pictures"]},             # ok, report and pictures
+        {k: v for k, v in run.items() if k != "report"},       # ok, nothing
+        {**error, "ok": True},                                 # ok, only an error
+        {**error, "report": run["report"]},                    # failed, with a report
+        {**error, "pictures": pictures["pictures"]},           # failed, with pictures
+        {k: v for k, v in error.items() if k != "error"},      # failed, no error
+    ]
+    for case in cases:
+        bad(case)
+
+
+def test_tool_result_error_may_have_no_line():
+    data = fixture("tool.result.error")
+    del data["error"]["line"]
+    assert parse_client(json.dumps(data)).error.line is None
+    data["error"]["line"] = None
+    assert parse_client(json.dumps(data)).error.line is None
+
+
+def test_picture_view_must_be_known():
+    data = fixture("tool.result.pictures")
+    data["pictures"][0]["view"] = "back"
+    bad(data)
+    for view in ["iso", "front", "top", "right"]:
+        data["pictures"][0]["view"] = view
+        parse_client(json.dumps(data))
+
+
+def test_job_text_reset_defaults_to_false():
+    data = fixture("job.text")
+    del data["reset"]
+    assert parse_server(json.dumps(data)).reset is False
+    assert parse_server(json.dumps(fixture("job.text.reset"))).reset is True
+
+
+def test_tool_names_and_states_are_limited():
+    call = fixture("tool.call")
+    call["tool"] = "delete_everything"
+    with pytest.raises(Exception):
+        parse_server(json.dumps(call))
+    state = fixture("job.state")
+    state["state"] = "paused"
+    with pytest.raises(Exception):
+        parse_server(json.dumps(state))
+
+
+def test_dump_leaves_out_none_and_is_valid_json():
+    message = parse_server(json.dumps({**fixture("job.state"), "reason": None}))
+    assert "reason" not in json.loads(protocol.dump(message))
