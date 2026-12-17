@@ -3,6 +3,7 @@ import typing
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from ftccad_server import protocol
 from ftccad_server.protocol import BadMessage, parse_client, parse_server
@@ -242,3 +243,78 @@ def test_a_normal_emoji_is_unchanged():
     start = fixture("job.start")
     assert parse_client(json.dumps(start)).message == start["message"]
     assert "\U0001F916" in protocol.dump(parse_client(json.dumps(start)))
+
+
+# Fields that are not free text: ids, fixed words. Everything else must clean a lone surrogate.
+NOT_FREE_TEXT = {"type", "job_id", "call_id", "project_id", "tool", "state", "effort", "view"}
+
+
+def string_leaves(node, path=()):
+    if isinstance(node, str):
+        yield path
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            yield from string_leaves(value, path + (key,))
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from string_leaves(value, path + (i,))
+
+
+def with_value(data, path, new):
+    data = json.loads(json.dumps(data))
+    target = data
+    for step in path[:-1]:
+        target = target[step]
+    target[path[-1]] = new
+    return data
+
+
+def with_key_renamed(data, path, new):
+    data = json.loads(json.dumps(data))
+    target = data
+    for step in path[:-1]:
+        target = target[step]
+    target[new] = target.pop(path[-1])
+    return data
+
+
+def surrogate_cases():
+    for file in fixture_files():
+        data = json.loads(file.read_text(encoding="utf-8"))
+        for path in string_leaves(data):
+            yield pytest.param(file.stem, data, path, id=f"{file.stem}:{'.'.join(map(str, path))}")
+
+
+@pytest.mark.parametrize("name,data,path", list(surrogate_cases()))
+def test_a_lone_surrogate_is_cleaned_in_every_free_text_field(name, data, path):
+    old = data
+    for step in path:
+        old = old[step]
+    broken = with_value(data, path, old + "\ud83d")
+    try:
+        message = parser_for(data)(json.dumps(broken))
+    except (BadMessage, ValidationError):
+        # only ids and fixed words may refuse it
+        assert path[-1] in NOT_FREE_TEXT, f"{'.'.join(map(str, path))} refuses a lone surrogate"
+        return
+    assert path[-1] not in NOT_FREE_TEXT
+    dumped = protocol.dump(message)
+    dumped.encode("utf-8")
+    assert json.loads(dumped) == with_value(data, path, old + "\ufffd")
+
+
+def test_names_in_sizes_are_cleaned_too():
+    data = fixture("tool.result.run")
+    broken = with_key_renamed(data, ("report", "sizes", "plate_width"), "plate\ud83d")
+    message = parse_client(json.dumps(broken))
+    assert "plate\ufffd" in message.report.sizes
+
+
+def test_error_kind_allows_forty_characters_not_forty_one():
+    data = fixture("tool.result.error")
+    data["error"]["kind"] = "k" * 40
+    assert parse_client(json.dumps(data)).error.kind == "k" * 40
+    data["error"]["kind"] = "k" * 41
+    bad(data)
+    data["error"]["kind"] = "k" * 39 + "\ud83d"
+    assert parse_client(json.dumps(data)).error.kind == "k" * 39 + "\ufffd"

@@ -67,7 +67,7 @@ class Picture(_Model):
 
 
 class ToolError(_Model):
-    kind: Text = Field(max_length=40)
+    kind: Annotated[Text, Field(max_length=40)]   # limit after the cleaning, not before
     message: Text
     line: int | None = None
 
