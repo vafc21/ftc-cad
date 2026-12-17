@@ -65,11 +65,14 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: app/src-tauri
         run: cargo test --locked --no-fail-fast -- --include-ignored --test-threads=1 --show-output
-      - name: TEMPORARY lock-down tests in the stricter AppContainer
+      - name: TEMPORARY the new tests must fail in the plain AppContainer
         if: ${{ !cancelled() }}
         continue-on-error: true
         working-directory: app/src-tauri
-        env:
-          FTC_PROBE_LPAC: "1"
-          FTC_PROBE_CAPS: registryRead,lpacCom,lpacCryptoServices,lpacInstrumentation
-        run: cargo test --locked --test lockdown -- --include-ignored --test-threads=1 --show-output
+        run: |
+          $file = "src\sandbox\windows.rs"
+          $old = Get-Content -Raw $file
+          $new = $old.Replace("PACKAGES_OPT_OUT: u32 = 1;", "PACKAGES_OPT_OUT: u32 = 0;")
+          "changed: $($old -ne $new)"
+          Set-Content $file $new
+          cargo test --locked --no-fail-fast --test lockdown _closed -- --include-ignored --test-threads=1

@@ -1,6 +1,7 @@
 //! The Windows lock-down. The worker runs in
-//! - an AppContainer without any capability: Windows lets it use only what is open to all
-//!   app packages or to this project's own profile, and no network;
+//! - an AppContainer of the stricter kind ("less privileged"): it is left out of "all app
+//!   packages", so Windows lets it use only what is open to all *restricted* app packages, to
+//!   this project's own profile, or to one of its `CAPABILITIES`. None of them is the network;
 //! - a Job Object: one process, limited memory, no look at other windows or the clipboard, and
 //!   it ends together with the app.
 
@@ -67,10 +68,21 @@ use windows::core::{Error, HSTRING, Owned, PCWSTR, PWSTR, Result};
 use super::{EXIT_LIMIT, Limits, SandboxError, WorkerCommand, WorkerPipes};
 
 const READ_AND_RUN: u32 = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
-/// Windows gives an AppContainer process its own TEMP and TMP, in a folder that does not exist.
-/// This points them back to the job folder, and then starts the worker as `-m` would.
-const RUN_WORKER: &str = "import os, runpy; os.environ.update(TEMP=os.getcwd(), TMP=os.getcwd()); \
+/// Starts the worker as `-m` would, after two repairs:
+/// - Windows gives an AppContainer process its own TEMP and TMP, in a folder that does not
+///   exist. This points them back to the job folder.
+/// - Python asks WMI for the Windows version. The lock-down refuses that, but only after about
+///   two seconds. Without `_wmi`, Python uses its other way at once.
+const RUN_WORKER: &str = "import os, runpy, sys; \
+    os.environ.update(TEMP=os.getcwd(), TMP=os.getcwd()); sys.modules['_wmi'] = None; \
     runpy.run_module('ftccad_engine.worker', run_name='__main__')";
+/// The rights that the engine cannot do without. Never add one that opens the network, drives
+/// or the user's files.
+/// - `registryRead`: reads the parts of the registry that Windows opens to app packages.
+///   Without it, Python ends at its start with 0xC0000022 (access denied), and Windows does not
+///   start the socket library that the engine's Python modules load. It also opens the user's
+///   saved environment variables (`HKCU\Environment`); there is no smaller right.
+const CAPABILITIES: [&str; 1] = ["registryRead"];
 /// Leaves the worker out of "ALL APPLICATION PACKAGES". Not in the `windows` crate.
 const PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
 /// Everything except changing who has access. With that, a design could lock the user out.
@@ -251,7 +263,7 @@ fn remove_access(path: &Path, sid: &Sid) -> Result<()> {
     Ok(())
 }
 
-/// Lets all app packages read and run the engine. Every file is changed, which takes a moment,
+/// Lets app packages read and run the engine, also the restricted ones. Every file is changed, which takes a moment,
 /// but only the first time.
 ///
 /// The folder itself comes last. So its entries mean that the work was finished, and the next
@@ -522,15 +534,13 @@ fn start_process(
     job: &OwnedHandle,
     pipes: &WorkerPipes,
 ) -> Result<OwnedHandle> {
-    // TEMPORARY switches for tests/probe.rs
-    let switch = |name: &str| std::env::var(name).unwrap_or_default();
-    let lpac = !switch("FTC_PROBE_LPAC").is_empty();
-    let rights = switch("FTC_PROBE_CAPS")
-        .split(',')
-        .filter(|name| !name.is_empty())
-        .map(Sid::capability)
-        .collect::<Result<Vec<_>>>()?;
-    let mut rights: Vec<_> = rights
+    let switch = |name: &str| std::env::var(name).unwrap_or_default(); // TEMPORARY, for tests/probe.rs
+    let extra = switch("FTC_PROBE_CAPS"); // TEMPORARY
+    let names = CAPABILITIES
+        .into_iter()
+        .chain(extra.split(',').filter(|name| !name.is_empty())); // TEMPORARY
+    let rights = names.map(Sid::capability).collect::<Result<Vec<_>>>()?;
+    let mut entries: Vec<_> = rights
         .iter()
         .map(|right| SID_AND_ATTRIBUTES {
             Sid: right.pointer(),
@@ -539,11 +549,10 @@ fn start_process(
         .collect();
     let capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: profile.pointer(),
-        Capabilities: rights.as_mut_ptr(),
-        CapabilityCount: rights.len() as u32,
+        Capabilities: entries.as_mut_ptr(),
+        CapabilityCount: entries.len() as u32,
         ..Default::default()
     };
-    let opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let jobs = [handle(job)];
     let inherited = [
         handle(&pipes.stdin),
@@ -551,12 +560,10 @@ fn start_process(
         handle(&pipes.stderr),
     ];
     let mut attributes = Attributes::new(4)?;
-    if lpac {
-        attributes.set(
-            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-            &opt_out,
-        )?;
-    }
+    attributes.set(
+        PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+        &PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
+    )?;
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?; // in the job before any code runs
     attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?; // nothing else is inherited
@@ -575,7 +582,7 @@ fn start_process(
     let mut command_line = OsString::from("\"");
     command_line.push(python);
     command_line.push("\" -I -B -c \"");
-    let code = switch("FTC_PROBE_CODE");
+    let code = switch("FTC_PROBE_CODE"); // TEMPORARY
     command_line.push(if code.is_empty() { RUN_WORKER } else { &code });
     command_line.push("\"");
     let mut command_line: Vec<u16> = command_line.encode_wide().chain([0]).collect();

@@ -5,9 +5,9 @@
 //! Everything the worker sends is untrusted: a design can forge its reply. Treat
 //! the reply as text to show or parse, and never open a path taken from it.
 //!
-//! Known gaps: a design can use every file on a drive without access lists (FAT32 and exFAT,
-//! so most memory sticks), can read the user's saved environment variables and the screen, and
-//! can leave data in its profile's registry key and in Windows' folders for error reports.
+//! Known gaps: a design can read the user's saved environment variables, can read the screen and
+//! draw windows on it, and can leave data in its profile's registry key and in Windows' folders
+//! for error reports.
 
 use std::collections::VecDeque;
 use std::fmt;

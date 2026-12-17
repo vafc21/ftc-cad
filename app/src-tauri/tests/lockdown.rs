@@ -204,16 +204,19 @@ fn internet_is_blocked() {
         message.starts_with("PermissionError: [WinError 10013]"),
         "unexpected failure: {message}"
     );
-    // Windows drops what is sent to this computer itself without telling the sender.
     let send_udp = format!(
-        r#"import socket; socket.socket(type=socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", {}))"#,
+        r#"socket.socket(type=socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", {}))"#,
         udp_address.port()
     );
-    let message = project.blocked(&send_udp, &action(tcp_address));
-    assert!(
-        message.starts_with("TimeoutError"),
-        "unexpected failure: {message}"
-    );
+    for local in [send_udp, action(tcp_address)] {
+        let message = project.blocked("import socket", &local);
+        // Depending on the kind of AppContainer, Windows refuses this or drops it silently.
+        let closed = ["PermissionError: [WinError 10013]", "TimeoutError"];
+        assert!(
+            closed.iter().any(|prefix| message.starts_with(prefix)),
+            "unexpected failure: {message}"
+        );
+    }
     tcp.set_nonblocking(true).unwrap();
     udp.set_nonblocking(true).unwrap();
     assert_eq!(
@@ -410,50 +413,22 @@ fn memory_sticks_are_closed() {
     }
 }
 
-/// A value among the user's saved environment variables, where API keys are often kept.
-struct SavedSecret;
-
-impl SavedSecret {
-    const NAME: &str = "FTCCAD_LOCKDOWN_TEST";
-
-    fn reg(arguments: &[&str]) {
-        let output = Command::new("reg").args(arguments).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-    }
-
-    fn save() -> SavedSecret {
-        Self::reg(&[
-            "add",
-            r"HKCU\Environment",
-            "/v",
-            Self::NAME,
-            "/d",
-            "private",
-            "/f",
-        ]);
-        SavedSecret
-    }
-}
-
-impl Drop for SavedSecret {
-    fn drop(&mut self) {
-        Self::reg(&["delete", r"HKCU\Environment", "/v", Self::NAME, "/f"]);
-    }
-}
-
+/// Windows opens some places to every app from its store. The stricter AppContainer is what
+/// keeps designs out of those, and out of memory sticks.
 #[test]
-fn saved_secrets_are_unreadable() {
-    let _secret = SavedSecret::save();
-    let project = Project::new("secrets");
-    let read = format!(
-        "value = winreg.QueryValueEx(winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment'), '{}')",
-        SavedSecret::NAME
-    );
-    assert!(unlocked("import winreg", &format!("{read}; print(value)")).contains("private"));
-    assert_denied(&project.blocked("import winreg", &read));
-    let list = "winreg.EnumKey(winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Software'), 0)";
-    unlocked("import winreg", list);
-    assert_denied(&project.blocked("import winreg", list));
+fn what_is_open_to_store_apps_is_closed() {
+    let folder = TempDir::new().unwrap();
+    let file = folder.path().join("shared.txt");
+    fs::write(&file, "private").unwrap();
+    let output = Command::new("icacls")
+        .arg(&file)
+        .args(["/grant", "*S-1-15-2-1:(F)"]) // all app packages
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "private");
+    let read = format!("open({}).read()", py(&file));
+    assert_denied(&Project::new("store").blocked("pass", &read));
 }
 
 #[test]
