@@ -13,6 +13,8 @@ import { ARM, CLAW, FakeServer, JOB, JOB_2, REPORT, json, proposalFor, savedSett
 let server: FakeServer;
 let settings: Settings;
 const runDesign = vi.fn();
+const save = vi.fn();
+const exportStep = vi.fn();
 
 /** The width on screen says which design it is. */
 const WIDTHS: Record<string, number> = { "claw 1": 11, "claw new": 22, "claw from elsewhere": 33, "arm 1": 44, "start design": 55 };
@@ -28,6 +30,8 @@ beforeEach(async () => {
   ];
   settings = savedSettings(server);
   const glb = await plateGlb();
+  save.mockReset().mockResolvedValue(null);
+  exportStep.mockReset().mockResolvedValue(null);
   runDesign.mockReset().mockImplementation(({ source }) => {
     const report: Report = { ...REPORT, total_size: [WIDTHS[source] ?? 60, 40, 6] };
     return answer(JSON.stringify(report), glb);
@@ -37,7 +41,8 @@ beforeEach(async () => {
     if (command === "save_choices") return null;
     if (command === "save_server") return (settings = { ...settings, url: args.address, key: args.key });
     if (command === "run_design") return runDesign(args);
-    if (command === "plugin:dialog|save") return null;
+    if (command === "plugin:dialog|save") return save(args);
+    if (command === "export_step") return exportStep(args);
     throw new Error(`unexpected command ${command}`);
   });
 });
@@ -164,6 +169,57 @@ test("a project whose design fails shows nothing of the project before it", asyn
   await expect.element(alert).not.toHaveTextContent("You still see");
   expect(size("claw 1").query()).toBeNull();
   await expect.element(exportButton).toBeDisabled();
+});
+
+test("an export that ends in another project still says how it went", async () => {
+  await opened();
+  for (const outcome of ["saved", "failed"] as const) {
+    const writing = Promise.withResolvers<null>();
+    save.mockResolvedValue("/home/claw.step");
+    exportStep.mockReturnValue(writing.promise);
+    await exportButton.click();
+    await expect.element(page.getByText("Saving the STEP file")).toBeVisible();
+    await projectButton.click();
+    await menu.getByRole("button", { name: outcome === "saved" ? "Arm" : "Claw" }).click();
+    await expect.element(exportButton).toBeDisabled(); // one at a time
+    if (outcome === "saved") writing.resolve(null);
+    else writing.reject({ kind: "export", message: "The app can't save in that folder.", line: null });
+    const said = outcome === "saved" ? page.getByText("Saved to /home/claw.step") : page.getByRole("alert");
+    await expect.element(said).toBeVisible();
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+  }
+});
+
+test("the change is only said to be in view once it is", async () => {
+  await opened();
+  const run = Promise.withResolvers<ArrayBuffer>();
+  runDesign.mockReturnValueOnce(run.promise);
+  server.send(running, proposalFor("claw new"), done);
+  await expect.element(page.getByText("Change ready. The 3D view is still drawing it. It isn't saved yet.")).toBeVisible();
+  run.resolve(answer(JSON.stringify({ ...REPORT, total_size: [22, 40, 6] }), await plateGlb()));
+  await expect.element(page.getByText("Change ready. You see it in the 3D view. It isn't saved yet.")).toBeVisible();
+
+  await keep.click();
+  runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }));
+  server.send({ ...running, job_id: JOB_2 }, { ...proposalFor("claw newer"), job_id: JOB_2, base_version: 2 }, {
+    ...done,
+    job_id: JOB_2,
+  });
+  await expect.element(page.getByText("Change ready, but the 3D view can't show it. It isn't saved yet.")).toBeVisible();
+});
+
+test("the list of projects says where a job works or a change waits", async () => {
+  server.projects.push({ id: "2d9fbe5c-74f3-4b0a-a8d6-9e4fb0315ca7", name: "Slide", versions: ["s"] });
+  await opened();
+  server.send(running);
+  await projectButton.click();
+  await expect.element(menu.getByRole("button", { name: "Claw working" })).toBeVisible();
+  await menu.getByRole("button", { name: "Arm" }).click();
+  server.send(proposalFor("claw new"), done);
+  await projectButton.click();
+  await expect.element(menu.getByRole("button", { name: "Claw change ready" })).toBeVisible();
+  await expect.element(menu.getByRole("button", { name: "Arm", exact: true })).toBeVisible();
+  await expect.element(menu.getByRole("button", { name: "Slide", exact: true })).toBeVisible();
 });
 
 test("a new project opens with the start design", async () => {

@@ -3,6 +3,7 @@ import { NO_TAILSCALE } from "../lib/serverClient";
 import { type SessionState, isFinal } from "../state/session";
 import { type Workspace, type WorkspaceState, openSession, whyNotSend } from "../state/workspace";
 import { Chat } from "./Chat";
+import type { View } from "./Design";
 import { ModelPicker } from "./ModelPicker";
 import { Strip } from "./Strip";
 import { UsageLine } from "./UsageLine";
@@ -10,11 +11,13 @@ import { UsageLine } from "./UsageLine";
 interface Props {
   state: WorkspaceState;
   workspace: Workspace;
+  /** What the 3D view shows. */
+  view?: View | null;
   onOpenSettings: () => void;
 }
 
 /** A chat, and one block below it that holds all the user acts on. */
-export function AssistantPanel({ state, workspace, onOpenSettings }: Props) {
+export function AssistantPanel({ state, workspace, view = null, onOpenSettings }: Props) {
   const session = openSession(state);
   const { connection, isOpening, models, model, usage } = state;
   return (
@@ -28,7 +31,7 @@ export function AssistantPanel({ state, workspace, onOpenSettings }: Props) {
           <p className="quiet">The plate is only an example.</p>
         </>
       )}
-      {session && <Dock session={session} state={state} workspace={workspace} />}
+      {session && <Dock session={session} state={state} workspace={workspace} view={view} />}
       {session && <UsageLine usage={usage} model={models.find(({ id }) => id === model)} />}
     </aside>
   );
@@ -61,7 +64,9 @@ function Connection({
   );
 }
 
-function Dock({ session, state, workspace }: { session: SessionState } & Pick<Props, "state" | "workspace">) {
+type DockProps = { session: SessionState; view: View | null } & Pick<Props, "state" | "workspace">;
+
+function Dock({ session, state, workspace, view }: DockProps) {
   const { draft, isSending, job, proposal } = session;
   const dock = useRef<HTMLDivElement>(null);
   const message = useRef<HTMLTextAreaElement>(null);
@@ -85,7 +90,13 @@ function Dock({ session, state, workspace }: { session: SessionState } & Pick<Pr
 
   return (
     <div className="dock" ref={dock}>
-      <Strip session={session} isOn={isOn} workspace={workspace} onDecided={backToMessage} />
+      <Strip
+        session={session}
+        isOn={isOn}
+        workspace={workspace}
+        seen={view?.id === session.project.id && view.source === proposal?.source ? view.step : "drawing"}
+        onDecided={backToMessage}
+      />
       <textarea
         ref={message}
         aria-label="Message"

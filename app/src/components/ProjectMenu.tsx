@@ -5,7 +5,8 @@ interface Props {
   /** Such as "version 3". */
   version: string | null;
   openId: string | null;
-  projects: { id: string; name: string }[];
+  /** `note`: what waits there, such as "working". */
+  projects: { id: string; name: string; note?: string }[];
   /** Whether the server can be reached. */
   canUse: boolean;
   /** Both return what is wrong, in words. */
@@ -64,10 +65,11 @@ export function ProjectMenu({ title, version, openId, projects, canUse, onOpen, 
       >
         {projects.length > 0 ? (
           <ul>
-            {projects.map(({ id, name }) => (
+            {projects.map(({ id, name, note }) => (
               <li key={id}>
                 <button type="button" aria-current={id === openId || undefined} onClick={() => void open(id)}>
                   {name}
+                  {note && <span className="quiet"> {note}</span>}
                 </button>
               </li>
             ))}

@@ -1,11 +1,11 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import "./App.css";
 import { AssistantPanel } from "./components/AssistantPanel";
-import { Design } from "./components/Design";
+import { Design, type ExportState, type View } from "./components/Design";
 import { ProjectMenu } from "./components/ProjectMenu";
 import { SettingsDialog } from "./components/SettingsDialog";
 import plate from "./lib/plate.py?raw";
-import { type SessionState, shownSource } from "./state/session";
+import { type SessionState, isBusy, shownSource } from "./state/session";
 import { Workspace, openSession } from "./state/workspace";
 
 /** Shown as long as no project is open. */
@@ -24,6 +24,8 @@ export function App() {
   const [workspace] = useState(() => new Workspace());
   const state = useSyncExternalStore(workspace.subscribe, workspace.getState);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [exported, setExported] = useState<ExportState | null>(null);
+  const [view, setView] = useState<View | null>(null);
 
   useEffect(() => {
     workspace.start();
@@ -41,7 +43,7 @@ export function App() {
           title={design.name}
           version={session && shownVersion(session)}
           openId={state.openId}
-          projects={state.projects}
+          projects={state.projects.map(({ id, name }) => ({ id, name, note: noteOf(state.sessions[id]) }))}
           canUse={state.connection === "on"}
           onOpen={(id) => workspace.open(id)}
           onCreate={(name) => workspace.create(name)}
@@ -62,10 +64,18 @@ export function App() {
           name={design.name}
           source={design.source}
           onMeasured={workspace.measured}
+          onView={setView}
+          exported={exported}
+          onExported={setExported}
         />
       )}
 
-      <AssistantPanel state={state} workspace={workspace} onOpenSettings={() => setIsSettingsOpen(true)} />
+      <AssistantPanel
+        state={state}
+        workspace={workspace}
+        view={view}
+        onOpenSettings={() => setIsSettingsOpen(true)}
+      />
 
       {isSettingsOpen && (
         <SettingsDialog
@@ -76,6 +86,12 @@ export function App() {
       )}
     </div>
   );
+}
+
+/** What waits in a project that is not on screen. */
+function noteOf(session: SessionState | undefined): string | undefined {
+  if (session?.proposal) return "change ready";
+  return session && isBusy(session) ? "working" : undefined;
 }
 
 function shownVersion({ version, proposal }: SessionState): string | null {

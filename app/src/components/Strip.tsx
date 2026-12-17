@@ -4,6 +4,7 @@ import { minutes } from "../lib/format";
 import type { JobState } from "../lib/protocol";
 import { type Job, type SessionState, baseReport, failureText, isFinal } from "../state/session";
 import type { Workspace } from "../state/workspace";
+import type { View } from "./Design";
 import { FailedIcon } from "./FailedIcon";
 import { useMinutes } from "./useMinutes";
 
@@ -11,6 +12,8 @@ interface Props {
   session: SessionState;
   isOn: boolean;
   workspace: Workspace;
+  /** How far the 3D view is with the change. */
+  seen: View["step"];
   /** The user pressed a button that goes away. */
   onDecided: () => void;
 }
@@ -22,7 +25,13 @@ const RUNNING: Partial<Record<JobState, string>> = {
 };
 
 /** The top of the block: what happens now, and all that the user can do about it. */
-export function Strip({ session, isOn, workspace, onDecided }: Props) {
+const SEEN = {
+  drawing: "The 3D view is still drawing it.",
+  shown: "You see it in the 3D view.",
+  failed: "",
+};
+
+export function Strip({ session, isOn, workspace, seen, onDecided }: Props) {
   const { isSending, job, proposal, notice, newer, draft } = session;
   const isRunning = !isSending && !!job && !isFinal(job.state);
   const isReady = !isSending && !isRunning && !!proposal;
@@ -38,9 +47,14 @@ export function Strip({ session, isOn, workspace, onDecided }: Props) {
         {/* It is always there, so that screen readers notice what changes in it. */}
         <p role="status">
           {state && <strong>{state}</strong>}
-          {isReady && (
+          {isReady && seen !== "failed" && (
             <>
-              <strong>Change ready.</strong> You see it in the 3D view. It isn't saved yet.
+              <strong>Change ready.</strong> {SEEN[seen]} It isn't saved yet.
+            </>
+          )}
+          {isReady && seen === "failed" && (
+            <>
+              <strong>Change ready,</strong> but the 3D view can't show it. It isn't saved yet.
             </>
           )}
         </p>

@@ -12,6 +12,17 @@ interface Props {
   source: string;
   /** Is told what the engine measured of the design. */
   onMeasured?: (id: string, source: string, report: Report) => void;
+  /** Is told whether the 3D view shows the design. */
+  onView?: (view: View) => void;
+  /** The export, kept outside, so that its end is told also after a change of the project. */
+  exported?: ExportState | null;
+  onExported?: (state: ExportState | null) => void;
+}
+
+export interface View {
+  id: string;
+  source: string;
+  step: "drawing" | "shown" | "failed";
 }
 
 /** The last design that worked. It stays on screen when a later one fails. */
@@ -21,16 +32,18 @@ interface Shown {
   glb: ArrayBuffer;
 }
 
-type ExportState = { step: "saving" } | { step: "saved"; path: string } | { step: "failed"; error: EngineError };
+export type ExportState = { step: "saving" } | { step: "saved"; path: string } | { step: "failed"; error: EngineError };
 
 /** The 3D view, its numbers and the export. Runs the project's design whenever it changes. */
-export const Design = memo(function Design({ id, name, source, onMeasured }: Props) {
+export const Design = memo(function Design({ id, name, source, onMeasured, onView, ...props }: Props) {
   const [shown, setShown] = useState<Shown | null>(null);
   /** The model file that the 3D view shows. It can be an older one than that of `shown`. */
   const [inView, setInView] = useState<ArrayBuffer | null>(null);
   const [isRunning, setIsRunning] = useState(true);
   const [problem, setProblem] = useState<EngineError | null>(null);
-  const [exported, setExported] = useState<ExportState | null>(null);
+  const [ownExport, setOwnExport] = useState<ExportState | null>(null);
+  const exported = props.onExported ? (props.exported ?? null) : ownExport;
+  const setExported = props.onExported ?? setOwnExport;
   const lastRun = useRef(0);
 
   const run = useCallback(async () => {
@@ -69,6 +82,9 @@ export const Design = memo(function Design({ id, name, source, onMeasured }: Pro
       setExported({ step: "failed", error: toEngineError(error) });
     }
   }
+
+  const step = isRunning ? "drawing" : problem ? "failed" : inView && inView === shown?.glb ? "shown" : "drawing";
+  useEffect(() => onView?.({ id, source, step }), [id, source, step, onView]);
 
   const progress = isRunning
     ? shown

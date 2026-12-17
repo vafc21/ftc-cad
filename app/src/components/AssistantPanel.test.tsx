@@ -8,6 +8,7 @@ import "../App.css";
 import type { Report } from "../lib/engine";
 import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Settings } from "../lib/settings";
+import { shownSource } from "../state/session";
 import { Workspace, openSession } from "../state/workspace";
 import { CLAW, FakeServer, JOB, JOB_2, json, proposalFor, savedSettings } from "../testingServer";
 import { frames } from "../testing";
@@ -32,11 +33,18 @@ afterEach(() => {
   clearMocks();
 });
 
+/** The 3D view shows what is open at once. */
+const seen = (state: ReturnType<Workspace["getState"]>) => {
+  const session = openSession(state);
+  const source = session && shownSource(session);
+  return session && source !== null ? { id: session.project.id, source, step: "shown" as const } : null;
+};
+
 function Panel() {
   const state = useSyncExternalStore(workspace.subscribe, workspace.getState);
   return (
     <div className="app">
-      <AssistantPanel state={state} workspace={workspace} onOpenSettings={openSettings} />
+      <AssistantPanel state={state} workspace={workspace} view={seen(state)} onOpenSettings={openSettings} />
     </div>
   );
 }
