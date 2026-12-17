@@ -17,7 +17,7 @@ from mcp.types import ImageContent, TextContent
 
 from ftccad_server.hub import Hub
 from ftccad_server.protocol import Picture, Report, ToolCall, ToolError, ToolResult
-from ftccad_server.tools import JobContext, ToolServer, _Job, _job
+from ftccad_server.tools import MAX_REPORT, JobContext, ToolServer, _for_ai, _Job, _job
 
 LAPTOP = "desk"
 PNG = b"\x89PNG\r\n\x1a\n" + b"not really a picture"
@@ -208,6 +208,75 @@ async def test_run_returns_the_report_and_remembers_it(rig):
         assert ctx.verified_source == OLD
         assert ctx.report == report
         assert rig.laptop.calls[0].source == OLD and rig.laptop.calls[0].job_id == ctx.job_id
+
+
+def big_report(holes=0, parts=1, sizes=1, poses=2, diameter=lambda n: 5.0) -> Report:
+    return Report(
+        sizes={f"size_{n}": float(n) for n in range(sizes)}, total_size=[400.0, 400.0, 6.0],
+        parts=[{"name": f"plate_{n}", "size": [400.0, 400.0, 6.0], "volume": 771504.4408, "valid": True}
+               for n in range(parts)],
+        holes=[{"part": "plate_0", "diameter": diameter(n), "center": [n % 40 * 9.75, n // 40 * 9.75, 3.0],
+                "axis": [0.0, 0.0, 1.0], "depth": 6.0} for n in range(holes)],
+        poses=[f"pose_{n}" for n in range(poses)], connections=0)
+
+
+async def test_a_long_report_is_shortened_for_the_ai_only(rig):
+    ctx, token = rig.open()
+    full = big_report(holes=1600, diameter=lambda n: 3.2 if n % 100 == 0 else 5.0)
+
+    async def big(call):
+        return ToolResult(call_id=call.call_id, ok=True, report=full)
+
+    rig.laptop.handle = big
+    async with rig.session(token) as session:
+        text = text_of(await session.call_tool("run_design", {}))
+    assert len(json.dumps(full.model_dump())) > 140_000 and len(text) <= MAX_REPORT == 30_000
+    assert ctx.report == full.model_dump() and ctx.verified_source == OLD   # what the app and the proposal get
+    short = json.loads(text)
+    assert text.startswith('{"shortened": "This report was too long')   # what it sees first
+    *first, rest = short.pop("holes")
+    assert len(first) >= 100 and first == full.model_dump()["holes"][:len(first)]
+    assert rest == f"... and {1600 - len(first):,} more holes"
+    assert short.pop("holes_by_diameter") == {"5.0": 1584, "3.2": 16}
+    del short["shortened"]
+    assert short == {name: value for name, value in full.model_dump().items() if name != "holes"}
+
+
+def test_a_report_is_only_shortened_above_the_limit():
+    report = big_report(holes=1600).model_dump()
+    while len(json.dumps(report)) > MAX_REPORT:
+        report["holes"].pop()
+    assert len(report["holes"]) > 250
+    assert _for_ai(report) == json.dumps(report)
+    report["poses"] += ["another"] * 10
+    assert "shortened" in json.loads(_for_ai(report))
+
+
+def test_every_long_list_is_shortened():
+    """As many entries as the app allows in each list."""
+    report = big_report(5000, 5000, 5000, 5000, diameter=lambda n: n / 1000 if n < 4000 else 5.0).model_dump()
+    text = _for_ai(report)
+    assert len(text) <= MAX_REPORT
+    short = json.loads(text)
+    kept = len(short["holes"]) - 1
+    assert kept >= 25
+    for name in ("parts", "holes", "poses"):
+        assert short[name] == [*report[name][:kept], f"... and {5000 - kept:,} more {name}"]
+    sizes = list(short["sizes"].items())
+    assert sizes == [*list(report["sizes"].items())[:kept], ("...", f"and {5000 - kept:,} more sizes")]
+    counts = short["holes_by_diameter"]
+    assert list(counts.items())[0] == ("5.0", 1000)   # the most common first
+    assert len(counts) == kept + 1 and sum(counts.values()) == 5000 and "other diameters" in counts
+
+
+def test_the_longest_names_the_app_allows_fit_too():
+    report = big_report(5000, 5000, 5000, 5000).model_dump()
+    name = "\U0001f916" * 99
+    for entries in (report["parts"], report["holes"]):
+        for entry in entries:
+            entry["part" if "part" in entry else "name"] = name
+    report["poses"] = [name] * 5000
+    assert len(_for_ai(report)) <= MAX_REPORT
 
 
 async def test_run_error_is_returned_as_text_with_line(rig):

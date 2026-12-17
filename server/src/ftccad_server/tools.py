@@ -16,6 +16,7 @@ import hmac
 import json
 import logging
 import secrets
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -29,9 +30,13 @@ from .hub import Hub, LaptopGone
 from .protocol import ToolError, ToolName, ToolResult, clean_text
 
 MAX_SOURCE = 200_000          # characters in a draft
+MAX_REPORT = 30_000           # characters of a report for the AI, whose programs cut or refuse long answers
+MOST_KEPT = 200               # entries of each list in a shortened report; fewer if it is still too long
 VIEWS = ("iso", "front", "top", "right")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
+SHORTENED = ("This report was too long for you, so its long lists show only their first entries. "
+             "The student's app has all of it.")
 GONE_TEXT = "The laptop is not reachable any more. Stop now: do not call any more tools."
 STOPPED_TEXT = "This job was stopped. Do not call any more tools."
 
@@ -172,7 +177,7 @@ class ToolServer:
             report = result.report.model_dump()
             job.ctx.verified_source = source
             job.ctx.report = report
-            return json.dumps(report)
+            return _for_ai(report)
 
         @server.tool(description="Returns pictures of the draft from four sides (iso, front, top, right). "
                                  "Use it when the shape matters, not only the sizes.")
@@ -222,6 +227,33 @@ class ToolServer:
         if result.error is not None:
             return _error_text(result.error)
         return "The laptop sent an answer that does not fit this tool."
+
+
+def _for_ai(report: dict) -> str:
+    """The report as JSON. If that is too long, only the first entries of its long lists, and it says so."""
+    text, keep = json.dumps(report), MOST_KEPT
+    while len(text) > MAX_REPORT and keep:
+        text = json.dumps(_shortened(report, keep))
+        keep //= 2
+    return text
+
+
+def _shortened(report: dict, keep: int) -> dict:
+    """At most `keep` entries of each list, then a line that says how many more there are."""
+    short = {"shortened": SHORTENED, **report}
+    for name in ("parts", "holes", "poses"):
+        more = len(report[name]) - keep
+        if more > 0:
+            short[name] = [*report[name][:keep], f"... and {more:,} more {name}"]
+    sizes = list(report["sizes"].items())
+    if len(sizes) > keep:
+        short["sizes"] = {**dict(sizes[:keep]), "...": f"and {len(sizes) - keep:,} more sizes"}
+    if len(report["holes"]) > keep:
+        counts = Counter(str(hole["diameter"]) for hole in report["holes"]).most_common()
+        short["holes_by_diameter"] = dict(counts[:keep])
+        if len(counts) > keep:
+            short["holes_by_diameter"]["other diameters"] = sum(count for _, count in counts[keep:])
+    return short
 
 
 def _is_png(data: str) -> bool:
