@@ -71,6 +71,8 @@ export interface SessionState {
   report?: Report;
   /** A newer version, from another laptop. Only the user loads it. */
   newer?: Version;
+  /** The server could not be asked for a newer version. */
+  isUnchecked: boolean;
   /** Jobs before the newest one, oldest first. */
   earlier: Job[];
   job?: Job;
@@ -97,6 +99,7 @@ export type SessionEvent =
    * open, so a newer one is only offered.
    */
   | { type: "opened" | "lookedUp"; project: { id: string; name: string }; version: Version }
+  | { type: "unchecked"; projectId: string }
   | { type: "gotLatest"; projectId: string }
   | { type: "typed"; projectId: string; text: string }
   | { type: "sent"; projectId: string; model: string; effort: Effort }
@@ -156,8 +159,10 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
     case "lookedUp": {
       const { id, name } = event.project;
       const next = event.type === "opened" ? withVersion : withOffer;
-      return change(id, (s) => next({ ...s, project: { id, name } }, event.version));
+      return change(id, (s) => next({ ...s, project: { id, name }, isUnchecked: false }, event.version));
     }
+    case "unchecked":
+      return change(event.projectId, (s) => ({ ...s, isUnchecked: true }));
     case "gotLatest":
       return change(event.projectId, (s) => (s.newer ? withVersion(s, s.newer) : s));
     case "typed":
@@ -200,6 +205,7 @@ const empty = (id: string): SessionState => ({
   project: { id, name: "" },
   version: null,
   source: null,
+  isUnchecked: false,
   earlier: [],
   draft: "",
   isSending: false,

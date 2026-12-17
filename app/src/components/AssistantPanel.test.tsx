@@ -338,6 +338,20 @@ test("a Keep that did not work says so above the buttons", async () => {
   await expect.element(page.getByText("Version 2 is available.")).not.toBeInTheDocument();
 });
 
+test("it says if it could not be checked whether there is a newer version", async () => {
+  await opened();
+  const note = page.getByText("Could not check for a newer version.");
+  expect(note.query()).toBeNull();
+  server.intercept = () => json(503, { error: "Busy." });
+  await workspace.open(CLAW);
+  await expect.element(note).toBeVisible();
+  await message.fill("hello");
+  await expect.element(sendButton).toBeEnabled();
+  server.intercept = () => null;
+  await workspace.open(CLAW);
+  await expect.element(note).not.toBeInTheDocument();
+});
+
 test("a change that is undone says so", async () => {
   await opened();
   server.send(state("running"), proposalFor("claw new"), state("done"));

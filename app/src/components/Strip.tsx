@@ -28,7 +28,8 @@ export function Strip({ session, isOn, workspace, onDecided }: Props) {
   const isReady = !isSending && !isRunning && !!proposal;
   const hasFailed = !isSending && !isRunning && !proposal && job?.state === "failed";
   const isOffered = !proposal && !!newer;
-  const isEmpty = !isSending && !isRunning && !isReady && !hasFailed && !notice && !isOffered;
+  const isUnchecked = isOn && session.isUnchecked;
+  const isEmpty = ![isSending, isRunning, isReady, hasFailed, notice, isOffered, isUnchecked].some(Boolean);
   const state = isSending ? "Sending" : isRunning ? (job.isStopping ? "Stopping" : RUNNING[job.state]) : null;
 
   return (
@@ -82,6 +83,11 @@ export function Strip({ session, isOn, workspace, onDecided }: Props) {
         <button type="button" onClick={() => workspace.type(job.message!)}>
           Use this message again
         </button>
+      )}
+      {isUnchecked && (
+        <p className="quiet" role="status">
+          Could not check for a newer version.
+        </p>
       )}
       {isOffered && (
         <div className="line">

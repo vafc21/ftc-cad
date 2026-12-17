@@ -201,8 +201,8 @@ test("a project that was open before opens without the server", async () => {
   expect(session().source).toBe("claw 1");
   server.drop();
   server.holdBack = new Promise(() => {}); // and nobody answers
-  void workspace.open(ARM);
-  expect(session().source).toBe("arm 2"); // at once
+  expect(await workspace.open(ARM)).toBeNull(); // without waiting
+  expect(session().source).toBe("arm 2");
 });
 
 test("of two projects that are opened quickly, the last one counts", async () => {
@@ -272,6 +272,38 @@ test("a project that is opened again loads its newest version at once", async ()
   await workspace.open(CLAW);
   expect(new Set(seen)).toEqual(new Set(["claw 2"])); // never the old one first
   expect(session().newer).toBeUndefined();
+});
+
+test.for(["busy", "unreachable"] as const)("a known project that can't be looked up (%s) says so, until it worked", async (kind) => {
+  await started();
+  await workspace.open(ARM);
+  server.projects[0].versions.push("claw 2");
+  server.intercept = (request) => {
+    if (!request.startsWith("GET /projects/")) return null;
+    return kind === "busy" ? json(503, { error: "Busy." }) : "unreachable";
+  };
+  expect(await workspace.open(CLAW)).toBeNull();
+  expect(session()).toMatchObject({ version: 1, isUnchecked: true });
+  await seconds(12);
+  expect(session().isUnchecked).toBe(true);
+  server.intercept = () => null;
+  await seconds(5);
+  expect(session()).toMatchObject({ version: 1, newer: { n: 2 }, isUnchecked: false }); // it was on screen already
+});
+
+test("a project that stays on screen while it is looked up says so too", async () => {
+  await started();
+  server.send(state("running"));
+  server.intercept = (request) => (request.startsWith("GET /projects/") ? json(503, { error: "Busy." }) : null);
+  await workspace.open(CLAW);
+  await seconds(0);
+  expect(session().isUnchecked).toBe(true);
+  server.drop();
+  await seconds(1);
+  expect(session().isUnchecked).toBe(true); // the lookup after a reconnect fails as well
+  server.intercept = () => null;
+  await seconds(5);
+  expect(session().isUnchecked).toBe(false);
 });
 
 test("a project with an open change or a running job keeps its version when it is opened again", async () => {

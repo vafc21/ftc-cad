@@ -264,11 +264,19 @@ export class Workspace {
       else if (this.#lastProject !== null) await this.#openLast(this.#lastProject);
       this.#set({ isOpening: false });
     } catch (error) {
-      if (this.#client !== client || client.status !== "on") return; // the next connection does it
+      if (this.#client !== client) return;
       this.#set({ isOpening: false });
-      const { status } = error as ServerError;
-      if (status === 0 || status >= 500) this.#timers.retry = setTimeout(() => void this.#refresh(), RETRY_MS);
+      const { openId, sessions } = this.#state;
+      if (openId !== null && sessions[openId]) this.#dispatch({ type: "unchecked", projectId: openId });
+      this.#refreshLater(error as ServerError);
     }
+  }
+
+  /** Unless it would fail again. Without a connection, the next one does it. */
+  #refreshLater({ status }: ServerError): void {
+    clearTimeout(this.#timers.retry);
+    if (this.#client?.status !== "on" || (status !== 0 && status < 500)) return;
+    this.#timers.retry = setTimeout(() => void this.#refresh(), RETRY_MS);
   }
 
   /**
@@ -330,15 +338,21 @@ export class Workspace {
     const opened = ++this.#opened;
     const { openId, sessions, connection } = this.#state;
     const known = (sessions[id]?.version ?? null) !== null ? sessions[id] : null;
-    if (known && (id === openId || known.proposal || isBusy(known) || connection !== "on")) {
+    const stays = known && (id === openId || known.proposal || isBusy(known) || connection !== "on");
+    const failed = (error: ServerError) => {
+      if (this.#state.sessions[id]) this.#dispatch({ type: "unchecked", projectId: id });
+      if (this.#opened === opened) this.#refreshLater(error);
+    };
+    if (stays) {
       this.#show(id);
-      this.#lookUp(id, "lookedUp").catch(() => {}); // the next connection asks again
+      this.#lookUp(id, "lookedUp").catch(failed); // nobody has to wait for it
       return null;
     }
     try {
       await this.#lookUp(id, "opened");
     } catch (error) {
       if (!known) return (error as Error).message;
+      failed(error as ServerError);
     }
     if (this.#opened === opened) this.#show(id);
     return null;
