@@ -69,7 +69,9 @@ function Steps({ steps, isWorking = false }: { steps: Step[]; isWorking?: boolea
 
 function stepText({ tool, isOk, pictures }: Step): string {
   if (tool === "take_pictures") return isOk ? `Took ${count(pictures, "picture")} of it` : "Could not take pictures of it";
-  return isOk ? "Ran the design: no errors" : "Ran the design: it had an error";
+  if (tool === "run_design") return isOk ? "Ran the design: no errors" : "Ran the design: it had an error";
+  return "Could not do a step this app doesn't know"; // a newer server's, answered as unknown
+
 }
 
 /** Only what the app knows, see `isWhole`. */

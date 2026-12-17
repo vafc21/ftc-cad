@@ -171,10 +171,11 @@ test("the steps of a job are lines, and fold into one when it ends", async () =>
   await send("make a plate");
   server.send(state("running"), toolCall("run_design", 1));
   runDesign.mockRejectedValueOnce({ kind: "build", message: "The hole is too big.", line: 4 });
-  server.send(toolCall("run_design", 2, "bad"), toolCall("take_pictures", 3));
+  server.send(toolCall("run_design", 2, "bad"), toolCall("take_pictures", 3), toolCall("measure_gears", 4));
   const steps = () => [...document.querySelectorAll(".steps li")].map((step) => step.textContent);
   await vi.waitFor(() =>
     expect(steps().sort()).toEqual([
+      "Could not do a step this app doesn't know",
       "Ran the design: it had an error",
       "Ran the design: no errors",
       "Took 2 pictures of it",
@@ -183,7 +184,7 @@ test("the steps of a job are lines, and fold into one when it ends", async () =>
   );
   expect(document.querySelector(".steps li:last-child")!.textContent).toBe("Working on the next step");
   server.send(text("All done."), state("done"));
-  const worked = chat.getByText("Worked under 1 min, 3 steps");
+  const worked = chat.getByText("Worked under 1 min, 4 steps");
   await expect.element(worked).toBeVisible();
   expect(chat.getByText("Took 2 pictures of it").element().checkVisibility()).toBe(false);
   expect(page.getByText("Working on the next step").query()).toBeNull();
