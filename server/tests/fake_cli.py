@@ -198,6 +198,15 @@ def lost_chat(program: Program) -> int | None:
     return 1
 
 
+def lost_chat_unsaid(program: Program) -> int | None:
+    """As `lost_chat`, but Claude's final line does not say what went wrong."""
+    if program.resumed is None:
+        return answer_only(program)
+    program.line(type="result", subtype="error_during_execution", is_error=True, errors=[])
+    print(f"No conversation found with session ID: {program.resumed}", file=sys.stderr)
+    return 1
+
+
 def crash(program: Program) -> int:
     print("starting up\n\x1b[31mError: the disk is full\x1b[0m\n", file=sys.stderr)
     return 3
@@ -263,6 +272,22 @@ def gate(program: Program) -> None:
     program.finish()
 
 
+def plate_then_wait(program: Program) -> None:
+    """Runs its change at once, but finishes only when the test says so."""
+    program.begin()
+    program.tool("write_design", source=PLATE)
+    program.tool("run_design")
+    program.say("The plate is ready.")
+    program.wait_for_file()
+    program.finish()
+
+
+def talkative(program: Program) -> None:
+    program.begin()
+    program.say("start " + "word " * 30_000 + "end")
+    program.finish()
+
+
 def leaves_early(program: Program) -> None:
     """Ends while its last tool call is still open."""
     program.begin()
@@ -280,7 +305,7 @@ def login(program: Program) -> int:
 
 MODES = {mode.__name__: mode for mode in (
     plate, answer_only, unverified, unverified_bad, limit, bad_model, hang, stubborn, leaves_helper, slow_helper,
-    odd_session, lost_chat, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login)}
+    odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login)}
 
 
 class FakeClaude(ClaudeAdapter):

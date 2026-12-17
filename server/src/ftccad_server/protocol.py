@@ -88,6 +88,12 @@ class JobStop(_Model):
     job_id: Uuid4
 
 
+class JobDismiss(_Model):
+    """This laptop has dealt with a finished job (undone, or read and closed): don't send it again."""
+    type: Literal["job.dismiss"] = "job.dismiss"
+    job_id: Uuid4
+
+
 class ToolResult(_Model):
     type: Literal["tool.result"] = "tool.result"
     call_id: Uuid4
@@ -147,7 +153,7 @@ class ErrorMsg(_Model):
     message: Text
 
 
-ClientMessage = Annotated[JobStart | JobStop | ToolResult, Field(discriminator="type")]
+ClientMessage = Annotated[JobStart | JobStop | JobDismiss | ToolResult, Field(discriminator="type")]
 ServerMessage = Annotated[
     JobStateMsg | JobText | ToolCall | JobProposal | ErrorMsg, Field(discriminator="type")
 ]

@@ -20,6 +20,8 @@ from functools import partial
 from importlib.resources import files
 from typing import Any
 
+from pydantic import ValidationError
+
 from .adapters import (
     Adapter, Failed, Finished, Session, Text, Trouble, classify, is_session_id, load_models, stdin_text,
 )
@@ -33,6 +35,7 @@ log = logging.getLogger(__name__)
 
 MAX_MESSAGE = 20_000      # characters in the student's message
 MAX_REASON = 300          # characters of a reason on screen
+MAX_KEPT_TEXT = 100_000   # characters of a finished job's text that outlive a restart
 MAX_LINE = 4 * 2**20      # bytes in an output line; longer ones hold pictures and are skipped
 STDERR_TAIL = 8192        # bytes of stderr that are kept
 LAST_OUTPUT_S = 2         # after the program ended, for what is still in its pipes
@@ -53,7 +56,7 @@ class Refused(Exception):
 
 
 class _Stopped(Exception):
-    """The job was told to stop."""
+    """The job must end now: its laptop stopped it, or the server is stopping."""
 
 
 class _JobFailed(Exception):
@@ -76,21 +79,22 @@ class _Visible:
     row. Blank text is held back until something visible follows, so it also works across pieces."""
 
     def __init__(self):
-        self.started = False
+        self.text = ""   # all that was shown
         self._held: list[str] = []
 
     def add(self, text: str) -> str:
         """What to show now; often less or more than `text`."""
         if not text.strip():
-            if self.started:
+            if self.text:
                 self._held.append(text)   # not joined yet: a long run in many pieces would take for ever
             return ""
-        text = "".join(self._held) + text if self.started else text.lstrip()
+        text = "".join(self._held) + text if self.text else text.lstrip()
         shown = text.rstrip()
-        self.started = True
         self._held = [text[len(shown):]]
         # Without the first group every blank of a long run would be tried as a start.
-        return re.sub(r"(?<![^\S\n])(?:[^\S\n]*\n){3,}", "\n\n", shown)
+        shown = re.sub(r"(?<![^\S\n])(?:[^\S\n]*\n){3,}", "\n\n", shown)
+        self.text += shown
+        return shown
 
 
 @dataclass
@@ -109,8 +113,8 @@ class _Said:
         return self.exit_code == 0 and self.finished is not None and self.failed is None
 
     def lost_chat(self) -> bool:
-        if self.failed is not None:
-            return self.failed.kind == "session"
+        if self.failed is not None and self.failed.kind == "session":
+            return True
         return self.exit_code != 0 and any(classify(line) == "session" for line in self._error_lines())
 
     def why(self) -> str:
@@ -218,18 +222,33 @@ class Jobs:
         job.stopped = True
         job.stopping.set()
 
+    def forget(self, laptop_id: str, job_id: str) -> bool:
+        """Stops sending a finished job to its laptop again. False if it is not finished yet."""
+        if job_id in self._jobs:
+            return False
+        self._hub.forget(laptop_id, job_id)
+        return True
+
+    def dismiss(self, laptop_id: str, job_id: str) -> None:
+        """The laptop has dealt with a finished job, so it isn't sent again, also after a restart."""
+        if self.forget(laptop_id, job_id):
+            try:
+                self._store.dismiss_job(job_id, laptop_id)
+            except sqlite3.Error:   # then it comes back after a restart and is dismissed again
+                log.warning("job %s: that it was dismissed could not be saved", job_id)
+
     # ---- for the start and the end of the server ----
 
     async def recover(self) -> None:
-        """Fails the jobs that the last run of the server left unfinished. Their laptops hear it
-        when they connect."""
-        for job in self._store.fail_running_jobs(RESTARTED):
-            await self._hub.send(job["laptop_id"], JobStateMsg(
-                job_id=job["id"], project_id=job["project_id"], state="failed", reason=RESTARTED))
+        """Fails the jobs that a crash left unfinished, and gives the hub back what the laptops have
+        not dealt with yet."""
+        self._store.fail_running_jobs(RESTARTED)
+        for result in self._store.unseen_results():
+            for message in _as_messages(result):
+                await self._hub.send(result["laptop_id"], message)
 
     async def close(self) -> None:
-        """Ends every AI program and saves the drafts. The jobs stay unfinished in the store, so
-        that `recover` tells their laptops at the next start."""
+        """Ends every AI program and saves the drafts. The jobs end as they would after a crash."""
         self._closing = True
         for job in self._jobs.values():
             job.stopping.set()
@@ -282,29 +301,30 @@ class Jobs:
             if job.stopped:   # also if the program had ended well, and was still being cleared away
                 end = _End("stopped")
             job.over = True
-            cut_off = self._closing and not job.stopped and end.state == "stopped"   # see `close`
-            await self._save(job, end, cut_off)
+            await self._save(job, end)
             # The place and the project are free before the laptop hears of the end: it may ask again at once.
             del self._jobs[job.id]
             self._fill_places()
-            if not cut_off:
-                if end.proposal is not None:
-                    job.outbox.put_nowait(end.proposal)
-                self._tell(job, end.state, end.reason)
+            if end.proposal is not None:
+                job.outbox.put_nowait(end.proposal)
+            self._tell(job, end.state, end.reason)
             job.outbox.put_nowait(None)
             await sending
         finally:
             sending.cancel()
 
-    async def _save(self, job: _Job, end: _End, cut_off: bool) -> None:
+    async def _save(self, job: _Job, end: _End) -> None:
         """Each part on its own, so that one that can't be saved does not take the others with it."""
-        parts = {}
+        text, proposal = job.visible.text, None
+        if len(text) > MAX_KEPT_TEXT:   # the end is where the AI says what it did
+            text = "…" + text[1 - MAX_KEPT_TEXT:]
+        if end.proposal is not None:
+            proposal = end.proposal.model_dump(include={"base_version", "source", "report"})
+        parts = {"end": partial(self._store.end_job, job.id, end.state, end.reason, text, proposal)}
         if end.proposal is None and job.ctx.draft != job.ctx.base_source:
             parts["draft"] = partial(self._store.save_draft, job.id, job.start.project_id, job.ctx.draft)
         if job.unsaved_chat is not None:
             parts["chat"] = job.unsaved_chat
-        if not cut_off:
-            parts["end"] = partial(self._store.set_job_state, job.id, end.state, end.reason)
         await asyncio.gather(*(self._save_part(job, name, save) for name, save in parts.items()))
 
     async def _save_part(self, job: _Job, name: str, save: Callable[[], None]) -> None:
@@ -324,7 +344,7 @@ class Jobs:
             said = await self._run_program(job)
             return await self._judge(job, said)
         except _Stopped:
-            return _End("stopped")
+            return _End("failed", RESTARTED)   # unless its laptop stopped it, see `_run`
         except LaptopGone:
             return _End("failed", offline_text(self._laptop_wait_s))
         except _JobFailed as failure:
@@ -417,7 +437,7 @@ class Jobs:
             raise _JobFailed(LOST_CHAT)
         if not said.ended_well():
             raise _JobFailed(said.why())
-        if said.finished.answer and not job.visible.started:
+        if said.finished.answer and not job.visible.text:
             self._show(job, said.finished.answer)
         if ctx.draft == ctx.base_source:
             return _End("done")
@@ -440,6 +460,20 @@ class Jobs:
         if result.report is None:
             raise _JobFailed("The laptop sent an answer that does not fit.")
         return result.report
+
+
+def _as_messages(result: dict) -> list[ServerMessage]:
+    """What the laptop saw, or would have seen, of a finished job from the store."""
+    job = {"job_id": result["id"], "project_id": result["project_id"]}
+    messages: list[ServerMessage] = [JobStateMsg(**job, state=result["state"], reason=result["reason"])]
+    if result["text"]:
+        messages.append(JobText(job_id=result["id"], text=result["text"], reset=True))
+    if result["proposal"] is not None:
+        try:
+            messages.append(JobProposal(**job, **result["proposal"]))
+        except ValidationError:   # saved by another version of the server, which must not stop this one
+            log.error("job %s: its saved proposal can't be read", result["id"])
+    return messages
 
 
 async def _feed(stdin: asyncio.StreamWriter, message: bytes) -> None:

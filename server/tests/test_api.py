@@ -21,7 +21,7 @@ from fake_cli import PLATE, fake_adapters
 from ftccad_server.app import create_app, serve
 from ftccad_server.config import ConfigError, Settings
 from ftccad_server.protocol import (
-    ErrorMsg, JobProposal, JobStart, JobStop, ToolCall, dump, parse_server,
+    ErrorMsg, JobDismiss, JobProposal, JobStart, JobStop, ToolCall, dump, parse_server,
 )
 from ftccad_server.store import Busy, Store
 from test_jobs import Launches, Messages, good, locked, report_for, running
@@ -81,13 +81,14 @@ class App:
 
 
 class Server:
-    def __init__(self, settings, app, launches, adapters):
+    def __init__(self, settings, app, launches, adapters, before=None):
         self.settings, self.app, self.launches, self.adapters = settings, app, launches, adapters
         self.store = app.state.store
         self.host = f"[{settings.public_host}]" if ":" in settings.public_host else settings.public_host
-        self.keys = {}
-        self.add_laptop("desk")
-        self.project = self.store.create_project("claw", "subsystem")
+        self.keys = before.keys if before else {}
+        if before is None:
+            self.add_laptop("desk")
+        self.project = before.project if before else self.store.create_project("claw", "subsystem")
 
     def add_laptop(self, name):
         self.keys[name] = self.store.add_laptop(name)
@@ -122,7 +123,8 @@ async def job_of(app):
 
 
 @contextlib.asynccontextmanager
-async def serving(tmp_path, host="127.0.0.1"):
+async def serving(tmp_path, host="127.0.0.1", before=None):
+    """A server; with `before` it is that one, started again on the same data."""
     settings = Settings(tmp_path / "data", host, free_port(host), free_port())
     adapters, launches = fake_adapters("plate", settings.mcp_port), Launches()
     app = create_app(settings, adapters, launches)
@@ -130,7 +132,7 @@ async def serving(tmp_path, host="127.0.0.1"):
     task = asyncio.create_task(serve(app, settings, stop))
     await asyncio.sleep(0)   # its ports are open now; a request waits until they are served
     try:
-        yield Server(settings, app, launches, adapters)
+        yield Server(settings, app, launches, adapters, before)
     finally:
         stop.set()
         await task
@@ -352,6 +354,35 @@ async def test_a_job_from_message_to_kept_version(server):
         await again.send(JobStop(job_id=job))
         assert await again.error() == "That job is not running."
         assert len(again.got) == 1   # nothing was sent again
+
+
+@pytest.mark.parametrize("answer", ["keep", "dismiss"])
+async def test_a_result_survives_a_restart_until_the_laptop_has_dealt_with_it(tmp_path, answer):
+    async with serving(tmp_path) as server:
+        server.mode("plate_then_wait")
+        async with server.ws() as desk:
+            await desk.send(server.ask(str(tmp_path / "go")))
+            job = await job_of(desk)
+            await desk.got.said(job, "ready")
+        (tmp_path / "go").touch()
+        await asyncio.wait(server.app.state.jobs._tasks)
+    async with serving(tmp_path, before=server) as server, server.ws() as desk, server.http() as http:
+        proposal = await desk.got.until(lambda m: isinstance(m, JobProposal))
+        assert proposal == JobProposal(job_id=job, project_id=server.project, base_version=1, source=PLATE,
+                                       report=report_for(PLATE))
+        assert desk.got.states(job) == ["done"] and desk.got.text(job) == "The plate is ready."
+        if answer == "keep":
+            kept = await http.post(f"/projects/{server.project}/versions",
+                                   json={"base_version": 1, "source": proposal.source, "job_id": job})
+            assert kept.json() == {"n": 2}
+        else:
+            await desk.send(JobDismiss(job_id=job))
+            await desk.send("{nope")
+            assert await desk.error() == "That is not valid JSON."   # so the dismiss was handled
+    async with serving(tmp_path, before=server) as server, server.ws() as desk:
+        await desk.send("{nope")
+        await desk.error()
+        assert len(desk.got) == 1   # nothing was sent before it
 
 
 async def test_a_bad_message_gets_an_error_and_the_connection_stays(server):
@@ -608,7 +639,7 @@ async def test_a_signal_stops_the_programs_then_the_server_and_the_next_start_te
         for pid in pids:
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
-        assert desk.got.states(job) == ["queued", "running"]
+        assert desk.got.states(job) == ["queued", "running", "failed"]
     assert f"job {job}: running" in command.log
     for secret in (command.key, "secret wish", "build123d", "Working.", "Traceback"):
         assert secret not in command.log

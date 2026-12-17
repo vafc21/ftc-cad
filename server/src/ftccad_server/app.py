@@ -28,7 +28,7 @@ from .hub import Hub
 from .jobs import BROKEN, Jobs, Refused
 from .launch import Launcher
 from .protocol import (
-    BadMessage, ErrorMsg, JobStart, JobStop, ServerMessage, Text, ToolResult, dump, parse_client,
+    BadMessage, ErrorMsg, JobDismiss, JobStart, JobStop, ServerMessage, Text, ToolResult, dump, parse_client,
 )
 from .store import Busy, NotFound, Store, VersionConflict
 from .tools import MAX_SOURCE, ToolServer
@@ -189,7 +189,7 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs) -> None:
         except VersionConflict as conflict:
             return _error(409, str(conflict), latest=conflict.latest)
         if body.job_id is not None:
-            hub.forget(laptop_id, body.job_id)   # or the laptop would be offered it again
+            jobs.forget(laptop_id, body.job_id)   # the store has already marked it as dealt with
         return {"n": n}
 
     @app.websocket("/ws")
@@ -234,6 +234,8 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs) -> None:
                 case JobStop(job_id=job_id):
                     if not await jobs.stop(laptop_id, job_id):
                         return "That job is not running."
+                case JobDismiss(job_id=job_id):
+                    jobs.dismiss(laptop_id, job_id)
                 case ToolResult() as result:
                     hub.resolve(laptop_id, result)   # too late is normal, after a stop for example
                 case None:

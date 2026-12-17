@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import secrets
 import sqlite3
@@ -63,6 +64,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     laptop_id TEXT NOT NULL REFERENCES laptops(id),
     state TEXT NOT NULL,
     reason TEXT,
+    text TEXT NOT NULL DEFAULT '',
+    proposal TEXT,
+    dismissed INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 """
@@ -95,6 +99,7 @@ def _hash(key: str) -> str:
 
 
 _JOB = "id, project_id, laptop_id, state, reason"
+_FINISHED = "state IN ('done','failed','stopped')"
 
 
 def _job(row: tuple) -> dict:
@@ -247,6 +252,8 @@ class Store:
                 "VALUES (?,?,?,?,?,?)",
                 (project_id, latest + 1, source, _now(), laptop_id, job_id),
             )
+            # In the same step, or a kept change could be offered again.
+            db.execute(f"UPDATE jobs SET dismissed=1 WHERE id=? AND {_FINISHED}", (job_id,))
         return latest + 1
 
     # drafts and AI sessions
@@ -293,27 +300,42 @@ class Store:
                 (job_id, project_id, laptop_id, _now()),
             )
 
-    def set_job_state(self, job_id: str, state: str, reason: str | None = None) -> None:
+    def set_job_state(self, job_id: str, state: str) -> None:
+        """For a job that goes on; `end_job` is for the end."""
         with self._tx() as db:
-            db.execute("UPDATE jobs SET state=?, reason=? WHERE id=?", (state, reason, job_id))
+            db.execute("UPDATE jobs SET state=? WHERE id=?", (state, job_id))
+
+    def end_job(self, job_id: str, state: str, reason: str | None, text: str, proposal: dict | None) -> None:
+        """Keeps all that the laptop must see of a finished job. `proposal` is plain JSON data."""
+        with self._tx() as db:
+            db.execute(
+                "UPDATE jobs SET state=?, reason=?, text=?, proposal=? WHERE id=?",
+                (state, reason, text, json.dumps(proposal) if proposal else None, job_id),
+            )
 
     def get_job(self, job_id: str) -> dict | None:
         with self._tx(write=False) as db:
             row = db.execute(f"SELECT {_JOB} FROM jobs WHERE id=?", (job_id,)).fetchone()
         return _job(row) if row else None
 
-    def fail_running_jobs(self, reason: str) -> list[dict]:
-        """For the start of the server: fails every unfinished job. Returns each laptop's newest job
-        of a project if it ended this way, now or at an earlier start, since the laptop may not
-        have connected in between to hear about it."""
+    def fail_running_jobs(self, reason: str) -> None:
+        """For the start of the server: nothing that was unfinished goes on."""
         with self._tx() as db:
-            db.execute(
-                "UPDATE jobs SET state='failed', reason=? WHERE state NOT IN ('done','failed','stopped')",
-                (reason,),
-            )
+            db.execute(f"UPDATE jobs SET state='failed', reason=? WHERE NOT {_FINISHED}", (reason,))
+
+    def unseen_results(self) -> list[dict]:
+        """Each laptop's newest job of each project, with its text and proposal, unless the laptop
+        has dealt with it. A dismissed one does not bring back the one before it."""
+        with self._tx(write=False) as db:
             rows = db.execute(
-                f"SELECT {_JOB} FROM jobs WHERE state='failed' AND reason=? AND rowid IN "
-                "(SELECT MAX(rowid) FROM jobs GROUP BY project_id, laptop_id) ORDER BY rowid",
-                (reason,),
+                f"SELECT {_JOB}, text, proposal FROM jobs WHERE {_FINISHED} AND NOT dismissed "
+                "AND rowid IN (SELECT MAX(rowid) FROM jobs GROUP BY project_id, laptop_id) "
+                "AND laptop_id IN (SELECT id FROM laptops WHERE removed_at IS NULL) ORDER BY rowid"
             ).fetchall()
-        return [_job(row) for row in rows]
+        return [{**_job(row), "text": row[-2], "proposal": json.loads(row[-1]) if row[-1] else None}
+                for row in rows]
+
+    def dismiss_job(self, job_id: str, laptop_id: str) -> None:
+        """The laptop has dealt with the job. Does nothing for another laptop's job."""
+        with self._tx() as db:
+            db.execute("UPDATE jobs SET dismissed=1 WHERE id=? AND laptop_id=?", (job_id, laptop_id))

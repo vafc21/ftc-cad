@@ -9,7 +9,7 @@ from ftccad_server import protocol
 from ftccad_server.protocol import BadMessage, parse_client, parse_server
 
 FIXTURES = Path(__file__).resolve().parents[2] / "protocol" / "fixtures"
-CLIENT_TYPES = {"job.start", "job.stop", "tool.result"}
+CLIENT_TYPES = {"job.start", "job.stop", "job.dismiss", "tool.result"}
 SERVER_TYPES = {"job.state", "job.text", "tool.call", "job.proposal", "error"}
 
 

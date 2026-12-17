@@ -553,12 +553,13 @@ async def test_the_session_is_saved_while_the_job_still_runs(rig):
     assert rig.store.get_session(rig.project, "opus") is not None
 
 
-@pytest.mark.parametrize("model", ["opus", "gpt-6-luna"])
-async def test_a_lost_chat_is_cleared_and_the_next_message_starts_afresh(rig, model):
+@pytest.mark.parametrize("mode, model", [
+    ("lost_chat", "opus"), ("lost_chat", "gpt-6-luna"), ("lost_chat_unsaid", "opus")])
+async def test_a_lost_chat_is_cleared_and_the_next_message_starts_afresh(rig, mode, model):
     gone = str(uuid.uuid4())
     rig.store.set_session(rig.project, model, gone)
     rig.store.set_session(rig.project, "haiku", "stays")
-    job = await rig.mode("lost_chat").start(model=model)
+    job = await rig.mode(mode).start(model=model)
     end = await rig.desk.got.end(job)
     assert (end.state, end.reason) == (
         "failed", "The assistant lost its earlier chat for this project. Send your message again.")
@@ -668,18 +669,8 @@ async def test_a_job_outlives_a_busy_database(rig, monkeypatch):
     monkeypatch.setattr(jobs_module, "SAVE_PAUSES_S", (0.05,) * 100)
     rig.mode("plate")
     job = await rig.start()
-    failed = tries_of(monkeypatch, rig.store, "set_job_state")
-    ended = asyncio.Event()
-    real_save = rig.jobs._save
-
-    async def save(*args):
-        failed.clear()
-        ended.set()
-        await real_save(*args)
-
-    monkeypatch.setattr(rig.jobs, "_save", save)
+    failed = tries_of(monkeypatch, rig.store, "end_job")
     with locked(rig.store):   # from before it runs until its end could not be saved
-        await ended.wait()
         await failed.wait()
         assert await rig.jobs.stop(rig.desk.id, job) is False   # too late, so the end stays as it is
         assert rig.desk.got.states(job) == ["queued", "running"]
@@ -694,17 +685,17 @@ async def test_a_job_gives_up_saving_after_a_few_tries(rig, monkeypatch):
     monkeypatch.setattr(jobs_module, "SAVE_PAUSES_S", (0.01, 0.01))
     rig.mode("limit")
     job = await rig.start()
-    tries, real = [], rig.store.set_job_state
+    tries, real = [], rig.store.end_job
 
-    def counted(job_id, state, *reason):
+    def counted(job_id, state, *rest):
         tries.append(state)
-        real(job_id, state, *reason)
+        real(job_id, state, *rest)
 
-    monkeypatch.setattr(rig.store, "set_job_state", counted)
+    monkeypatch.setattr(rig.store, "end_job", counted)
     with locked(rig.store):
         end = await rig.desk.got.end(job)   # the student hears it anyway
     assert (end.state, end.reason) == ("failed", LIMIT_TEXT)
-    assert tries == ["running", "failed", "failed", "failed"]
+    assert tries == ["failed", "failed", "failed"]
 
 
 async def test_a_draft_that_cannot_be_saved_does_not_stop_the_end_from_being_saved(rig, monkeypatch):
@@ -740,37 +731,136 @@ async def test_a_laptop_that_comes_back_gets_the_call_again_and_the_job_goes_on(
 
 # ---- the server stops and starts ----
 
+async def restarted(rig):
+    """A new server on the same data, and what a laptop sees that connects to it."""
+    await rig.jobs.close()
+    hub = WatchedHub(laptop_wait_s=1800)
+    jobs = Jobs(rig.store, hub, ToolServer(hub), rig.adapters, rig.launches, max_jobs=2, laptop_wait_s=1800)
+    await jobs.recover()
+    return jobs, await Laptop(hub, rig.desk.id).join()
+
+
+async def finished_while_away(rig, tmp_path):
+    """A job with a proposal whose laptop left before it was done."""
+    job = await rig.mode("plate_then_wait").start(str(tmp_path / "go"))
+    await rig.desk.got.said(job, "ready")
+    await rig.desk.leave()
+    (tmp_path / "go").touch()
+    assert (await rig.hub.sent.end(job)).state == "done"
+    return job
+
+
+async def test_a_result_survives_restarts_until_it_is_dismissed(rig, tmp_path):
+    job = await finished_while_away(rig, tmp_path)
+    for _ in range(2):   # seeing it is not enough
+        jobs, laptop = await restarted(rig)
+        assert laptop.got == [
+            JobStateMsg(job_id=job, project_id=rig.project, state="done"),
+            JobText(job_id=job, text="The plate is ready.", reset=True),
+            JobProposal(job_id=job, project_id=rig.project, base_version=1, source=PLATE, report=report_for(PLATE))]
+    jobs.dismiss(laptop.id, job)
+    again = await Laptop(laptop.hub, laptop.id).join()
+    assert again.got == []   # the same server
+    assert (await restarted(rig))[1].got == []
+
+
+async def test_a_newer_job_replaces_an_older_result(rig, tmp_path):
+    older = await finished_while_away(rig, tmp_path)
+    await rig.desk.join()
+    rig.change_mode("answer_only")
+    newer = await rig.start("thanks")
+    await rig.desk.got.end(newer)
+    jobs, laptop = await restarted(rig)
+    assert laptop.got.states(newer) == ["done"] and laptop.got.states(older) == []
+    assert laptop.got.proposals(older) == []
+    jobs.dismiss(laptop.id, newer)
+    assert (await restarted(rig))[1].got == []   # the older one does not come back
+
+
+async def test_dismiss_does_nothing_for_other_laptops_unknown_jobs_and_unfinished_ones(rig, tmp_path):
+    other = await rig.new_laptop("other").join()
+    rig.mode("gate", max_jobs=1)
+    job = await rig.start(str(tmp_path / "go"))
+    queued = await rig.start(str(tmp_path / "go"), project=rig.store.create_project("arm", "subsystem"))
+    await rig.desk.got.state(job, "running")
+    for unfinished in (job, queued):
+        rig.jobs.dismiss(rig.desk.id, unfinished)
+    rig.jobs.dismiss(rig.desk.id, str(uuid.uuid4()))
+    (tmp_path / "go").touch()
+    await rig.desk.got.end(queued)
+    rig.jobs.dismiss(other.id, job)
+    back = await Laptop(rig.hub, rig.desk.id).join()
+    assert back.got.states(job) == ["done"] and back.got.states(queued) == ["done"]
+    _, laptop = await restarted(rig)
+    assert laptop.got.states(job) == ["done"] and laptop.got.states(queued) == ["done"]
+
+
+async def test_dismiss_with_a_busy_database_works_until_the_next_start(rig):
+    job = await rig.mode("answer_only").start()
+    await rig.desk.got.end(job)
+    with locked(rig.store):
+        rig.jobs.dismiss(rig.desk.id, job)
+    assert (await Laptop(rig.hub, rig.desk.id).join()).got == []
+
+
+async def test_only_the_end_of_a_very_long_text_is_kept(rig):
+    job = await rig.mode("talkative").start()
+    await rig.desk.got.end(job)
+    assert len(rig.desk.got.text(job)) > 150_000   # the student saw all of it
+    _, laptop = await restarted(rig)
+    kept = laptop.got.text(job)
+    assert len(kept) == 100_000
+    assert kept.startswith("\u2026") and kept.endswith("word end")
+
+
+async def test_a_proposal_that_this_version_cannot_read_does_not_stop_the_server(rig):
+    job = str(uuid.uuid4())
+    rig.store.add_job(job, rig.project, rig.desk.id)
+    rig.store.end_job(job, "done", None, "Ready.", {"base_version": 1, "source": "x", "report": {"old": 1}})
+    _, laptop = await restarted(rig.mode("plate"))
+    assert laptop.got.states(job) == ["done"] and laptop.got.text(job) == "Ready."
+    assert laptop.got.proposals(job) == []
+
+
 async def test_server_restart_marks_running_jobs_failed(rig):
+    """After a crash: nobody could save how the jobs ended."""
     ids = []
-    for state in ("queued", "running", "done"):
+    for state in ("queued", "running", "waiting_laptop"):
         ids.append(str(uuid.uuid4()))
         rig.store.add_job(ids[-1], rig.store.create_project(state, "subsystem"), rig.desk.id)
         rig.store.set_job_state(ids[-1], state)
-    await rig.desk.leave()
-    await rig.mode("plate").jobs.recover()
-    assert [rig.store.get_job(i)["state"] for i in ids] == ["failed", "failed", "done"]
-    back = await Laptop(rig.hub, rig.desk.id).join()
-    assert [(m.job_id, m.state, m.reason) for m in back.got] == [
-        (ids[0], "failed", "The server was restarted."), (ids[1], "failed", "The server was restarted.")]
+    for _ in range(2):   # the server may start twice before the laptop connects
+        _, laptop = await restarted(rig.mode("plate"))
+        assert [(m.job_id, m.state, m.reason) for m in laptop.got] == [
+            (job, "failed", "The server was restarted.") for job in ids]
 
 
-async def test_close_stops_the_programs_saves_drafts_and_leaves_the_rest_to_the_next_start(rig):
+async def test_close_stops_the_programs_and_ends_the_jobs_as_cut_off(rig):
     rig.mode("hang", max_jobs=1)
     first = await rig.start()
-    await rig.desk.got.said(first, "Programs:")
+    text = await rig.desk.got.said(first, "Programs:")
     second = await rig.start(project=rig.store.create_project("arm", "subsystem"))
     await rig.desk.got.state(second, "queued")
     await rig.jobs.close()
     assert not running(rig.launches[0]) and len(rig.launches) == 1
     assert rig.draft(first) == PLATE
-    assert rig.store.get_job(first)["state"] == "running"
-    assert rig.store.get_job(second)["state"] == "queued"
-    assert "stopped" not in rig.desk.got.states(first) + rig.desk.got.states(second)
+    for job in (first, second):
+        assert (await rig.desk.got.end(job)).reason == "The server was restarted."
     with pytest.raises(Refused, match="^The server is stopping. Try again in a minute.$"):
         await rig.start(project=rig.store.create_project("new", "subsystem"))
-    await rig.mode("plate").jobs.recover()
-    assert (await rig.desk.got.end(first)).reason == "The server was restarted."
-    assert (await rig.desk.got.end(second)).reason == "The server was restarted."
+    _, laptop = await restarted(rig)
+    assert laptop.got.text(first) == text
+    for job in (first, second):
+        assert [(m.state, m.reason) for m in laptop.got if isinstance(m, JobStateMsg) and m.job_id == job] == [
+            ("failed", "The server was restarted.")]
+
+
+async def test_a_job_that_was_stopped_stays_stopped_when_the_server_closes(rig):
+    job = await rig.mode("stubborn").start()
+    await rig.desk.got.said(job, "Programs:")
+    assert await rig.jobs.stop(rig.desk.id, job) is True
+    await rig.jobs.close()
+    assert rig.desk.got.states(job) == ["queued", "running", "stopped"]
 
 
 async def test_close_does_not_wait_for_a_hanging_laptop(rig, monkeypatch):
@@ -832,7 +922,7 @@ def test_long_runs_of_blanks_take_no_time(size):
     shown = visible.add("a")
     shown += "".join(visible.add(blanks[i:i + size]) for i in range(0, len(blanks), size))
     shown += visible.add("b")
-    assert time.monotonic() - began < 0.5
+    assert time.monotonic() - began < 0.25   # about 0.01 s; joining each piece to the last takes 0.4 s
     assert shown == "a\n\n" + " " * 80_000 + "b"
 
 

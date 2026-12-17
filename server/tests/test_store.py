@@ -306,8 +306,10 @@ def desk(store):
 def new_job(store, project, laptop, state=None, reason=None):
     job = str(uuid.uuid4())
     store.add_job(job, project, laptop)
-    if state is not None:
-        store.set_job_state(job, state, reason)
+    if state in ("done", "failed", "stopped"):
+        store.end_job(job, state, reason, "", None)
+    elif state is not None:
+        store.set_job_state(job, state)
     return job
 
 
@@ -316,37 +318,80 @@ def test_a_job_is_queued_and_changes_state(store, desk):
     job = new_job(store, project, desk)
     assert store.get_job(job) == {
         "id": job, "project_id": project, "laptop_id": desk, "state": "queued", "reason": None}
-    store.set_job_state(job, "failed", "The limit is reached.")
+    store.set_job_state(job, "running")
+    assert store.get_job(job)["state"] == "running"
+    store.end_job(job, "failed", "The limit is reached.", "", None)
     assert store.get_job(job)["state"] == "failed"
     assert store.get_job(job)["reason"] == "The limit is reached."
     assert store.get_job(str(uuid.uuid4())) is None
 
 
-def test_jobs_left_unfinished_are_failed_and_returned(store, desk, db_path):
-    projects = [store.create_project(name, "subsystem") for name in "abcdef"]
-    left = [new_job(store, projects[0], desk), new_job(store, projects[1], desk, "running"),
-            new_job(store, projects[2], desk, "waiting_laptop")]
-    ended = [new_job(store, projects[3], desk, "done"), new_job(store, projects[4], desk, "stopped"),
-             new_job(store, projects[5], desk, "failed", "Another reason.")]
-    cut_off = Store(db_path).fail_running_jobs("The server was restarted.")
-    assert [job["id"] for job in cut_off] == left
-    assert all(job["state"] == "failed" and job["reason"] == "The server was restarted." for job in cut_off)
-    assert store.get_job(left[0]) == cut_off[0]
+def test_jobs_left_unfinished_are_failed(store, desk):
+    project = store.create_project("a", "subsystem")
+    left = [new_job(store, project, desk, state) for state in (None, "running", "waiting_laptop")]
+    ended = [new_job(store, project, desk, "done"), new_job(store, project, desk, "stopped"),
+             new_job(store, project, desk, "failed", "Another reason.")]
+    store.fail_running_jobs("The server was restarted.")
+    for job in left:
+        assert store.get_job(job)["state"] == "failed"
+        assert store.get_job(job)["reason"] == "The server was restarted."
     assert [store.get_job(job)["state"] for job in ended] == ["done", "stopped", "failed"]
     assert store.get_job(ended[2])["reason"] == "Another reason."
 
 
-def test_a_cut_off_job_is_returned_again_until_a_newer_one_replaces_it(store, desk):
-    """The server may restart twice before the laptop connects and hears about it."""
+PROPOSAL = {"base_version": 1, "source": "# \u00fc \U0001F916\n", "report": {"sizes": {"w": 60.0}, "parts": []}}
+
+
+def unseen(store):
+    return [result["id"] for result in store.unseen_results()]
+
+
+def test_a_result_is_kept_whole(store, desk, db_path):
     project = store.create_project("a", "subsystem")
-    old = new_job(store, project, desk, "running")
-    assert [job["id"] for job in store.fail_running_jobs("Restarted.")] == [old]
-    assert [job["id"] for job in store.fail_running_jobs("Restarted.")] == [old]
+    job = new_job(store, project, desk)
+    store.end_job(job, "done", None, "The plate is ready. \u00fc", PROPOSAL)
+    assert Store(db_path).unseen_results() == [{
+        "id": job, "project_id": project, "laptop_id": desk, "state": "done", "reason": None,
+        "text": "The plate is ready. \u00fc", "proposal": PROPOSAL}]
+    other = new_job(store, store.create_project("b", "subsystem"), desk)
+    store.end_job(other, "failed", "The limit is reached.", "", None)
+    result = store.unseen_results()[1]
+    assert (result["id"], result["state"], result["reason"], result["text"], result["proposal"]) == (
+        other, "failed", "The limit is reached.", "", None)
+
+
+def test_only_the_newest_result_of_each_project_and_laptop_counts(store, desk):
+    a, b = store.create_project("a", "subsystem"), store.create_project("b", "subsystem")
     other = store.laptop_for_key(store.add_laptop("other"))
-    new_job(store, project, other, "done")   # another laptop's job says nothing to this one
-    assert [job["id"] for job in store.fail_running_jobs("Restarted.")] == [old]
+    new_job(store, a, desk, "done")
+    in_b = new_job(store, b, desk, "done")
+    newest = new_job(store, a, desk, "done")
+    theirs = new_job(store, a, other, "done")   # says nothing to the first laptop
+    assert unseen(store) == [in_b, newest, theirs]
+    store.remove_laptop("other")
+    assert unseen(store) == [in_b, newest]
+
+
+def test_a_dismissed_result_is_gone_and_no_older_one_takes_its_place(store, desk):
+    project = store.create_project("a", "subsystem")
+    other = store.laptop_for_key(store.add_laptop("other"))
     new_job(store, project, desk, "done")
-    assert store.fail_running_jobs("Restarted.") == []
+    newest = new_job(store, project, desk, "done")
+    store.dismiss_job(newest, other)   # not its laptop
+    store.dismiss_job(str(uuid.uuid4()), desk)
+    assert unseen(store) == [newest]
+    store.dismiss_job(newest, desk)
+    assert unseen(store) == []
+
+
+def test_keeping_a_version_dismisses_its_job_in_the_same_step(store, desk):
+    project = store.create_project("a", "subsystem")
+    job = new_job(store, project, desk, "done")
+    with pytest.raises(VersionConflict):
+        store.keep_version(project, 2, "x", desk, job)
+    assert unseen(store) == [job]   # not kept: it is still offered
+    store.keep_version(project, 1, "x", desk, job)
+    assert unseen(store) == []
 
 
 def test_a_busy_database_is_an_error_of_its_own_after_the_wait(db_path):
