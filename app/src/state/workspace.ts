@@ -240,11 +240,14 @@ export class Workspace {
     clearTimeout(this.#timers.usage);
     if (status === "on") {
       this.#giveUpOnMessageAfter(REPLAY_MS);
+      this.#watchReading();
       void this.#refresh();
       void this.refreshUsage();
       return;
     }
     this.#set({ isOpening: false });
+    clearTimeout(this.#timers.read);
+    this.#reading = null;
     this.#dispatch({ type: "disconnected" });
     if (status === "bad_key") this.#dispatch({ type: "unanswered", notice: BAD_KEY });
   }
@@ -514,7 +517,9 @@ export class Workspace {
   #watchReading(): void {
     const session = openSession(this.#state);
     const job = session?.job;
-    const isUnread = job && isFinal(job.state) && !job.settled && !session.proposal;
+    // After a reconnect the change comes after `done`, so without a connection it may still be missing.
+    const mayLackChange = job?.state === "done" && this.#state.connection !== "on";
+    const isUnread = job && isFinal(job.state) && !job.settled && !session.proposal && !mayLackChange;
     if (isUnread && this.#reading === job.id) return;
     clearTimeout(this.#timers.read);
     this.#reading = isUnread ? job.id : null;

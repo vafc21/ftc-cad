@@ -666,6 +666,33 @@ test("after a reconnect `done` comes before the change, which must not count as 
   expect(server.receivedOf("job.dismiss")).toEqual([]);
 });
 
+test("a line that breaks between `done` and the change does not cost the change", async () => {
+  await started();
+  server.send(state("done"), text("Done.", true)); // after a reconnect, cut before the change
+  await seconds(2);
+  server.isUp = false;
+  server.drop();
+  await seconds(60);
+  server.isUp = true;
+  await seconds(15);
+  expect(server.received).toEqual([]); // the server still has it
+  server.send(state("done"), text("Done.", true), proposal("claw new"));
+  await seconds(60);
+  expect(session().proposal?.source).toBe("claw new");
+  expect(server.received).toEqual([]);
+});
+
+test("an answer without a change counts as read after the next connection too", async () => {
+  await started();
+  server.send(state("done"), text("It is 60 mm wide.", true));
+  server.drop();
+  await seconds(1);
+  await seconds(9);
+  expect(server.received).toEqual([]);
+  await seconds(1);
+  expect(server.receivedOf("job.dismiss")).toEqual([dismissed(JOB)]);
+});
+
 test("a change that was read does not count as dealt with when another project is opened and closed", async () => {
   await proposed();
   await workspace.open(ARM);
