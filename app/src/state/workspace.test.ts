@@ -150,6 +150,40 @@ test("a server that is busy right after the connection is asked again", async ()
   expect(workspace.getState().models).toHaveLength(MODELS.length);
 });
 
+test("refreshes that overlap ask again only once", async () => {
+  await started();
+  server.intercept = (request) => (request === "GET /models" ? json(503, { error: "Busy." }) : null);
+  let answer!: () => void;
+  server.holdBack = new Promise((resolve) => (answer = resolve));
+  server.drop();
+  await seconds(1);
+  server.drop();
+  await seconds(2);
+  server.holdBack = Promise.resolve();
+  answer();
+  await seconds(0);
+  server.requests = [];
+  await seconds(20);
+  expect(server.requests.filter((request) => request === "GET /models")).toHaveLength(4);
+});
+
+test("the last project of one server does not open on another", async () => {
+  let answer!: () => void;
+  workspace.start();
+  while (!server.requests.includes("GET /projects")) await Promise.resolve();
+  server.answerLater = () => new Promise((resolve) => (answer = resolve));
+  await seconds(0);
+  expect(server.requests).toContain(`GET /projects/${CLAW}`);
+  server.answerLater = () => Promise.resolve();
+  server.address = OTHER;
+  server.projects = [];
+  await workspace.saveServer(OTHER, "");
+  await seconds(0);
+  answer();
+  await seconds(0);
+  expect(workspace.getState().openId).toBeNull();
+});
+
 test("what the server will never answer is not asked again and again", async () => {
   await started();
   server.projects = [];
@@ -314,6 +348,8 @@ test("a project with an open change or a running job keeps its version when it i
   await workspace.open(CLAW);
   await seconds(0);
   expect(session()).toMatchObject({ version: 1, source: "claw 1", newer: { n: 2 } });
+  workspace.getLatest(); // not while the job runs: its change is based on version 1
+  expect(session().version).toBe(1);
   server.send(proposal("claw new"), state("done"));
   await workspace.open(ARM);
   await workspace.open(CLAW);
@@ -438,6 +474,48 @@ test("a server that never answers a message does not block the box forever", asy
     server.ping();
   }
   expect(session()).toMatchObject({ draft: "hello", isSending: false, notice: expect.stringMatching(/again/) });
+});
+
+test("a Stop that came too late is not the refusal of a message in another project", async () => {
+  await started();
+  server.send(state("running"));
+  workspace.stopJob();
+  await workspace.open(ARM);
+  workspace.type("make the arm");
+  workspace.send();
+  server.send({ type: "error", message: "That job is not running." });
+  expect(session()).toMatchObject({ isSending: true });
+  expect(session().notice).toBeUndefined();
+  server.send(state("queued", { job: JOB_2, project: ARM }));
+  expect(session()).toMatchObject({ draft: "", job: { message: "make the arm" } });
+});
+
+test("an error that is not shown is in the log", async () => {
+  const log = vi.spyOn(console, "error").mockReturnValue();
+  await started();
+  server.send({ type: "error", message: "Bad message: call_id." });
+  expect(log).toHaveBeenCalledExactlyOnceWith("The server said:", "Bad message: call_id.");
+  expect(session().notice).toBeUndefined();
+  log.mockRestore();
+});
+
+test("a job of a message that was given up on keeps its own words", async () => {
+  await started();
+  workspace.type("first");
+  workspace.send();
+  for (let i = 0; i < 3; i++) {
+    await seconds(10);
+    server.ping();
+  }
+  workspace.type("second");
+  workspace.send();
+  // The first one had arrived after all, so the second is refused.
+  server.send(state("queued"), { type: "error", message: "This project already has a job running." });
+  expect(session()).toMatchObject({
+    job: { message: "first" },
+    draft: "second",
+    notice: "This project already has a job running.",
+  });
 });
 
 test("only one message is on its way at a time, so that a refusal can't end up in the wrong project", async () => {
@@ -648,6 +726,84 @@ test("after a Keep that never arrived, Undo works as usual", async () => {
   expect(session()).toMatchObject({ version: 1, source: "claw 1", job: { settled: "undone" } });
 });
 
+test("a change that may have been kept stays in doubt until the server settles it", async () => {
+  await proposed();
+  server.intercept = (request) => (request.startsWith("POST") ? "lost" : null);
+  await workspace.keep();
+  server.intercept = (request) => (request.startsWith("POST") ? json(503, { error: "Busy." }) : null);
+  await workspace.keep(); // says nothing about the first one
+  server.intercept = () => null;
+  await workspace.undo();
+  expect(session()).toMatchObject({ version: 2, source: "claw new", job: { settled: "kept" } });
+});
+
+test("a Keep without an answer is found even under a newer version from another laptop", async () => {
+  for (const decide of ["keep", "undo"] as const) {
+    server.projects[0].versions = ["claw 1"];
+    workspace = new Workspace({ runDesign, takePictures });
+    await proposed();
+    server.intercept = (request) => (request.startsWith("POST") ? "lost" : null);
+    await workspace.keep();
+    server.projects[0].versions.push("theirs on top of ours");
+    server.intercept = () => null;
+    await workspace[decide]();
+    expect(session(), decide).toMatchObject({
+      version: 2,
+      source: "claw new",
+      newer: { n: 3 },
+      job: { settled: "kept", keptAs: 2 },
+    });
+    expect(session().notice).toBeUndefined();
+    workspace.stop();
+  }
+});
+
+test("Undo does not take an answer that never came for a no", async () => {
+  await proposed();
+  server.intercept = (request) => (request.startsWith("POST") ? "lost" : null);
+  await workspace.keep();
+  server.intercept = () => null;
+  let answer!: () => void;
+  server.answerLater = () => new Promise((resolve) => (answer = resolve));
+  const undoing = workspace.undo(); // asks first whether it was kept
+  await seconds(0);
+  server.answerLater = () => Promise.resolve();
+  await workspace.saveServer(server.address, ""); // a new connection
+  answer();
+  await undoing;
+  await seconds(1);
+  expect(session()).toMatchObject({ version: 2, job: { settled: "kept" } });
+});
+
+test("a late answer to Keep does not touch the next change", async () => {
+  await proposed();
+  let answer!: () => void;
+  server.answerLater = () => new Promise((resolve) => (answer = resolve));
+  const keeping = workspace.keep(); // the server does it, but its answer takes long
+  await seconds(0);
+  server.answerLater = () => Promise.resolve();
+  server.drop();
+  await seconds(1);
+  expect(session()).toMatchObject({ version: 2, job: { settled: "kept" } });
+  workspace.type("next");
+  workspace.send();
+  server.send(state("queued", { job: JOB_2 }), proposal("claw newer", { job: JOB_2, base: 2 }), state("done", { job: JOB_2 }));
+  answer();
+  await keeping;
+  expect(session()).toMatchObject({ version: 2, source: "claw new", proposal: { source: "claw newer" } });
+  expect(session().job!.settled).toBeUndefined();
+});
+
+test("Undo has to wait for the end of the job too", async () => {
+  await started();
+  server.send(state("running"), proposal("claw new"));
+  await workspace.undo();
+  expect(session().proposal?.source).toBe("claw new");
+  server.send(state("done"));
+  await workspace.undo();
+  expect(session().job!.settled).toBe("undone");
+});
+
 test("other failures of Keep leave the change open", async () => {
   await proposed();
   server.intercept = () => json(503, { error: "The server is busy. Try again in a moment." });
@@ -718,7 +874,9 @@ test("an answer without a change counts as read after the next connection too", 
   await started();
   server.send(state("done"), text("It is 60 mm wide.", true));
   server.drop();
-  await seconds(1);
+  await seconds(40); // the server takes its time, so nobody knows yet what it still has
+  expect(server.received).toEqual([]);
+  server.send(state("done"), text("It is 60 mm wide.", true));
   await seconds(9);
   expect(server.received).toEqual([]);
   await seconds(1);

@@ -116,6 +116,8 @@ export class FakeServer {
   connecting: Promise<void> = Promise.resolve();
   /** Holds back requests before the server reads them. */
   holdBack: Promise<void> = Promise.resolve();
+  /** Holds back answers after the server did what was asked. */
+  answerLater: () => Promise<void> = () => Promise.resolve();
   /** The next message from the app can't be written. */
   failsToWrite = false;
 
@@ -264,13 +266,14 @@ export class FakeServer {
     if (other && other !== "lost") return other;
     const response =
       request.headers.authorization === `Bearer ${this.key}`
-        ? this.#answer(request.method, pathname, request.body ? JSON.parse(request.body) : null)
+        ? this.#answer(request.method, pathname, request.body ? JSON.parse(request.body) : null, search)
         : json(401, { error: "This laptop's key is not valid." });
     if (other === "lost") throw "error sending request";
+    await this.answerLater();
     return response;
   }
 
-  #answer(method: string, path: string, body: any): Response {
+  #answer(method: string, path: string, body: any, search: string): Response {
     const [, root, id, part] = path.split("/");
     const info = ({ id, name, versions }: (typeof this.projects)[number]) => ({
       id,
@@ -296,7 +299,9 @@ export class FakeServer {
       }
       return json(200, { n: project.versions.push(body.source) });
     }
-    const version = { n: latest, source: project.versions[latest - 1], created_at: "2026-12-17T08:58:27+00:00" };
+    const n = Number(new URLSearchParams(search).get("version") ?? latest);
+    if (!project.versions[n - 1]) return json(404, { error: "No such version." });
+    const version = { n, source: project.versions[n - 1], created_at: "2026-12-17T08:58:27+00:00" };
     return json(200, { ...info(project), version });
   }
 }

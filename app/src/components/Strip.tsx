@@ -27,7 +27,7 @@ export function Strip({ session, isOn, workspace, onDecided }: Props) {
   const isRunning = !isSending && !!job && !isFinal(job.state);
   const isReady = !isSending && !isRunning && !!proposal;
   const hasFailed = !isSending && !isRunning && !proposal && job?.state === "failed";
-  const isOffered = !proposal && !!newer;
+  const isOffered = !proposal && !!newer && !isSending && !isRunning; // the running job is based on this one
   const isUnchecked = isOn && session.isUnchecked;
   const isEmpty = ![isSending, isRunning, isReady, hasFailed, notice, isOffered, isUnchecked].some(Boolean);
   const state = isSending ? "Sending" : isRunning ? (job.isStopping ? "Stopping" : RUNNING[job.state]) : null;

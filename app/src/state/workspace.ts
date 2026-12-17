@@ -54,6 +54,10 @@ const MAYBE_MADE = `${UNREACHABLE} The project may have been made, so look at th
 const SEND_AGAIN = "The server didn't answer your message. Send it again.";
 const APP_PROBLEM = "Something went wrong in the app. Try again.";
 
+/** Two of the server's own sentences, which it sends without saying what they are about. */
+const STOP_TOO_LATE = "That job is not running.";
+const JOB_RUNS = "This project already has a job running.";
+
 /** For the answer to a message. */
 const ANSWER_MS = 30_000;
 /** After a reconnect the server first sends all that it has. If a message got there, its job is among it. */
@@ -121,6 +125,8 @@ export class Workspace {
   #answers = new Map<string, Promise<ToolResult>>();
   /** The finished job on screen that will count as read soon. */
   #reading: string | null = null;
+  /** The jobs whose end was told on this connection. */
+  #ended = new Set<string>();
   #timers: { answer?: Timer; read?: Timer; retry?: Timer; opening?: Timer; usage?: Timer } = {};
   /** The last job that ended, until the usage was read after it. `cli` is the program that ran it. */
   #lastEnd: { at: number; cli?: string } | null = null;
@@ -232,6 +238,7 @@ export class Workspace {
     const { answer, ...others } = this.#timers;
     for (const timer of Object.values(others)) clearTimeout(timer);
     this.#reading = null;
+    this.#ended.clear();
   }
 
   #connectionIs(status: Status): void {
@@ -240,7 +247,6 @@ export class Workspace {
     clearTimeout(this.#timers.usage);
     if (status === "on") {
       this.#giveUpOnMessageAfter(REPLAY_MS);
-      this.#watchReading();
       void this.#refresh();
       void this.refreshUsage();
       return;
@@ -248,6 +254,7 @@ export class Workspace {
     this.#set({ isOpening: false });
     clearTimeout(this.#timers.read);
     this.#reading = null;
+    this.#ended.clear();
     this.#dispatch({ type: "disconnected" });
     if (status === "bad_key") this.#dispatch({ type: "unanswered", notice: BAD_KEY });
   }
@@ -322,14 +329,15 @@ export class Workspace {
   }
 
   async #openLast(id: string): Promise<void> {
+    const client = this.#client;
     try {
       await this.#lookUp(id, "opened");
     } catch (error) {
       if ((error as ServerError).status !== 404) throw error;
-      this.#lastProject = null;
+      if (this.#client === client) this.#lastProject = null;
       return;
     }
-    if (this.#state.openId === null) this.#show(id);
+    if (this.#client === client && this.#state.openId === null) this.#show(id);
   }
 
   // ---- projects; a returned text says what is wrong ----
@@ -383,12 +391,29 @@ export class Workspace {
     if (projects && this.#client === client) this.#set({ projects });
   }
 
-  /** Asks for the newest version, see `SessionEvent`. Rejects with a ServerError. */
+  /**
+   * Asks for the newest version, see `SessionEvent`. Rejects with a ServerError, also if the answer
+   * belongs to a connection that was replaced: then it says nothing.
+   */
   async #lookUp(id: string, type: "opened" | "lookedUp"): Promise<void> {
     const client = this.#client;
-    if (!client) throw new ServerError(0, UNREACHABLE);
-    const project = await client.project(id);
-    if (this.#client === client) this.#dispatch({ type, project, version: project.version });
+    const ask = async (n?: number) => {
+      const project = await client?.project(id, n);
+      if (!project || this.#client !== client) throw new ServerError(0, UNREACHABLE);
+      return project;
+    };
+    const project = await ask();
+    const newest = project.version;
+    const { job, proposal } = this.#state.sessions[id] ?? {};
+    if (job && proposal?.isUnsure) {
+      // If it was kept, then as the version after its base, and others may have come after it.
+      const n = proposal.baseVersion + 1;
+      const next = newest.n > n ? (await ask(n)).version : newest;
+      const isOurs = next.n === n && next.source === proposal.source;
+      const about = { projectId: id, jobId: job.id };
+      this.#dispatch(isOurs ? { type: "kept", ...about, n } : { type: "surelyNotKept", ...about });
+    }
+    this.#dispatch({ type, project, version: newest });
   }
 
   #show(id: string): void {
@@ -425,7 +450,7 @@ export class Workspace {
   /** Opens the newer version that is offered. */
   getLatest(): void {
     const session = openSession(this.#state);
-    if (session && !session.proposal) this.#dispatch({ type: "gotLatest", projectId: session.project.id });
+    if (session && !session.proposal && !isBusy(session)) this.#dispatch({ type: "gotLatest", projectId: session.project.id });
   }
 
   stopJob(): void {
@@ -441,20 +466,21 @@ export class Workspace {
     if (!session?.proposal || !session.job || session.proposal.isKeeping || !isFinal(session.job.state)) return;
     const { proposal, job } = session;
     const projectId = session.project.id;
-    const failed = (notice: string, isUnsure = false) =>
-      this.#dispatch({ type: "notKept", projectId, notice, isUnsure });
-    this.#dispatch({ type: "keeping", projectId });
+    const about = { projectId, jobId: job.id };
+    const failed = (notice: string, isUnsure?: boolean) =>
+      this.#dispatch({ type: "notKept", ...about, notice, isUnsure });
+    this.#dispatch({ type: "keeping", ...about });
     try {
       if (!this.#client) throw new ServerError(0, UNREACHABLE);
       const { source, baseVersion, isOfOldKey } = proposal;
       const version = { base_version: baseVersion, source, job_id: isOfOldKey ? undefined : job.id };
-      this.#dispatch({ type: "kept", projectId, n: await this.#client.keep(projectId, version) });
+      this.#dispatch({ type: "kept", ...about, n: await this.#client.keep(projectId, version) });
     } catch (error) {
       const { status, message } = error as ServerError;
       if (status === 0) return failed(KEEP_AGAIN, true);
       if (status !== 409) return failed(message);
       // Either another laptop was faster, or an earlier Keep had worked and only its answer got lost.
-      // Then this ends with the change as the newest version, and `notKept` does nothing.
+      // Then the change is settled by the lookup, and `notKept` does nothing.
       await this.#lookUp(projectId, "lookedUp").then(
         () => failed(CONFLICT),
         () => failed(KEEP_AGAIN, true),
@@ -464,34 +490,32 @@ export class Workspace {
 
   async undo(): Promise<void> {
     const session = openSession(this.#state);
-    if (!session?.proposal || !session.job || session.proposal.isKeeping) return;
+    if (!session?.proposal || !session.job || session.proposal.isKeeping || !isFinal(session.job.state)) return;
     const projectId = session.project.id;
+    const about = { projectId, jobId: session.job.id };
     if (session.proposal.isUnsure) {
-      this.#dispatch({ type: "keeping", projectId });
+      this.#dispatch({ type: "keeping", ...about });
       try {
         await this.#lookUp(projectId, "lookedUp");
       } catch {
-        return this.#dispatch({ type: "notKept", projectId, notice: MAYBE_KEPT, isUnsure: true });
+        return this.#dispatch({ type: "notKept", ...about, notice: MAYBE_KEPT, isUnsure: true });
       }
-      if (!this.#state.sessions[projectId]?.proposal) return; // it was kept, and a kept version stays
+      const { job, proposal } = this.#state.sessions[projectId] ?? {};
+      if (!proposal || job?.id !== about.jobId) return; // it was kept, and a kept version stays
     }
-    this.#dispatch({ type: "undone", projectId });
-    this.#client?.send({ type: "job.dismiss", job_id: session.job.id });
+    this.#dispatch({ type: "undone", ...about });
+    this.#client?.send({ type: "job.dismiss", job_id: about.jobId });
   }
 
   // ---- messages from the server ----
 
   #receive(client: ServerClient, message: ServerMessage): void {
     if (message.type === "tool.call") return this.#answer(client, message);
-    if (message.type === "error") {
-      // It does not say what it is about. Only one message is on its way at a time, see `whyNotSend`.
-      // Otherwise it is about a Stop that came too late, and the end of that job comes as usual.
-      const isRefusal = Object.values(this.#state.sessions).some(({ isSending }) => isSending);
-      return this.#dispatch(isRefusal ? { type: "refused", notice: message.message } : { type: "stopRefused" });
-    }
+    if (message.type === "error") return this.#hearError(message.message);
     const before = message.type === "job.state" ? this.#state.sessions[message.project_id]?.job : undefined;
     this.#dispatch({ type: "message", message, at: Date.now() });
     if (message.type === "job.state" && isFinal(message.state)) {
+      this.#ended.add(message.job_id);
       if (before?.id === message.job_id && !isFinal(before.state)) {
         const cli = this.#state.models.find(({ id }) => id === before.model)?.cli;
         this.#lastEnd = { at: Date.now(), cli };
@@ -503,6 +527,19 @@ export class Workspace {
       if (isSettled) client.send({ type: "job.dismiss", job_id: message.job_id });
     }
     this.#watchReading();
+  }
+
+  /** It does not say what it is about. Only one message is on its way at a time, see `whyNotSend`. */
+  #hearError(said: string): void {
+    const sessions = Object.values(this.#state.sessions);
+    // The end of that job comes as usual, or has come.
+    if (said === STOP_TOO_LATE) return this.#dispatch({ type: "stopRefused" });
+    const isAnswer = sessions.some(({ isSending }) => isSending);
+    if (said === JOB_RUNS && (isAnswer || sessions.some(({ doubtful }) => doubtful))) {
+      return this.#dispatch({ type: "refusedForJob", notice: said });
+    }
+    if (isAnswer) return this.#dispatch({ type: "refused", notice: said });
+    console.error("The server said:", said);
   }
 
   /** The same call can come again after a reconnect, also while it still runs. */
@@ -531,8 +568,9 @@ export class Workspace {
   #watchReading(): void {
     const session = openSession(this.#state);
     const job = session?.job;
-    // After a reconnect the change comes after `done`, so without a connection it may still be missing.
-    const mayLackChange = job?.state === "done" && this.#state.connection !== "on";
+    // After a reconnect the change comes after `done`. So if the connection was away since, the change
+    // may be missing until the server has told all of it again.
+    const mayLackChange = job?.state === "done" && !this.#ended.has(job.id);
     const isUnread = job && isFinal(job.state) && !job.settled && !session.proposal && !mayLackChange;
     if (isUnread && this.#reading === job.id) return;
     clearTimeout(this.#timers.read);

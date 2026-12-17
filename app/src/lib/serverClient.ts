@@ -211,8 +211,9 @@ export class ServerClient {
 
   projects = (): Promise<ProjectInfo[]> => this.#request(list(projectInfo), "/projects");
 
-  /** With its newest version. */
-  project = (id: string): Promise<Project> => this.#request(project, `/projects/${encodeURIComponent(id)}`);
+  /** With its newest version, or with version `n`. */
+  project = (id: string, n?: number): Promise<Project> =>
+    this.#request(project, `/projects/${encodeURIComponent(id)}${n === undefined ? "" : `?version=${n}`}`);
 
   createProject = (name: string): Promise<Project> =>
     this.#request(project, "/projects", { name, kind: "subsystem" });

@@ -57,6 +57,14 @@ export interface Proposal {
   isOfOldKey?: boolean;
 }
 
+interface Sent {
+  message: string;
+  model: string;
+  effort: Effort;
+  /** The connection was away since, so that its job can show up in any state. */
+  wasAway: boolean;
+}
+
 interface Version {
   n: number;
   source: string;
@@ -82,7 +90,9 @@ export interface SessionState {
   /** The message is on its way: the server has neither started a job nor refused it. */
   isSending: boolean;
   /** The last message that was sent, until its job shows up. */
-  sent?: { message: string; model: string; effort: Effort };
+  sent?: Sent;
+  /** A message before it that got no answer. It may have arrived, so that the job is its job. */
+  doubtful?: Sent;
   /** Why the last step did not work, for the user. */
   notice?: string;
 }
@@ -105,16 +115,21 @@ export type SessionEvent =
   | { type: "sent"; projectId: string; model: string; effort: Effort }
   /** The server did not take the message that is on its way, or did not answer it. */
   | { type: "refused" | "unanswered"; notice: string }
+  /** The same, because another job runs in its project. It may have shown up as the job of this message. */
+  | { type: "refusedForJob"; notice: string }
   | { type: "stopping"; projectId: string }
   /** The job had ended before. */
   | { type: "stopRefused" }
   | { type: "disconnected" }
   /** The server does not tell this laptop any more what it told it under its old key. */
   | { type: "newKey" }
-  | { type: "keeping"; projectId: string }
-  | { type: "kept"; projectId: string; n: number }
-  | { type: "notKept"; projectId: string; notice: string; isUnsure: boolean }
-  | { type: "undone"; projectId: string }
+  | { type: "keeping"; projectId: string; jobId: string }
+  | { type: "kept"; projectId: string; jobId: string; n: number }
+  /** `isUnsure`: the server may have kept it. Without it, an earlier doubt stays. */
+  | { type: "notKept"; projectId: string; jobId: string; notice: string; isUnsure?: boolean }
+  /** The version after the base was looked at, and it is another one. */
+  | { type: "surelyNotKept"; projectId: string; jobId: string }
+  | { type: "undone"; projectId: string; jobId: string }
   | { type: "read"; projectId: string };
 
 export const isFinal = (state: JobState) => state === "done" || state === "failed" || state === "stopped";
@@ -170,32 +185,47 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
     case "sent":
       return change(event.projectId, (s) => {
         const { model, effort } = event;
-        return { ...s, isSending: true, sent: { message: s.draft, model, effort }, notice: undefined };
+        const sent = { message: s.draft, model, effort, wasAway: false };
+        return { ...s, isSending: true, sent, doubtful: s.sent, notice: undefined };
       });
     case "refused":
+    case "refusedForJob":
     case "unanswered":
       return changeAll((s) => {
+        const { notice } = event;
+        if (event.type === "refusedForJob" && !s.isSending) return withRealMessage(s, notice);
         if (!s.isSending) return s;
-        return { ...s, isSending: false, sent: event.type === "refused" ? undefined : s.sent, notice: event.notice };
+        if (event.type === "unanswered") return { ...s, isSending: false, notice };
+        return { ...s, isSending: false, sent: s.doubtful, doubtful: undefined, notice };
       });
     case "stopping":
       return change(event.projectId, (s) => withJob(s, { isStopping: true }));
     case "stopRefused":
       return changeAll((s) => withJob(s, { isStopping: false }));
     case "disconnected": // the wish to stop may not have arrived
-      return changeAll((s) => (s.job && !isFinal(s.job.state) ? withJob(s, { isStopping: false, wasAway: true }) : s));
+      return changeAll((session) => {
+        const s = session.sent ? { ...session, sent: { ...session.sent, wasAway: true } } : session;
+        return s.job && !isFinal(s.job.state) ? withJob(s, { isStopping: false, wasAway: true }) : s;
+      });
     case "newKey":
       return changeAll(underNewKey);
+    // An answer can come late, when another change is open already.
     case "keeping":
-      return change(event.projectId, (s) => withProposal(s, { isKeeping: true }));
     case "notKept":
-      return change(event.projectId, (s) => withProposal(s, { isKeeping: false, isUnsure: event.isUnsure }, event.notice));
+    case "surelyNotKept":
     case "kept":
-      return change(event.projectId, (s) => kept(s, event.n));
     case "undone":
-      return change(event.projectId, (s) =>
-        withJob({ ...s, proposal: undefined, notice: undefined }, { settled: "undone" }),
-      );
+      return change(event.projectId, (s) => {
+        if (!s.proposal || s.job?.id !== event.jobId) return s;
+        if (event.type === "kept") return kept(s, event.n);
+        if (event.type === "undone") {
+          return withJob({ ...s, proposal: undefined, notice: undefined }, { settled: "undone" });
+        }
+        if (event.type === "keeping") return withProposal(s, { isKeeping: true });
+        if (event.type === "surelyNotKept") return withProposal(s, { isUnsure: false }, s.notice);
+        const isUnsure = event.isUnsure || s.proposal.isUnsure;
+        return withProposal(s, { isKeeping: false, isUnsure }, event.notice);
+      });
     case "read":
       return change(event.projectId, (s) => withJob(s, { settled: "read" }));
   }
@@ -228,6 +258,15 @@ const withJob = (session: SessionState, change: Partial<Job>): SessionState =>
 const withProposal = (session: SessionState, change: Partial<Proposal>, notice?: string): SessionState =>
   session.proposal ? { ...session, proposal: { ...session.proposal, ...change }, notice } : session;
 
+/** The job that showed up belongs to the message before, which had arrived after all. */
+function withRealMessage(session: SessionState, notice: string): SessionState {
+  const { job, doubtful, draft } = session;
+  if (!doubtful || job?.message === undefined) return session;
+  const { message, model, effort } = doubtful;
+  const real = withJob(session, { message, model, effort });
+  return { ...real, doubtful: undefined, draft: draft.trim() ? draft : job.message, notice };
+}
+
 function withStep(session: SessionState, jobId: string, step: Step): SessionState {
   const { job } = session;
   if (job?.id !== jobId || job.steps.some(({ callId }) => callId === step.callId)) return session;
@@ -236,7 +275,10 @@ function withStep(session: SessionState, jobId: string, step: Step): SessionStat
 
 function withMessage(session: SessionState, message: JobStateMessage | JobProposal, at: number): SessionState {
   if (session.earlier.some(({ id }) => id === message.job_id)) return session;
-  if (session.job?.id !== message.job_id) session = withNewJob(session, message.job_id);
+  if (session.job?.id !== message.job_id) {
+    const hasEnded = message.type === "job.state" && isFinal(message.state);
+    session = withNewJob(session, message.job_id, hasEnded);
+  }
   if (isDone(session.job!)) return session;
   const { state, isWhole, startedAt, endedAt, wasAway } = session.job!;
 
@@ -259,17 +301,19 @@ function withMessage(session: SessionState, message: JobStateMessage | JobPropos
   return withJob({ ...session, proposal: { source, report, baseVersion, isKeeping: false } }, { settled: undefined });
 }
 
-function withNewJob(session: SessionState, id: string): SessionState {
-  const { job, sent, draft, earlier } = session;
+function withNewJob(session: SessionState, id: string, hasEnded: boolean): SessionState {
+  const { job, sent, doubtful, draft, earlier, isSending } = session;
+  // A job that had ended before can't be that of the message that was sent just now.
+  const isOlder = hasEnded && isSending && !sent?.wasAway;
+  const own = isOlder ? doubtful : sent;
   return {
     ...session,
     earlier: job ? [...earlier, job] : earlier,
-    job: { id, isWhole: !!sent, ...sent, state: "queued", text: "", steps: [], isStopping: false, wasAway: false },
+    job: { id, isWhole: !!own, wasAway: false, ...own, state: "queued", text: "", steps: [], isStopping: false },
     proposal: undefined,
-    draft: draft === sent?.message ? "" : draft,
-    isSending: false,
-    sent: undefined,
-    notice: undefined,
+    ...(isOlder
+      ? { doubtful: undefined }
+      : { draft: draft === sent?.message ? "" : draft, isSending: false, sent: undefined, notice: undefined }),
   };
 }
 

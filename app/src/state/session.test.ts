@@ -64,14 +64,14 @@ test("a job shows its message, its text and its state, and then offers its chang
 });
 
 test("Keep makes the change the newest version", () => {
-  const session = run([...proposed, { type: "keeping", projectId: A }, { type: "kept", projectId: A, n: 2 }])[A];
+  const session = run([...proposed, { type: "keeping", projectId: A, jobId: JOB }, { type: "kept", projectId: A, jobId: JOB, n: 2 }])[A];
   expect(session).toMatchObject({ version: 2, source: "new", job: { settled: "kept", keptAs: 2 } });
   expect(session.proposal).toBeUndefined();
   expect(shownSource(session)).toBe("new");
 });
 
 test("Undo brings back the version before", () => {
-  const session = run([...proposed, { type: "undone", projectId: A }])[A];
+  const session = run([...proposed, { type: "undone", projectId: A, jobId: JOB }])[A];
   expect(session).toMatchObject({ version: 1, source: "old", job: { settled: "undone" } });
   expect(session.proposal).toBeUndefined();
   expect(shownSource(session)).toBe("old");
@@ -151,7 +151,7 @@ test("what comes twice changes nothing", () => {
   expect(run([state("done"), text("all of it", true), proposal()], all)).toEqual(all);
 });
 
-test.for<SessionEvent>([{ type: "undone", projectId: A }, { type: "kept", projectId: A, n: 2 }])(
+test.for<SessionEvent>([{ type: "undone", projectId: A, jobId: JOB }, { type: "kept", projectId: A, jobId: JOB, n: 2 }])(
   "a job that was $type does not come back",
   (event) => {
     const after = run([...proposed, event]);
@@ -173,7 +173,7 @@ test("a failure that was read at once still gets its text, which comes after it"
 });
 
 test("the next job puts the one before into the past, and its messages don't count any more", () => {
-  const undone = run([...proposed, { type: "undone", projectId: A }]);
+  const undone = run([...proposed, { type: "undone", projectId: A, jobId: JOB }]);
   const next = run(
     [
       { type: "typed", projectId: A, text: "thicker" },
@@ -208,7 +208,7 @@ test("a newer version does not touch an open change, and after Undo the version 
   const after = run([...proposed, lookedUp(2, "from the other laptop")]);
   expect(after[A]).toMatchObject({ version: 1, proposal: { source: "new", baseVersion: 1 } });
   expect(shownSource(after[A])).toBe("new");
-  const session = run([{ type: "undone", projectId: A }], after)[A];
+  const session = run([{ type: "undone", projectId: A, jobId: JOB }], after)[A];
   expect(shownSource(session)).toBe("old");
   expect(session.newer?.n).toBe(2);
 });
@@ -216,8 +216,8 @@ test("a newer version does not touch an open change, and after Undo the version 
 test("if the newest version is the open change, it was kept and only the answer got lost", () => {
   const keeping = run([
     ...proposed,
-    { type: "keeping", projectId: A },
-    { type: "notKept", projectId: A, notice: "No answer.", isUnsure: true },
+    { type: "keeping", projectId: A, jobId: JOB },
+    { type: "notKept", projectId: A, jobId: JOB, notice: "No answer.", isUnsure: true },
   ]);
   expect(keeping[A]).toMatchObject({ notice: "No answer.", proposal: { source: "new", isKeeping: false } });
   for (const answer of [opened(A, 2, "new"), lookedUp(2, "new")]) {
@@ -231,9 +231,9 @@ test("if the newest version is the open change, it was kept and only the answer 
 
 test("an older answer never replaces a newer version", () => {
   expect(run([opened(A, 3, "three"), opened(A, 2, "two")])[A]).toMatchObject({ version: 3, source: "three" });
-  const kept = run([...proposed, opened(A, 5, "five"), { type: "kept", projectId: A, n: 2 }])[A];
+  const kept = run([...proposed, opened(A, 5, "five"), { type: "kept", projectId: A, jobId: JOB, n: 2 }])[A];
   expect(kept).toMatchObject({ version: 5, source: "five" });
-  const offered = run([...proposed, lookedUp(5, "five"), { type: "kept", projectId: A, n: 2 }])[A];
+  const offered = run([...proposed, lookedUp(5, "five"), { type: "kept", projectId: A, jobId: JOB, n: 2 }])[A];
   expect(offered).toMatchObject({ version: 2, source: "new", newer: { n: 5 } });
 });
 
@@ -274,6 +274,26 @@ test("odd text arrives as it is", () => {
     text(odd),
   ])[A];
   expect(session).toMatchObject({ source: odd, job: { message: odd, text: odd } });
+});
+
+test("a job that had ended before is not that of the message that was just sent", () => {
+  const second: SessionEvent[] = [
+    { type: "typed", projectId: A, text: "second" },
+    { type: "sent", projectId: A, model: "opus", effort: "high" },
+  ];
+  const gaveUp = run([...sent, { type: "unanswered", notice: "Send it again." }, ...second]);
+  // The first message had arrived, and the server tells of its job only now.
+  const told = run([state("failed", { reason: "Limit" })], gaveUp)[A];
+  expect(told).toMatchObject({ job: { message: "make a plate" }, isSending: true, draft: "second" });
+  const both = run([state("failed"), state("queued", { job: JOB_2 })], gaveUp)[A];
+  expect(both).toMatchObject({ earlier: [{ message: "make a plate" }], job: { message: "second" }, draft: "" });
+
+  // The same right after the start of the app, when the server still tells of an old job.
+  const old = run([...sent, state("failed")])[A];
+  expect(old).toMatchObject({ isSending: true, job: { isWhole: false } });
+  expect(old.job!.message).toBeUndefined();
+  // After a reconnect, the job of the message can have any state.
+  expect(run([...sent, { type: "disconnected" }, state("failed")])[A].job!.message).toBe("make a plate");
 });
 
 // ---- how a job went ----
@@ -339,7 +359,7 @@ test("the report of the open version is kept, to compare a change with it", () =
   expect(known[A].report).toBe(other);
   expect(run([opened(A, 1, "old")], known)[A].report).toBe(other); // the same version again
   expect(run([opened(A, 2, "newer")], known)[A].report).toBeUndefined();
-  const kept = run([state("running"), proposal(), state("done"), { type: "kept", projectId: A, n: 2 }], known);
+  const kept = run([state("running"), proposal(), state("done"), { type: "kept", projectId: A, jobId: JOB, n: 2 }], known);
   expect(kept[A].report).toBe(report); // of the change
   expect(baseReport(run([state("running"), proposal()], known)[A])).toBe(other);
 });

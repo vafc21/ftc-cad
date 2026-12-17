@@ -334,6 +334,10 @@ test("a Keep that did not work says so above the buttons", async () => {
   await undo.click();
   await expect.element(page.getByText("Version 2 is available.")).toBeVisible();
   expect(page.getByRole("alert").query()).toBeNull();
+  const next = { ...state("running"), job_id: JOB_2 } as ServerMessage;
+  server.send(next);
+  await expect.element(page.getByText("Version 2 is available.")).not.toBeInTheDocument();
+  server.send({ ...next, state: "stopped" } as ServerMessage);
   await page.getByRole("button", { name: "Get latest" }).click();
   await expect.element(page.getByText("Version 2 is available.")).not.toBeInTheDocument();
 });
