@@ -1,0 +1,189 @@
+/**
+ * The messages between the app and the server, as in server/src/ftccad_server/protocol.py. Both are
+ * tested with the files in protocol/fixtures. All sizes are millimetres.
+ *
+ * Texts in them come from an AI or from its design: show them as text.
+ */
+import type { EngineError, Report } from "./engine";
+import { type Check, flag, list, matches, maybe, number, object, oneOf, table, text, whole } from "./shape";
+
+export type Effort = "medium" | "high" | "max";
+export type View = "iso" | "front" | "top" | "right";
+export type JobState = "queued" | "running" | "waiting_laptop" | "done" | "failed" | "stopped";
+
+export interface Picture {
+  view: View;
+  png_base64: string;
+}
+
+// ---- app to server ----
+
+export interface JobStart {
+  type: "job.start";
+  project_id: string;
+  base_version: number;
+  message: string;
+  model: string;
+  effort: Effort;
+}
+
+export interface JobStop {
+  type: "job.stop";
+  job_id: string;
+}
+
+/** The user has dealt with a finished job, so that the server doesn't send it again. */
+export interface JobDismiss {
+  type: "job.dismiss";
+  job_id: string;
+}
+
+export type ToolResult = { type: "tool.result"; call_id: string } & (
+  | { ok: true; report: Report }
+  | { ok: true; pictures: Picture[] }
+  | { ok: false; error: EngineError }
+);
+
+export type ClientMessage = JobStart | JobStop | JobDismiss | ToolResult;
+
+// ---- server to app ----
+
+export interface JobStateMessage {
+  type: "job.state";
+  job_id: string;
+  project_id: string;
+  state: JobState;
+  reason?: string | null;
+}
+
+export interface JobText {
+  type: "job.text";
+  job_id: string;
+  text: string;
+  /** This is the whole text so far. */
+  reset?: boolean | null;
+}
+
+export interface ToolCall {
+  type: "tool.call";
+  call_id: string;
+  job_id: string;
+  project_id: string;
+  /** "run_design" or "take_pictures". A newer server may know more. */
+  tool: string;
+  source: string;
+}
+
+export interface JobProposal {
+  type: "job.proposal";
+  job_id: string;
+  project_id: string;
+  base_version: number;
+  source: string;
+  report: Report;
+}
+
+export interface ErrorMessage {
+  type: "error";
+  message: string;
+}
+
+export type ServerMessage = JobStateMessage | JobText | ToolCall | JobProposal | ErrorMessage;
+
+// ---- checks ----
+
+export const uuid = matches(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+export const versionNumber: Check<number> = (value): value is number => whole(value) && value >= 1;
+
+const vec3 = ((value: unknown) => list(number)(value) && value.length === 3) as Check<[number, number, number]>;
+
+const report = object<Report>({
+  sizes: table(number),
+  total_size: vec3,
+  parts: list(object<Report["parts"][number]>({ name: text, size: vec3, volume: number, valid: flag })),
+  holes: list(
+    object<Report["holes"][number]>({ part: text, diameter: number, center: vec3, axis: vec3, depth: number }),
+  ),
+  poses: list(text),
+  connections: whole,
+});
+
+const picture = object<Picture>({ view: oneOf("iso", "front", "top", "right"), png_base64: text });
+
+type Checks<M extends { type: string }> = { [T in M["type"]]: Check<Extract<M, { type: T }>> };
+
+const SERVER: Checks<ServerMessage> = {
+  "job.state": object<JobStateMessage>({
+    type: oneOf("job.state"),
+    job_id: uuid,
+    project_id: uuid,
+    state: oneOf("queued", "running", "waiting_laptop", "done", "failed", "stopped"),
+    reason: maybe(text),
+  }),
+  "job.text": object<JobText>({ type: oneOf("job.text"), job_id: uuid, text, reset: maybe(flag) }),
+  "tool.call": object<ToolCall>({
+    type: oneOf("tool.call"),
+    call_id: uuid,
+    job_id: uuid,
+    project_id: uuid,
+    tool: text,
+    source: text,
+  }),
+  "job.proposal": object<JobProposal>({
+    type: oneOf("job.proposal"),
+    job_id: uuid,
+    project_id: uuid,
+    base_version: versionNumber,
+    source: text,
+    report,
+  }),
+  error: object<ErrorMessage>({ type: oneOf("error"), message: text }),
+};
+
+const engineError = object<EngineError>({
+  kind: text,
+  message: text,
+  line: maybe(whole) as Check<EngineError["line"]>,
+});
+
+const toolResult = ((value: unknown) => {
+  const base = { type: oneOf("tool.result"), call_id: uuid };
+  const { ok, report: measured, pictures, error } = value as Record<string, unknown>;
+  if (!object(base)(value)) return false;
+  if (ok === false) return engineError(error) && measured === undefined && pictures === undefined;
+  if (ok !== true || error !== undefined) return false;
+  return measured === undefined ? list(picture)(pictures) : report(measured) && pictures === undefined;
+}) as Check<ToolResult>;
+
+const CLIENT: Checks<ClientMessage> = {
+  "job.start": object<JobStart>({
+    type: oneOf("job.start"),
+    project_id: uuid,
+    base_version: versionNumber,
+    message: text,
+    model: text,
+    effort: oneOf("medium", "high", "max"),
+  }),
+  "job.stop": object<JobStop>({ type: oneOf("job.stop"), job_id: uuid }),
+  "job.dismiss": object<JobDismiss>({ type: oneOf("job.dismiss"), job_id: uuid }),
+  "tool.result": toolResult,
+};
+
+function parse<M extends { type: string }>(json: string, checks: Checks<M>): M | null {
+  let message: unknown;
+  try {
+    message = JSON.parse(json);
+  } catch {
+    return null;
+  }
+  const type = (message as { type?: unknown } | null)?.type;
+  if (typeof type !== "string" || !Object.hasOwn(checks, type)) return null;
+  const check: Check<M> = checks[type as M["type"]] as Check<any>;
+  return check(message) ? message : null;
+}
+
+/** `null` for a type that this app does not know, and for a message that does not have its shape. */
+export const parseServerMessage = (json: string): ServerMessage | null => parse(json, SERVER);
+
+/** For tests, which check with it what the app sends. */
+export const parseClientMessage = (json: string): ClientMessage | null => parse(json, CLIENT);
