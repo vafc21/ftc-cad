@@ -64,4 +64,4 @@ jobs:
       - name: App and lock-down tests
         if: ${{ !cancelled() }}
         working-directory: app/src-tauri
-        run: cargo test --locked -- --test-threads=1 --nocapture
+        run: cargo test --locked --no-fail-fast -- --test-threads=1 --nocapture
