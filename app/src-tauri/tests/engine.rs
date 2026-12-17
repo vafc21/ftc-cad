@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use ftccad_app::engine::{Engine, EngineError, EngineFiles};
 use ftccad_app::sandbox::{Limits, SandboxError};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// An engine with its own folder for jobs and log. Dropped from top to bottom, so that the
@@ -111,10 +111,7 @@ fn the_plate_gives_its_report_and_model() {
     let bytes = model.into_bytes();
     let (length, rest) = bytes.split_at(4);
     let (json, file) = rest.split_at(u32::from_le_bytes(length.try_into().unwrap()) as usize);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(json).unwrap(),
-        report
-    );
+    assert_eq!(serde_json::from_slice::<Value>(json).unwrap(), report);
     assert_eq!(file, glb);
 
     let wider = [("width".to_string(), 80.0)].into_iter().collect();
@@ -597,6 +594,83 @@ mod fakes {
             "keep"
         );
         assert_eq!(fs::read_dir(bench.path("precious")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn no_worker_loads_among_the_files_of_the_last_design() {
+        // For example, the engine reads an `ezdxf.ini` from its folder while it loads.
+        let bench = bench(&format!(
+            "ls -A >> \"$ROOT/found\"; echo x >> \"$ROOT/looked\"; {READY} \
+             mkdir .config; echo x > ezdxf.ini; cd run*; {GLB} > model.glb; {}",
+            good_reply()
+        ));
+        bench.run().unwrap();
+        let looked = || fs::read_to_string(bench.path("looked")).unwrap_or_default();
+        wait_until("the next worker to look", || looked().lines().count() == 2);
+        assert_eq!(fs::read_to_string(bench.path("found")).unwrap(), "");
+    }
+
+    #[test]
+    fn reports_and_names_have_a_limit_in_plain_words() {
+        let bench = bench(&format!(
+            "{READY} cd run*; {GLB} > model.glb; cat \"$ROOT/reply\""
+        ));
+        let run = |field: &str, value: Value| {
+            let mut report: Value = serde_json::from_str(REPORT).unwrap();
+            report[field] = value;
+            let reply = json!({"ok": true, "report": report});
+            fs::write(bench.path("reply"), format!("{reply}\n")).unwrap();
+            bench.run().map(|_| ())
+        };
+        let report: Value = serde_json::from_str(REPORT).unwrap();
+        for field in ["sizes", "parts", "holes", "poses"] {
+            let many = |count: usize| match field {
+                "sizes" => (0..count).map(|i| (format!("s{i}"), json!(1))).collect(),
+                _ => vec![report[field][0].clone(); count].into(),
+            };
+            run(field, many(5000)).unwrap();
+            let error = run(field, many(5001)).unwrap_err();
+            assert_eq!(error.kind, "too_big");
+            assert_eq!(
+                error.message,
+                format!("This design has 5001 {field}. The app can take at most 5000.")
+            );
+        }
+
+        let named = |length: usize| {
+            let name = "é".repeat(length);
+            let (mut part, mut hole) = (report["parts"][0].clone(), report["holes"][0].clone());
+            part["name"] = json!(name);
+            hole["part"] = json!(name);
+            [
+                ("sizes", json!({name.clone(): 1})),
+                ("parts", json!([part])),
+                ("holes", json!([hole])),
+                ("poses", json!([name])),
+            ]
+        };
+        for (field, value) in named(100) {
+            run(field, value).unwrap();
+        }
+        for (field, value) in named(101) {
+            let error = run(field, value).unwrap_err();
+            assert_eq!(error.kind, "format", "{field}");
+            assert_eq!(
+                error.message,
+                "A name in this design has more than 100 characters. Use shorter names."
+            );
+        }
+    }
+
+    #[test]
+    fn one_log_entry_stays_short_whatever_the_reply_says() {
+        let bench = bench(&format!(
+            "{READY} printf '{{\"ok\": \"'; head -c 3000000 /dev/zero | tr '\\0' 'x'; echo '\"}}'"
+        ));
+        assert_eq!(bench.run().unwrap_err().message, BROKEN);
+        let log = bench.log();
+        assert!(log.contains("unusable reply"), "{}", &log[..200]);
+        assert!(log.len() < 5000, "{} bytes", log.len());
     }
 
     #[test]

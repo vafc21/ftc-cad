@@ -25,6 +25,12 @@ const MAX_RESULT_BYTES: u64 = 200 * 1024 * 1024;
 /// An error has a short text. A design can forge a longer one.
 const MAX_KIND_CHARS: usize = 40;
 const MAX_MESSAGE_CHARS: usize = 1000;
+/// Limits of a report, which also goes to the server and to the AI. Each of its lists can have
+/// this many entries: a plate with 1,600 holes or a design with 1,500 screws is fine.
+const MAX_LIST: usize = 5000;
+const MAX_NAME_CHARS: usize = 100;
+/// Details can quote the reply, which a design can make up to 16 MiB long.
+const MAX_DETAILS_CHARS: usize = 2000;
 /// The log file is put aside at this size, and only one older file is kept.
 const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -40,6 +46,36 @@ pub struct Report {
     pub holes: Vec<Hole>,
     pub poses: Vec<String>,
     pub connections: u32,
+}
+
+impl Report {
+    /// Refuses a report over the limits, in words that tell the user and the AI what to change.
+    fn check_limits(&self) -> Result<(), EngineError> {
+        for (things, count) in [
+            ("sizes", self.sizes.len()),
+            ("parts", self.parts.len()),
+            ("holes", self.holes.len()),
+            ("poses", self.poses.len()),
+        ] {
+            if count > MAX_LIST {
+                let message = format!(
+                    "This design has {count} {things}. The app can take at most {MAX_LIST}."
+                );
+                return Err(EngineError::new("too_big", &message));
+            }
+        }
+        let mut names = (self.sizes.keys())
+            .chain(self.parts.iter().map(|part| &part.name))
+            .chain(self.holes.iter().map(|hole| &hole.part))
+            .chain(&self.poses);
+        if names.any(|name| name.chars().count() > MAX_NAME_CHARS) {
+            let message = format!(
+                "A name in this design has more than {MAX_NAME_CHARS} characters. Use shorter names."
+            );
+            return Err(EngineError::new("format", &message));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -135,6 +171,14 @@ struct Failure {
 }
 
 impl Failure {
+    /// There is nothing to add to the words for the user.
+    fn plain(shown: EngineError) -> Failure {
+        Failure {
+            details: format!("{shown:?}"),
+            shown,
+        }
+    }
+
     /// The worker answered, but not as the engine does.
     fn broken(details: impl Into<String>) -> Failure {
         Failure {
@@ -211,6 +255,7 @@ impl Engine {
             let report = reply
                 .report
                 .ok_or_else(|| Failure::broken("the reply has no report"))?;
+            report.check_limits().map_err(Failure::plain)?;
             let glb = read_result(&out_dir.join("model.glb"))?;
             if !is_glb(&glb) {
                 return Err(Failure::broken("model.glb is not a GLB file"));
@@ -267,9 +312,12 @@ impl Engine {
         let result = self
             .ask(&command, worker, &mut log, request)
             .and_then(|(reply, out_dir)| read(reply, &out_dir));
-        // If this fails, the next request tries again and reports it.
-        *waiting = spawn(&command, self.limits)
+        // The results are read. The next worker must not load among the files that the design left:
+        // the engine reads some settings from its folder. If this fails, the next request tries
+        // again and reports it.
+        *waiting = prepare_job_dir(&command.job_dir)
             .ok()
+            .and_then(|_| spawn(&command, self.limits).ok())
             .map(|worker| WaitingWorker {
                 project_id: project_id.into(),
                 worker,
@@ -319,10 +367,7 @@ impl Engine {
             .ok_or_else(|| Failure::broken("the reply has no error"))?;
         shorten(&mut error.kind, MAX_KIND_CHARS);
         shorten(&mut error.message, MAX_MESSAGE_CHARS);
-        Err(Failure {
-            details: format!("{error:?}"),
-            shown: error,
-        })
+        Err(Failure::plain(error))
     }
 
     /// Adds an entry to the log file, as well as it can: a full disk must not hide the failure.
@@ -338,7 +383,9 @@ impl Engine {
                     "[year]-[month]-[day] [hour]:[minute]:[second]"
                 ))
                 .map_err(io::Error::other)?;
-            let mut entry = format!("{time} UTC, project {project_id}: {}\n", failure.details);
+            let mut details = failure.details.clone();
+            shorten(&mut details, MAX_DETAILS_CHARS);
+            let mut entry = format!("{time} UTC, project {project_id}: {details}\n");
             // Indented and without control characters, so that a design can't fake an entry.
             for line in output.lines() {
                 let line = line.replace(|c: char| c.is_control() && c != '\t', "\u{fffd}");
