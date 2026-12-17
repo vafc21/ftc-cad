@@ -5,10 +5,13 @@ k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 u32 = ctypes.WinDLL("user32", use_last_error=True)
 adv = ctypes.WinDLL("advapi32", use_last_error=True)
 def show(name, fn):
-    t = time.time()
-    try: r = fn()
-    except BaseException as e: r = f"!! {type(e).__name__}: {e}"
-    print(f"[{name}] {str(r)[:900]} ({time.time()-t:.2f}s)", file=sys.stderr, flush=True)
+    import threading
+    t = time.time(); out = ["!! HANGS"]
+    def go():
+        try: out[0] = str(fn())
+        except BaseException as e: out[0] = f"!! {type(e).__name__}: {e}"
+    th = threading.Thread(target=go, daemon=True); th.start(); th.join(12)
+    print(f"[{name}] {out[0][:900]} ({time.time()-t:.2f}s)", file=sys.stderr, flush=True)
 def write(folder):
     p = os.path.join(folder, "ftc-probe.txt")
     with open(p, "w") as f: f.write("x")

@@ -351,7 +351,8 @@ fn environment(job_dir: &Path) -> Result<Vec<u16>> {
     let windows = OsString::from_wide(&buffer[..length]);
     let drive = OsString::from_wide(&buffer[..2]);
     let job_dir = job_dir.as_os_str();
-    let variables: [(&str, &OsStr); 6] = [
+    let variables: [(&str, &OsStr); 7] = [
+        ("LOCALAPPDATA", job_dir), // CreateProcessW fails for an AppContainer without it
         ("SystemDrive", &drive),
         ("SystemRoot", &windows),
         ("TEMP", job_dir),

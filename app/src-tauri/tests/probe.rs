@@ -23,15 +23,8 @@ fn probe() {
         .replace("@UDP@", &udp.local_addr().unwrap().port().to_string())
         .replace("@HOME@", &std::env::var("USERPROFILE").unwrap().replace('\\', "/"))
         .replace("@REPO@", &env!("CARGO_MANIFEST_DIR").replace('\\', "/"));
-    std::fs::write(folder.path().join("probe.py"), &source).unwrap();
-    println!("=== UNLOCKED");
-    let out = Command::new(engine_dir.join("python.exe")).arg(folder.path().join("probe.py")).current_dir(folder.path()).output().unwrap();
-    println!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     tcp.set_nonblocking(true).unwrap();
-    while let Ok((_, from)) = tcp.accept() { println!("unlocked tcp from {from}"); }
     let mut buffer = [0; 100];
-    while let Ok((n, _)) = udp.recv_from(&mut buffer) { println!("unlocked udp got {:?}", String::from_utf8_lossy(&buffer[..n])); }
-
     println!("=== LOCKED");
     let cmd = WorkerCommand { python: engine_dir.join("python.exe"), engine_dir, project_id: "probe".into(), job_dir: job_dir.clone() };
     let mut worker = spawn(&cmd, Limits { memory_bytes: 2 << 30, wall_time: Duration::from_secs(180) }).unwrap();
