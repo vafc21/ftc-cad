@@ -12,8 +12,8 @@ import {
 import { type Check, flag, list, maybe, number, object, oneOf, text, whole } from "./shape";
 import type { Limit, Plan } from "./usage";
 
-/** "off" also means that it is still trying. With "bad_key" it has stopped. */
-export type Status = "on" | "off" | "bad_key";
+/** With "off" and "no_tailscale" it keeps trying. With "bad_key" it has stopped. */
+export type Status = "on" | "off" | "no_tailscale" | "bad_key";
 
 export interface Rank {
   rank: number;
@@ -56,6 +56,7 @@ export class ServerError extends Error {
 }
 
 export const UNREACHABLE = "The server can't be reached.";
+export const NO_TAILSCALE = "Turn on Tailscale to reach the server.";
 const PROBLEM = "The server had a problem. Try again.";
 const NONSENSE = "The server's answer makes no sense to this app.";
 const NOT_SENT = "The server can't be reached, so your message was not sent. Try again when it is back.";
@@ -228,6 +229,7 @@ export class ServerClient {
     let status: number;
     let answer: string;
     try {
+      if (!(await this.#isWaySafe())) throw new ServerError(0, NO_TAILSCALE);
       const response = await fetch(this.#url + path, {
         method: body ? "POST" : "GET",
         headers: { Authorization: `Bearer ${this.#key}`, "Content-Type": "application/json" },
@@ -240,8 +242,8 @@ export class ServerClient {
       });
       status = response.status;
       answer = await response.text();
-    } catch {
-      throw new ServerError(0, UNREACHABLE);
+    } catch (error) {
+      throw error instanceof ServerError ? error : new ServerError(0, UNREACHABLE);
     } finally {
       clearTimeout(timer);
     }
@@ -253,6 +255,15 @@ export class ServerClient {
     }
     if (!check(data)) throw new ServerError(status, NONSENSE);
     return data;
+  }
+
+  /** Asked each time, because Tailscale can go off at any moment. The key must not leave it. */
+  async #isWaySafe(): Promise<boolean> {
+    try {
+      return (await invoke("is_way_safe", { url: this.#url })) === true;
+    } catch {
+      return false;
+    }
   }
 
   // ---- the connection ----
@@ -267,6 +278,9 @@ export class ServerClient {
       if (isCurrent()) this.#receive(message);
     });
     const headers = [["Authorization", `Bearer ${this.#key}`]];
+    const isSafe = await this.#isWaySafe();
+    if (!isCurrent()) return;
+    if (!isSafe) return this.#lost("no_tailscale");
     try {
       const url = `${this.#url.replace(/^http/, "ws")}/ws`;
       const id = await invoke<number>("plugin:websocket|connect", { url, onMessage, config: { headers } });
@@ -302,11 +316,11 @@ export class ServerClient {
     this.#timer = setTimeout(() => this.#lost("off"), ms);
   }
 
-  #lost(status: "off" | "bad_key"): void {
+  #lost(status: Exclude<Status, "on">): void {
     const openedAt = this.#connection?.openedAt ?? Infinity;
     this.#leave();
     if (Date.now() - openedAt >= WORKED_MS) this.#failedTries = 0;
-    if (status === "off") {
+    if (status !== "bad_key") {
       const wait = WAITS_MS[Math.min(this.#failedTries++, WAITS_MS.length - 1)];
       this.#timer = setTimeout(() => void this.#open(), wait);
     }

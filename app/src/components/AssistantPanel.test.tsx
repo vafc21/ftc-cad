@@ -384,6 +384,14 @@ test("a server that can't be reached, and a key that it doesn't know, are told i
   expect(openSettings).toHaveBeenCalledOnce();
 });
 
+test("without Tailscale it says what to do", async () => {
+  server.hasTailscale = false;
+  workspace = new Workspace({ runDesign, takePictures });
+  workspace.start();
+  await render(<Panel />);
+  await expect.element(page.getByText("Turn on Tailscale to reach the server.")).toBeVisible();
+});
+
 test("a refused message stays in the box, with the reason", async () => {
   await opened();
   await message.fill("hello");

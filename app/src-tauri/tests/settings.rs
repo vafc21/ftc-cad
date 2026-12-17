@@ -48,14 +48,14 @@ fn the_window_can_send_requests_to_the_server_and_nowhere_else() {
         "http://100.101.102.104:8787/",
         "http://100.101.102.103:8788/",
         "https://100.101.102.103:8787/",
-        "http://localhost:8787/",
+        "http://127.0.0.1:8787/",
         "http://[fd7a:115c:a1e0::2]:8787/",
         "http://[fd7a:115c:a1e0::1]:8788/",
     ];
     for url in [
         "http://100.101.102.103:8787",
         "http://[fd7a:115c:a1e0::1]:8787",
-        "http://jetson:80",
+        "http://127.0.0.1:80",
     ] {
         assert!(!is_open(&window, url), "{url}");
         settings.allow(app.handle(), url).unwrap();

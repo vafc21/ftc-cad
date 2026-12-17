@@ -37,7 +37,7 @@ export function SettingsDialog({ settings: { url, hasKey, keepsKey }, onSave, on
           Server address
           <input name="address" defaultValue={url ?? ""} placeholder="100.101.102.103" autoFocus spellCheck={false} />
         </label>
-        <p className="quiet">The server's address or name in Tailscale.</p>
+        <p className="quiet">The server's address in Tailscale.</p>
         <label>
           This laptop's key
           <input name="key" type="password" autoComplete="off" />

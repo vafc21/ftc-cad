@@ -5,7 +5,7 @@ import { SettingsDialog } from "./SettingsDialog";
 
 const save = vi.fn<(address: string, key: string) => Promise<string | null>>();
 const close = vi.fn();
-const settings = { url: "http://jetson:8787", hasKey: true, keepsKey: true };
+const settings = { url: "http://100.101.102.103:8787", hasKey: true, keepsKey: true };
 
 beforeEach(() => {
   save.mockReset().mockResolvedValue(null);
@@ -33,11 +33,11 @@ test("the first time it asks for the address and the key", async () => {
 
 test("a saved key is not shown, and stays if nothing is entered", async () => {
   await render(<SettingsDialog settings={settings} onSave={save} onClose={close} />);
-  await expect.element(address).toHaveValue("http://jetson:8787");
+  await expect.element(address).toHaveValue("http://100.101.102.103:8787");
   await expect.element(key).toHaveValue("");
   await expect.element(page.getByText(/keep the saved one/)).toBeVisible();
   await userEvent.keyboard("{Enter}");
-  expect(save).toHaveBeenCalledExactlyOnceWith("http://jetson:8787", "");
+  expect(save).toHaveBeenCalledExactlyOnceWith("http://100.101.102.103:8787", "");
 });
 
 test("what is wrong is told, and the dialog stays open", async () => {

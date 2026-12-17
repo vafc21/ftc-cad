@@ -282,11 +282,54 @@ test("close ends everything, and connect starts it again", async () => {
 });
 
 test("close while it waits or connects leaves nothing open", async () => {
+  for (const steps of [0, 1, 2, 3]) {
+    client.connect();
+    for (let i = 0; i < steps; i++) await Promise.resolve();
+    client.close();
+    const { attempts } = server;
+    await seconds(120);
+    expect(server.attempts).toBe(attempts);
+    expect(server.isConnected).toBe(false);
+  }
+});
+
+test("nothing leaves the computer while the way does not go through Tailscale", async () => {
+  server.hasTailscale = false;
   client.connect();
-  client.close();
-  await seconds(120);
+  await seconds(0);
+  expect(client.status).toBe("no_tailscale");
+  await expect(client.models()).rejects.toMatchObject({
+    status: 0,
+    message: "Turn on Tailscale to reach the server.",
+  });
+  await seconds(1 + 2 + 4);
+  expect(server.attempts).toBe(0);
+  expect(server.requests).toEqual([]);
+  expect(server.lastRequest).toBeNull();
+  client.send(result); // waits, as without any connection
+  server.hasTailscale = true;
+  await seconds(8); // it tries again as after any failed connection
+  expect(client.status).toBe("on");
+  expect(server.received).toEqual([result]);
+});
+
+test("the way is checked again before each request and each connection", async () => {
+  await connected();
+  server.hasTailscale = false;
+  await expect(client.models()).rejects.toMatchObject({ status: 0 });
+  expect(server.requests).toEqual([]);
+  server.drop();
+  await seconds(1);
+  expect(client.status).toBe("no_tailscale");
   expect(server.attempts).toBe(1);
-  expect(server.isConnected).toBe(false);
+});
+
+test("if the way can't be checked, nothing is sent either", async () => {
+  server.hasTailscale = "unknown";
+  client.connect();
+  await seconds(0);
+  expect(client.status).toBe("no_tailscale");
+  expect(server.attempts).toBe(0);
 });
 
 test("whoever watches the status hears of every failed try", async () => {

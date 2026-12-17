@@ -433,6 +433,16 @@ test("a removed laptop is told so, and its message comes back", async () => {
   expect(whyNotSend(workspace.getState())).toMatch(/key/);
 });
 
+test("without Tailscale it says so, and goes on once it is there", async () => {
+  server.hasTailscale = false;
+  await started();
+  expect(workspace.getState()).toMatchObject({ connection: "no_tailscale", openId: null, isOpening: false });
+  expect(whyNotSend(workspace.getState())).toBe("Turn on Tailscale to reach the server.");
+  server.hasTailscale = true;
+  await seconds(1);
+  expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
+});
+
 // ---- two projects ----
 
 test("a job goes on while another project is open, and each keeps its own", async () => {
@@ -744,10 +754,10 @@ test("an answer that got lost on its way is given again without another run", as
 
 test("a new address starts afresh", async () => {
   await proposed();
-  server.address = "http://jetson:8787";
+  server.address = "http://100.101.102.103:8787";
   server.key = "other-key";
   server.projects = [];
-  expect(await workspace.saveServer("http://jetson:8787", "other-key")).toBeNull();
+  expect(await workspace.saveServer("http://100.101.102.103:8787", "other-key")).toBeNull();
   expect(workspace.getState().sessions).toEqual({});
   await seconds(0);
   expect(server.openSockets).toBe(1);
@@ -795,7 +805,7 @@ test("a project that was still opening does not open on another server", async (
   void workspace.open(ARM);
   await seconds(0);
   settings.lastProject = null;
-  await workspace.saveServer("http://jetson:8787", "other-key");
+  await workspace.saveServer("http://100.101.102.103:8787", "other-key");
   answer();
   await seconds(0);
   expect(workspace.getState().openId).toBeNull();

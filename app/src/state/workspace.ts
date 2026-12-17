@@ -6,6 +6,7 @@ import { type Report, runDesign } from "../lib/engine";
 import type { Effort, ServerMessage, ToolCall, ToolResult } from "../lib/protocol";
 import {
   type Model,
+  NO_TAILSCALE,
   type Project,
   type ProjectInfo,
   ServerClient,
@@ -73,6 +74,7 @@ export const openSession = ({ openId, sessions }: WorkspaceState): SessionState 
 export function whyNotSend(state: WorkspaceState): string | null {
   const session = openSession(state);
   if (state.connection === "bad_key") return BAD_KEY;
+  if (state.connection === "no_tailscale") return NO_TAILSCALE;
   if (state.connection !== "on") return UNREACHABLE;
   if (!session || session.version === null) return "Open a project first.";
   if (isBusy(session)) return "You can send the next message when this one is done.";

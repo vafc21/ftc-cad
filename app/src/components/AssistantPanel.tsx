@@ -1,4 +1,5 @@
 import { type KeyboardEvent, useRef } from "react";
+import { NO_TAILSCALE } from "../lib/serverClient";
 import { type SessionState, isFinal } from "../state/session";
 import { type Workspace, type WorkspaceState, openSession, whyNotSend } from "../state/workspace";
 import { Chat } from "./Chat";
@@ -45,6 +46,7 @@ function Connection({
     none: "The assistant runs on your server. Enter the server's address and this laptop's key to use it.",
     connecting: "Connecting to the server.",
     off: "The server can't be reached. The app keeps trying.",
+    no_tailscale: NO_TAILSCALE,
     bad_key: "The server doesn't know this laptop's key. Enter a new one in the settings.",
   }[connection];
   return (

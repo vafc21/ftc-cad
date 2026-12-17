@@ -16,6 +16,7 @@ const SERVER = {
   connecting: "connecting",
   on: "on",
   off: "off",
+  no_tailscale: "off",
   bad_key: "wrong key",
 };
 

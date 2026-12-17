@@ -96,6 +96,8 @@ export class FakeServer {
   address = "http://127.0.0.1:8787";
   key = "right-key";
   isUp = true;
+  /** Whether the way to the server goes through Tailscale. */
+  hasTailscale: boolean | "unknown" = true;
   models: unknown = MODELS;
   /** `null`: a server that does not know this address. */
   usage: unknown = plansNow();
@@ -129,6 +131,10 @@ export class FakeServer {
     const others = internals().invoke;
     internals().invoke = async (command: string, args: any, options?: InvokeOptions) => {
       if (command.startsWith("plugin:http|")) return this.#http(command.split("|")[1], args, options);
+      if (command === "is_way_safe") {
+        if (this.hasTailscale === "unknown") throw "the command failed";
+        return this.hasTailscale && args.url === this.address;
+      }
       if (command === "plugin:websocket|connect") return this.#connect(args);
       if (command === "plugin:websocket|send") return this.#receive(args);
       return others(command, args, options);

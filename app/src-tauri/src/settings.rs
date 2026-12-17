@@ -1,12 +1,14 @@
 //! The server's address, this laptop's key for it, and what the user chose last.
 //!
 //! The key is sent over plain http, which is only safe inside Tailscale, where everything is
-//! encrypted. So no other addresses are taken. The key must not appear in a log or in an error.
+//! encrypted. So no other addresses are taken, and no names, since any computer in the same Wi-Fi
+//! can answer to one. While Tailscale is off, its addresses lead to the Wi-Fi's router, so the way is
+//! checked before each connection. The key must not appear in a log or in an error.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -17,8 +19,7 @@ use tauri::{AppHandle, Manager, Runtime, State, Url};
 const PORT: u16 = 8787;
 const MAX_KEY_CHARS: usize = 200;
 
-const BAD_ADDRESS: &str = "The app can only use a server in your Tailscale network. Enter its \
-    Tailscale address or name, such as 100.101.102.103 or jetson.";
+const BAD_ADDRESS: &str = "Enter the server's Tailscale address, for example 100.101.102.103.";
 const NO_KEY: &str = "Enter this laptop's key.";
 const BAD_KEY: &str = "That is not a key. Copy the one that add-laptop showed on the server.";
 const NOT_SAVED: &str = "The settings could not be saved. Check that the disk is not full.";
@@ -142,8 +143,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The address in full, such as `http://jetson:8787`, if the key is safe on its way there: inside
-/// Tailscale, or on this computer. A single word is a name that Tailscale knows.
+/// The address in full, such as `http://100.101.102.103:8787`, if it is one that Tailscale gives out
+/// or this computer.
 fn check_address(typed: &str) -> Option<String> {
     let typed = typed.trim();
     let rest = match typed.get(..7) {
@@ -163,24 +164,70 @@ fn check_address(typed: &str) -> Option<String> {
         return None;
     }
     let url = Url::parse(&format!("http://{rest}")).ok()?;
-    let host = url.host_str()?;
-    let is_safe = if let Some(address) = host.strip_prefix('[') {
-        let address: Ipv6Addr = address.strip_suffix(']')?.parse().ok()?;
-        address.is_loopback() || address.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]
-    } else if let Ok(address) = host.parse::<Ipv4Addr>() {
-        let [a, b, ..] = address.octets();
-        address == Ipv4Addr::LOCALHOST || (a == 100 && (64..128).contains(&b))
-    } else {
-        let name = host.strip_suffix('.').unwrap_or(host);
-        let is_word = !name.is_empty() && !name.contains('.');
-        is_word || name.strip_suffix(".ts.net").is_some_and(|n| !n.is_empty())
+    let host = match url.host_str()? {
+        "localhost" => "127.0.0.1",
+        host => host,
     };
+    let address = ip_address(host)?;
     // `Url` leaves out the usual port of http.
     let port = match url.port() {
         None if rest.ends_with(":80") => 80,
         port => port.unwrap_or(PORT),
     };
-    (is_safe && port != 0).then(|| format!("http://{host}:{port}"))
+    let is_ours = is_tailscale(address) || is_this_computer(address);
+    (is_ours && port != 0).then(|| format!("http://{host}:{port}"))
+}
+
+/// `host` as in an address, with brackets around an IPv6 one.
+fn ip_address(host: &str) -> Option<IpAddr> {
+    let inside = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    inside.unwrap_or(host).parse().ok()
+}
+
+fn is_tailscale(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]),
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+fn is_this_computer(address: IpAddr) -> bool {
+    address == Ipv4Addr::LOCALHOST || address == Ipv6Addr::LOCALHOST
+}
+
+/// Whether what is sent to this address stays inside Tailscale, or on this computer. `local` says
+/// from which of its own addresses the system would send something there.
+fn goes_through_tailscale(url: &str, local: impl FnOnce(SocketAddr) -> io::Result<IpAddr>) -> bool {
+    if check_address(url).as_deref() != Some(url) {
+        return false;
+    }
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let (Some(address), Some(port)) = (
+        url.host_str().and_then(ip_address),
+        url.port_or_known_default(),
+    ) else {
+        return false;
+    };
+    local(SocketAddr::new(address, port)).is_ok_and(|from| {
+        if is_this_computer(address) {
+            from.is_loopback()
+        } else {
+            is_tailscale(from)
+        }
+    })
+}
+
+/// "Connecting" such a socket only picks the way. Nothing is sent.
+fn local_address(target: SocketAddr) -> io::Result<IpAddr> {
+    let any: IpAddr = match target {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let socket = UdpSocket::bind((any, 0))?;
+    socket.connect(target)?;
+    Ok(socket.local_addr()?.ip())
 }
 
 /// It goes into a header, and the server makes keys of these characters only.
@@ -260,6 +307,12 @@ pub fn load_settings<R: Runtime>(
     Ok(loaded)
 }
 
+/// The web side asks this before each connection and each request, and sends nothing if it is false.
+#[tauri::command]
+pub fn is_way_safe(url: String) -> bool {
+    goes_through_tailscale(&url, local_address)
+}
+
 #[tauri::command]
 pub fn save_server<R: Runtime>(
     app: AppHandle<R>,
@@ -296,6 +349,7 @@ mod tests {
         for (typed, url) in [
             ("100.101.102.103", URL),
             ("  http://100.101.102.103:8787/ ", URL),
+            ("HTTP://100.101.102.103:80", "http://100.101.102.103:80"),
             ("100.64.0.0", "http://100.64.0.0:8787"),
             ("100.127.255.255:9000", "http://100.127.255.255:9000"),
             ("fd7a:115c:a1e0::1", "http://[fd7a:115c:a1e0::1]:8787"),
@@ -304,30 +358,26 @@ mod tests {
                 "[fd7a:115c:a1e0:ab12::1]:9000",
                 "http://[fd7a:115c:a1e0:ab12::1]:9000",
             ),
-            ("jetson", "http://jetson:8787"),
-            ("Jetson-2:80", "http://jetson-2:80"),
-            ("HTTP://jetson", "http://jetson:8787"),
-            (
-                "jetson.tail1234.ts.net",
-                "http://jetson.tail1234.ts.net:8787",
-            ),
-            (
-                "jetson.tail1234.ts.net.",
-                "http://jetson.tail1234.ts.net.:8787",
-            ),
             ("127.0.0.1", "http://127.0.0.1:8787"),
             ("::1", "http://[::1]:8787"),
-            ("localhost:8787", "http://localhost:8787"),
+            ("localhost:9000", "http://127.0.0.1:9000"),
         ] {
             assert_eq!(check_address(typed).as_deref(), Some(url), "{typed}");
         }
     }
 
+    /// Names too: without Tailscale, any computer in the same Wi-Fi can answer to one.
     #[test]
     fn every_other_address_is_refused() {
         for typed in [
             "",
             "  ",
+            "jetson",
+            "jetson:8787",
+            "http://jetson",
+            "jetson.tail1234.ts.net",
+            "localhost.",
+            "localhost.example.com",
             "100.63.255.255",
             "100.128.0.0",
             "192.168.1.5",
@@ -339,34 +389,66 @@ mod tests {
             "::ffff:100.101.102.103",
             "::",
             "example.com",
-            "ts.net",
-            ".ts.net",
-            "jetson.ts.net.example.com",
-            "jetson-ts.net",
             "jetson.local",
-            "https://jetson",
-            "ftp://jetson",
+            "https://100.101.102.103",
+            "ftp://100.101.102.103",
             "file:///etc/passwd",
             "javascript:alert(1)",
-            "jetson@example.com",
-            "http://name:word@jetson",
-            "http://100.101.102.103@example.com",
-            "jetson/path",
-            "jetson?x",
-            "jetson#x",
-            "jetson:99999",
-            "jetson:0",
+            "100.101.102.103@example.com",
+            "http://name:word@100.101.102.103",
+            "100.101.102.103/path",
+            "100.101.102.103?x",
+            "100.101.102.103#x",
+            "100.101.102.103:99999",
+            "100.101.102.103:0",
             "*",
-            "*.ts.net",
-            "je*tson",
             "(.*)",
             ":name",
-            "{jetson}",
-            "jet son",
+            "100.101. 102.103",
             "3232235781", // 192.168.1.5 as one number
             "0xC0A80105",
         ] {
             assert_eq!(check_address(typed), None, "{typed}");
+        }
+    }
+
+    /// The local address from which the system would send, for each way it could take.
+    #[test]
+    fn nothing_is_sent_past_tailscale() {
+        let way = |url: &str, from: &str| {
+            let from: IpAddr = from.parse().unwrap();
+            goes_through_tailscale(url, |_| Ok(from))
+        };
+        assert!(way(URL, "100.64.7.8"));
+        assert!(way("http://[fd7a:115c:a1e0::1]:8787", "fd7a:115c:a1e0::9"));
+        // Tailscale is off, so it would go to the Wi-Fi's router.
+        assert!(!way(URL, "192.168.1.20"));
+        assert!(!way(URL, "10.0.0.5"));
+        assert!(!way("http://[fd7a:115c:a1e0::1]:8787", "2001:db8::5"));
+        assert!(!way(URL, "127.0.0.1"));
+        // This computer.
+        assert!(way("http://127.0.0.1:8787", "127.0.0.1"));
+        assert!(way("http://[::1]:8787", "::1"));
+        assert!(!way("http://127.0.0.1:8787", "192.168.1.20"));
+
+        assert!(!goes_through_tailscale(URL, |_| Err(
+            io::ErrorKind::NetworkUnreachable.into()
+        )));
+        // Never asked about an address that the app does not use.
+        for other in [
+            "http://example.com:8787",
+            "http://8.8.8.8:8787",
+            "jetson",
+            "",
+        ] {
+            assert!(!goes_through_tailscale(other, |_| panic!("{other}")));
+        }
+    }
+
+    #[test]
+    fn the_system_tells_the_way_to_this_computer() {
+        for url in ["http://127.0.0.1:8787", "http://[::1]:8787"] {
+            assert!(goes_through_tailscale(url, local_address), "{url}");
         }
     }
 
@@ -375,11 +457,11 @@ mod tests {
         let folder = TempDir::new().unwrap();
         let settings = settings(&folder);
         for bad in ["two words", "Schlüssel", "key\r\nHost: x", &"k".repeat(201)] {
-            let error = settings.save_server("jetson", Some(bad)).unwrap_err();
+            let error = settings.save_server("127.0.0.1", Some(bad)).unwrap_err();
             assert!(!error.contains(bad), "{error}");
         }
         for missing in [None, Some(""), Some("  ")] {
-            let error = settings.save_server("jetson", missing).unwrap_err();
+            let error = settings.save_server("127.0.0.1", missing).unwrap_err();
             assert!(error.contains("key"), "{error}");
         }
         assert_eq!(settings.load().url, None);
@@ -412,11 +494,14 @@ mod tests {
     fn an_address_that_was_changed_in_the_file_is_checked_again() {
         let folder = TempDir::new().unwrap();
         fs::create_dir(folder.path().join("config")).unwrap();
-        let text = r#"{"server": "http://example.com:8787", "model": "opus"}"#;
-        fs::write(folder.path().join("config").join("settings.json"), text).unwrap();
-        let loaded = settings(&folder).load();
-        assert_eq!(loaded.url, None);
-        assert_eq!(loaded.choices.model.as_deref(), Some("opus"));
+        // The second one was allowed by an earlier version.
+        for url in ["http://example.com:8787", "http://jetson:8787"] {
+            let text = format!(r#"{{"server": "{url}", "model": "opus"}}"#);
+            fs::write(folder.path().join("config").join("settings.json"), text).unwrap();
+            let loaded = settings(&folder).load();
+            assert_eq!(loaded.url, None);
+            assert_eq!(loaded.choices.model.as_deref(), Some("opus"));
+        }
     }
 
     #[test]
@@ -447,13 +532,13 @@ mod tests {
         let file = folder.path().join("config").join("settings.json");
         assert!(!fs::read_to_string(file).unwrap().contains(KEY));
         // Without a new key the old one stays.
-        first.save_server("jetson", None).unwrap();
+        first.save_server("127.0.0.1", None).unwrap();
         assert_eq!(first.load().key.as_deref(), Some(KEY));
         first.save_choices(choices()).unwrap();
-        assert_eq!(first.load().url.as_deref(), Some("http://jetson:8787"));
+        assert_eq!(first.load().url.as_deref(), Some("http://127.0.0.1:8787"));
 
         let after_restart = settings(&folder).load();
-        assert_eq!(after_restart.url.as_deref(), Some("http://jetson:8787"));
+        assert_eq!(after_restart.url.as_deref(), Some("http://127.0.0.1:8787"));
         assert_eq!(after_restart.key, None);
     }
 
@@ -475,10 +560,12 @@ mod tests {
 
         assert_eq!(start().load().key, None);
         assert!(start().load().keeps_key);
-        start().save_server("jetson", Some(KEY)).unwrap();
+        start().save_server("127.0.0.1", Some(KEY)).unwrap();
         assert_eq!(start().load().key.as_deref(), Some(KEY));
         assert!(!fs::read_to_string(&file).unwrap().contains(KEY));
-        start().save_server("jetson", Some("another-key")).unwrap();
+        start()
+            .save_server("127.0.0.1", Some("another-key"))
+            .unwrap();
         assert_eq!(start().load().key.as_deref(), Some("another-key"));
 
         KeyStore::new(NAME)
