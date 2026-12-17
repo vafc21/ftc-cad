@@ -1,7 +1,7 @@
 //! The Windows lock-down. The worker runs in
 //! - an AppContainer of the stricter kind ("less privileged"): it is left out of "all app
 //!   packages", so Windows lets it use only what is open to all *restricted* app packages, to
-//!   this project's own profile, or to one of its `CAPABILITIES`. None of them is the network;
+//!   this project's own profile, or to its `CAPABILITIES`, which do not include the network;
 //! - a Job Object: one process, limited memory, no look at other windows or the clipboard, and
 //!   it ends together with the app.
 
@@ -81,7 +81,7 @@ const RUN_WORKER: &str = "import os, runpy, sys; \
 /// - `registryRead`: reads the parts of the registry that Windows opens to app packages.
 ///   Without it, Python ends at its start with 0xC0000022 (access denied), and Windows does not
 ///   start the socket library that the engine's Python modules load. It also opens the user's
-///   saved environment variables (`HKCU\Environment`); there is no smaller right.
+///   saved environment variables (`HKCU\Environment`). No smaller right that we tried works.
 const CAPABILITIES: [&str; 1] = ["registryRead"];
 /// Leaves the worker out of "ALL APPLICATION PACKAGES". Not in the `windows` crate.
 const PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
@@ -263,8 +263,8 @@ fn remove_access(path: &Path, sid: &Sid) -> Result<()> {
     Ok(())
 }
 
-/// Lets app packages read and run the engine, also the restricted ones. Every file is changed, which takes a moment,
-/// but only the first time.
+/// Lets app packages read and run the engine, also the restricted ones. Every file is changed,
+/// which takes a moment, but only the first time.
 ///
 /// The folder itself comes last. So its entries mean that the work was finished, and the next
 /// start repairs one that was cut off. They are two separate entries, for the folder and for
@@ -534,12 +534,8 @@ fn start_process(
     job: &OwnedHandle,
     pipes: &WorkerPipes,
 ) -> Result<OwnedHandle> {
-    let switch = |name: &str| std::env::var(name).unwrap_or_default(); // TEMPORARY, for tests/probe.rs
-    let extra = switch("FTC_PROBE_CAPS"); // TEMPORARY
-    let names = CAPABILITIES
-        .into_iter()
-        .chain(extra.split(',').filter(|name| !name.is_empty())); // TEMPORARY
-    let rights = names.map(Sid::capability).collect::<Result<Vec<_>>>()?;
+    let rights = CAPABILITIES.map(Sid::capability);
+    let rights = rights.into_iter().collect::<Result<Vec<_>>>()?;
     let mut entries: Vec<_> = rights
         .iter()
         .map(|right| SID_AND_ATTRIBUTES {
@@ -582,8 +578,7 @@ fn start_process(
     let mut command_line = OsString::from("\"");
     command_line.push(python);
     command_line.push("\" -I -B -c \"");
-    let code = switch("FTC_PROBE_CODE"); // TEMPORARY
-    command_line.push(if code.is_empty() { RUN_WORKER } else { &code });
+    command_line.push(RUN_WORKER);
     command_line.push("\"");
     let mut command_line: Vec<u16> = command_line.encode_wide().chain([0]).collect();
     let environment = environment(job_dir)?;

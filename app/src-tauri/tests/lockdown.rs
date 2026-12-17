@@ -388,7 +388,8 @@ impl Drop for MemoryStick {
     }
 }
 
-/// Most memory sticks use FAT32 or exFAT, which cannot store who may use a file.
+/// Most memory sticks use FAT32 or exFAT, which cannot store who may use a file. There Windows
+/// looks at who may use the whole drive.
 #[test]
 #[ignore = "needs administrator rights, to attach a virtual disk"]
 fn memory_sticks_are_closed() {

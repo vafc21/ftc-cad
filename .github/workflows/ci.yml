@@ -60,19 +60,9 @@ jobs:
           $python = "..\app\src-tauri\resources\engine\python.exe"
           & $python -m pip install --target $env:PYTHONPATH pytest
           & $python -m pytest -p no:cacheprovider
-      # One at a time, because each test loads the whole engine.
+      # One at a time, because each test loads the whole engine. The ignored test needs the
+      # administrator rights that this machine has.
       - name: App and lock-down tests
         if: ${{ !cancelled() }}
         working-directory: app/src-tauri
         run: cargo test --locked --no-fail-fast -- --include-ignored --test-threads=1 --show-output
-      - name: TEMPORARY the new tests must fail in the plain AppContainer
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        working-directory: app/src-tauri
-        run: |
-          $file = "src\sandbox\windows.rs"
-          $old = Get-Content -Raw $file
-          $new = $old.Replace("PACKAGES_OPT_OUT: u32 = 1;", "PACKAGES_OPT_OUT: u32 = 0;")
-          "changed: $($old -ne $new)"
-          Set-Content $file $new
-          cargo test --locked --no-fail-fast --test lockdown _closed -- --include-ignored --test-threads=1
