@@ -188,7 +188,7 @@ The Jetson checks for new versions daily. A new version replaces the old one in 
 ## 9. FTC parts and checks
 
 **Vendor parts**
-- **Search covers parts already in the library.** It starts with the 93 parts Vlad has on `vlad-desktop` (copied, with Vlad's OK) and grows as more are added. There is no search of the whole goBILDA catalogue, because their site blocks automated search. [Notes]
+- **Search covers parts already in the library.** It starts with the 93 parts Vlad has on `vlad-desktop` (copied, with Vlad's OK) and grows as more are added. There is no search of the whole goBILDA catalogue: its robots.txt bars site search, and copying all 2,422 product pages has no stated permission (checked 2026-12-17). AndyMark files are imported by hand, because AndyMark forbids passing them on. Vendor files may go to teammates' laptops, never public, with their source listed. [Vlad, 2026-12-17]
 - **Adding a part:** paste a goBILDA or REV part number or product link. The Jetson downloads the official STEP once, records its fingerprint and source, and shares it with all laptops. Other brands by importing the file.
 - **Vendor parts must be loaded from real files.** The AI's tools give it real hole positions and sizes, and it is told to say so when a part is missing. Anything named like a vendor part but not loaded from a file is flagged in red. The app can't stop the AI typing a wrong number in its own printed parts, which is why the checks exist. An earlier robot failed because about 100 part sizes were estimates. [Notes]
 
@@ -200,7 +200,7 @@ The Jetson checks for new versions daily. A new version replaces the old one in 
 | Expanded size (robot) | extended pose fits 18 x 24 x 29 in, 29 vertical |
 | Motors and servos (robot) | at most 8 and 8, counted from vendor parts; for an imported robot, Vlad types in how many it has |
 | Attached | every part has a connection, and the geometry proves it: holes line up and faces touch |
-| Overlap | parts don't cut into each other, in every pose |
+| Overlap | parts don't cut into each other, through the whole motion of each joint, not only at sample angles |
 | Printable | fits a 256 mm printer, walls at least 2 mm |
 
 An imported robot STEP counts as one solid block for "Attached", because the file doesn't say what is fastened to what. The app shows "not checked inside" for it.
@@ -212,7 +212,7 @@ Season rules live in one file so next season is a small edit. Checks always show
 Each stage ends with something Vlad can use.
 
 1. **Thin slice.** Type a request, the AI builds a simple plate, it appears in 3D, export STEP. One Windows PC with a basic installer, the Jetson, both CLIs. Proves the risky parts: CLIs on the Jetson, tool calls relayed to the laptop, AI code locked down on Windows.
-2. **Real editor.** Full screen layout, import and export, sliders, click and ask, before/after, versions and undo, offline use, the ranked picker.
+2. **Real editor.** Full screen layout, import and export, sliders, click and ask, before/after, versions and undo, offline use, the ranked picker. Also the Overlap and Attached checks after every change, and the Second look; see the [design process](docs/superpowers/specs/2026-12-17-design-process-design.md). [Vlad, 2026-12-17]
 3. **FTC parts and robots.** Part library, hole snapping, joints and poses, robot projects that combine subsystems, all checks, "My FTC test".
 4. **Several laptops and polish.** Pairing screen, weekly rank refresh, polished installer with updates.
 

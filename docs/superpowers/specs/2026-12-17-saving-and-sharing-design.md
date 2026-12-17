@@ -115,6 +115,7 @@ Everything else stays a choice between two versions. Reason: in a test, a text m
 - History shows the laptop's name ("Sam's laptop"). There are no accounts. [Call]
 - **Each laptop key gets a switch: may use the AI or not.** It is off unless Vlad turns it on when adding the laptop. The AI runs on Vlad's own Claude and ChatGPT logins, and the main design found that other people's requests must not go through them. A laptop without it can do everything else, and the assistant panel says why it is off.
 - Any laptop with a key can keep, share and get every project. Rights per project are not part of this.
+- Vendor part files, and STEPs that contain them, may go to every laptop of the team, never public, each with its source. Files imported by hand, such as AndyMark's, only with Vlad's OK. Not legal advice. [Vlad, 2026-12-17]
 
 ## 11. Backup
 
