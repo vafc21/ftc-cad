@@ -137,7 +137,7 @@ threading.Thread(target=chatter).start()
 
 
 def test_unicode_survives(worker, tmp_path):
-    source = PLATE.replace('"plate"', '"plaque é 🤖"')
+    source = PLATE.replace('"plate"', '"plaque é 🤖"') + '\nprint("→ done ✓")\n'
     reply = worker(env_extra={"PYTHONIOENCODING": "cp1252"}).request(run_request(source, tmp_path))
     assert reply["ok"] is True
     assert reply["report"]["parts"][0]["name"] == "plaque é 🤖"
@@ -179,6 +179,9 @@ def test_design_error_passes_kind_message_and_line(worker, tmp_path):
     b'{"op": "run", "source": "x", "sizes": [], "out_dir": "x"}\n',
     b'{"op": "export_step", "source": "x", "sizes": null}\n',
     b"\xff\xfe\n",
+    b'{"op": ["run"], "source": "x", "sizes": null, "out_dir": "x"}\n',
+    b'{"op": {}, "source": "x", "sizes": null, "out_dir": "x"}\n',
+    b"[" * 100000 + b"]" * 100000 + b"\n",
 ])
 def test_bad_request_line_returns_error_kind_format(worker, line):
     w = worker()
@@ -234,3 +237,56 @@ def test_unexpected_failure_is_internal_with_details_on_stderr_only(worker, tmp_
     assert reply["ok"] is False
     assert reply["error"] == {"kind": "internal", "message": "The CAD engine hit an unexpected problem.", "line": None}
     assert "Traceback" in w.stderr
+
+
+def bad_build(statement: str) -> str:
+    return PLATE.replace('    return {"plate": plate}', f"    {statement}")
+
+
+def test_lone_surrogate_in_error_message_still_gets_a_reply(worker, tmp_path):
+    reply = worker().request(run_request(bad_build(r"raise ValueError('bad \ud83e')"), tmp_path))
+    assert reply["ok"] is False
+    assert reply["error"]["kind"] == "build"
+    assert reply["error"]["message"].startswith("ValueError: bad")
+
+
+def test_keyboard_interrupt_in_design_is_internal_error(worker, tmp_path):
+    w = worker()
+    reply = w.request(run_request(bad_build("raise KeyboardInterrupt"), tmp_path))
+    assert reply["error"]["kind"] == "internal"
+    assert "KeyboardInterrupt" in w.stderr
+
+
+def test_closed_stderr_in_design_still_gets_a_reply(worker, tmp_path):
+    source = PLATE + "\nimport sys\nsys.stderr.close()\nimport ftccad_engine.design as d\nd.to_compound = None\n"
+    w = worker()
+    reply = w.request(run_request(source, tmp_path))
+    assert reply["error"]["kind"] == "internal"
+    assert "Traceback" in w.stderr
+
+
+def test_nan_in_reply_becomes_internal_error_with_details_on_stderr(worker, tmp_path):
+    source = PLATE + (
+        "\nimport ftccad_engine.measure as m\n"
+        "m.measure = lambda design: {'x': float('nan')}\n"
+    )
+    w = worker()
+    assert json.loads(w.read_line()) == {"ready": True}
+    w.send_raw(json.dumps(run_request(source, tmp_path)).encode() + b"\n")
+    line = w.read_line()
+    assert b"NaN" not in line
+    reply = json.loads(line)
+    assert reply["error"]["kind"] == "internal"
+    w.proc.wait(timeout=TIMEOUT)
+    assert "NaN" in w.proc.stderr.read().decode()
+
+
+def test_startup_failure_is_explained_on_stderr(tmp_path):
+    (tmp_path / "build123d.py").write_text('raise ImportError("stub build123d")\n')
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    done = subprocess.run(
+        [sys.executable, "-m", "ftccad_engine.worker"], input=b"", capture_output=True, env=env, timeout=TIMEOUT,
+    )
+    assert done.returncode != 0
+    assert done.stdout == b""
+    assert b"stub build123d" in done.stderr

@@ -18,10 +18,23 @@ def _error(kind: str, message: str, line: int | None = None) -> dict:
     return {"ok": False, "error": {"kind": kind, "message": message, "line": line}}
 
 
+def _log(text: str) -> None:
+    """Details for stderr. Never raises, even if the design closed sys.stderr."""
+    try:
+        os.write(2, text.encode("utf-8", "backslashreplace"))
+    except Exception:
+        pass
+
+
+def _log_traceback() -> None:
+    _log(traceback.format_exc())
+
+
 def _send(stream, reply: dict) -> None:
     try:
         text = json.dumps(reply, ensure_ascii=False, allow_nan=False)
     except ValueError:  # NaN or Infinity somewhere in the reply
+        _log("The reply contained NaN or Infinity and was replaced.\n")
         text = json.dumps(_error("internal", INTERNAL_MESSAGE))
     stream.write(text + "\n")
     stream.flush()
@@ -31,12 +44,12 @@ def _parse(line: str) -> dict:
     """The request as a dict, or a FormatError."""
     try:
         request = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise _Format("The request is not valid JSON.") from None
     if not isinstance(request, dict):
         raise _Format("The request must be a JSON object.")
     op = request.get("op")
-    fields = {"run": ("out_dir",), "export_step": ("path",)}.get(op)
+    fields = {"run": ("out_dir",), "export_step": ("path",)}.get(op) if isinstance(op, str) else None
     if fields is None:
         raise _Format("Unknown request: op must be 'run' or 'export_step'.")
     for name in ("source",) + fields:
@@ -78,7 +91,7 @@ def _write(export, shape, path: str) -> None:
     try:
         written = export(shape, path)
     except Exception:
-        traceback.print_exc()
+        _log_traceback()
         raise _Export from None
     if not written:
         raise _Export
@@ -87,7 +100,9 @@ def _write(export, shape, path: str) -> None:
 def main() -> int:
     reply_fd = os.dup(1)
     os.dup2(2, 1)
-    reply = open(reply_fd, "w", encoding="utf-8", newline="\n")
+    for stream in (sys.stdout, sys.stderr):  # design prints must not fail on odd characters
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    reply = open(reply_fd, "w", encoding="utf-8", errors="replace", newline="\n")
     requests = io.TextIOWrapper(os.fdopen(os.dup(0), "rb"), encoding="utf-8", newline=None)
 
     from build123d import Box  # noqa: F401  (pay the slow import before saying ready)
@@ -108,8 +123,8 @@ def main() -> int:
         result = _error("export", "The file could not be saved.")
     except design_mod.DesignError as error:
         result = _error(error.kind, error.message, error.line)
-    except Exception:
-        traceback.print_exc()
+    except BaseException:  # design code can raise anything, even KeyboardInterrupt
+        _log_traceback()
         result = _error("internal", INTERNAL_MESSAGE)
     _send(reply, result)
     return 0
@@ -119,6 +134,8 @@ if __name__ == "__main__":
     code = 1
     try:
         code = main()
+    except BaseException:
+        _log_traceback()
     finally:
         for stream in (sys.stderr, sys.__stderr__):
             try:
