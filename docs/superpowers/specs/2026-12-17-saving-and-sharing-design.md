@@ -1,6 +1,6 @@
 # FTC CAD: saving, sharing and combining subsystems
 
-Date: 2026-12-17. Status: approach approved by Vlad on 2026-12-17. This document fills in the details and still needs Vlad's look before it is planned.
+Date: 2026-12-17. Status: approach approved by Vlad on 2026-12-17. A fresh engineer read it for gaps, and their findings are worked in. The details still need Vlad's look before it is planned.
 
 It adds to [the main design](../../../ftc-cad-design.md) and wins where the two differ. Labels: **[Vlad]** = Vlad said it or approved it. **[Call]** = chosen for Vlad, who can change it. **[Tested]** = tried in a throwaway test on 2026-12-17.
 
@@ -39,22 +39,26 @@ No "commit", "push", "pull", "merge" or "head" on screen. [Call]
 ## 4. Versions
 
 - One numbered series for each subsystem, over all its branches, so "Intake v14" means exactly one design. [Call]
-- A version holds: number, branch, **the version it was made from**, design source, the request or note, laptop, date, and the engine version that ran it. It is never changed or deleted.
+- A version holds: number, branch, **the version or versions it was made from**, design source, the request or note, laptop, date, and the engine version that ran it. It is never changed or deleted.
+- The laptop gives each version a permanent ID when it is made. "Made from" uses these IDs, so it also works for saves the Jetson doesn't have yet and after a restore. The number comes from the Jetson and is for people.
+- **"Newer" never means a higher number.** A version is newer than the open one if the open one is not based on it, and it is the last on its line. Work done offline gets a late number but can be older.
 - **Keep never refuses.** [Call] It adds a version made from the one that was open, whatever others did in between. Two versions made from v14 are simply both in History. This replaces today's refusal, where the second change could be lost.
 - Keep takes only designs that ran, as today.
-- **A save that is cut off** can be sent again without making a second version: the laptop gives each save its own ID, and the Jetson answers a known ID with the version it already made.
-- **Go back to v9** makes a new version with v9's design. Nothing is erased.
+- **A save that is cut off** can be sent again without making a second version: the Jetson answers a known ID with the version it already made.
+- **Go back to v9** makes a new version with v9's design, made from the version that is open now. So it can be shared like any other change. Nothing is erased, and History says "back to v9".
 
 **Opening a project** [Call]
 - The laptop opens the version it had open last. The first time, it opens the newest shared version, or the newest kept one if nothing is shared yet.
 - If there is something newer on that branch, it says so and waits for a press:
   - "v15 is available. [Get latest]" for a shared version
   - "v16 was kept on Laptop A, not shared yet. [Open]" for a kept one
-- It looks only when a project is opened, after a reconnect, and when "Get latest" is pressed. No timer.
+- If several lines were left open, it names each one. Work kept on another laptop stays on offer until it is opened, shared, or set aside with "Don't show again".
+- It looks when a project is opened, after a reconnect, when "Get latest" is pressed, and with the answer to every Keep and Share. No timer.
 
 **Without the Jetson**
 - Keep stores the version on the laptop and shows "2 saves are only on this laptop. [Send]". They get their numbers when sent.
 - They are not sent by themselves. [Vlad: no automatic updating] This replaces "changes sync when it's back" in the main design.
+- Back online, **Keep and Share count as a press:** they first send the unsent saves this design is based on, and say so. The AI asks for Send first, because the Jetson must know the version it starts from. Share needs the Jetson.
 - The laptop keeps a copy of every version it has opened, so it can open them without the Jetson, and they help if the Jetson is lost.
 
 ## 5. Share
@@ -66,7 +70,8 @@ No "commit", "push", "pull", "merge" or "head" on screen. [Call]
 A design that doesn't run can't be shared. A shared version stays shared; a mistake is fixed by sharing a newer one.
 
 **When two people changed the same subsystem.** Share looks at the newest shared version that this design comes from. If the branch has a newer shared one, the app says who shared it, with their note, shows both models, and offers:
-- **Share mine as a branch**, with a name
+- **Replace theirs with mine:** mine becomes the latest on this branch. Theirs stays in History, and the new version counts as made from both. The app first shows what would be lost: sizes and parts that are only in theirs. [Call]
+- **Share mine as a branch**, with a name. This makes a new version on the new branch, because a kept version never changes.
 - **Repeat my request on v15**: the AI does the same request again on the newest version, as a normal change with Keep and Undo. Only if the changes came from requests, and the laptop may use the AI.
 - **Use theirs**: opens v15. Mine stays in History.
 
@@ -76,13 +81,14 @@ A design that doesn't run can't be shared. A shared version stays shared; a mist
 - **What changed** is worked out, not only written: sizes ("hole 5 to 9 mm"), parts added and removed, and the new overall size.
 - **Buttons:** Open (look at it without changing anything), Go back to this, Start a branch here.
 - **A branch** starts from any version. Its own "Get latest" looks at that branch only. A new branch starts a new AI chat, and each branch can have its own AI job.
-- The first branch is called "main". **Make this main** shares the branch's newest shared version on main, after the same check as any Share.
+- The first branch is called "main". **Make this main** shares the branch's newest shared version on main. If main has something newer, it asks the same question as Share, including "Replace theirs with mine".
 
 ## 7. Files on the Jetson
 
 - STEP files, pictures and imported parts are stored once per content, under their SHA-256, compressed. The laptop checks the SHA-256 after a download.
 - A 44-part test intake made a 1.6 MB STEP, 0.3 MB compressed. [Tested] 10 subsystems with 200 shared versions each would be about 0.6 GB. Real parts with many faces will be larger.
-- Nothing is deleted by itself. Below 5 GB of free space, Share is refused with a plain sentence. Keep still works, because a design is a few KB.
+- Nothing is deleted by itself. Below 5 GB of free space, Share and new imported files are refused with a plain sentence. Keep still works for everything else, because a design is a few KB. A design that needs a refused file stays on the laptop as an unsent save.
+- An imported part file is sent with the first Keep that uses it, once. Otherwise a wiped laptop could not open every kept version.
 - File uploads need their own route, because normal requests stop at 2 MB. Largest file: 500 MB, since Vlad's robot STEP has 184 MB.
 - The Jetson still does no geometry. Laptops make, check and combine all STEP files.
 
@@ -114,7 +120,7 @@ Everything else stays a choice between two versions. Reason: in a test, a text m
 
 - Starts with the first real install on the Jetson, not in stage 4, because the Jetson has the only complete history.
 - Once a night the Jetson makes a checked copy of the database (`VACUUM INTO`; a plain copy of the open file missed saved versions in a test [Tested]) and the new files. The second computer gets it over Tailscale.
-- Restoring is tried once for real before it counts as done. After a restore, a number could be given out twice, which is why a robot also stores the fingerprint and refuses a version that doesn't match.
+- Restoring is tried once for real before it counts as done. After a restore, a number could be given out twice, which is why a robot stores the version's ID and fingerprint too and refuses a version that doesn't match. Laptops offer to send versions the restored Jetson doesn't have; they get new numbers.
 - **Open for Vlad:** which computer holds the backup. Needed when the Jetson is set up.
 
 ## 12. Order
@@ -132,6 +138,7 @@ Versions made before step 3 stay valid: each counts as made from the one before 
 - A laptop is wiped, gets a new key, and opens every version that was kept on the Jetson.
 - Laptop A keeps and shares an intake. Laptop B sees the offer, its screen does not change until the button is pressed, and then it has the same design and a STEP with the same measurements. No other subsystem was downloaded.
 - Both change v14 and share. Both designs are still there, and the second person was asked.
+- **One person's week:** A shares v3. B keeps v4 and v5 without sharing. A, open since before that, keeps and shares v6 from v3. B keeps two more offline, reconnects and sends them. At every point both laptops name the work that the open design doesn't include, B can share with "Replace theirs with mine", and nothing is missing from History.
 - Keep and Share are cut off at every step and tried again: never two versions, never a half-shared one.
 - Going back to v9 leaves v10 to v15 in History.
 - A robot of three subsystems exports one STEP, which opens **in Onshape** with three assemblies at the right places. Not tested yet; try it before building the rest of section 8.

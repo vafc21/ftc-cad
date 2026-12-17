@@ -214,7 +214,7 @@ Each stage ends with something Vlad can use.
 1. **Thin slice.** Type a request, the AI builds a simple plate, it appears in 3D, export STEP. One Windows PC with a basic installer, the Jetson, both CLIs. Proves the risky parts: CLIs on the Jetson, tool calls relayed to the laptop, AI code locked down on Windows.
 2. **Real editor.** Full screen layout, import and export, sliders, click and ask, before/after, versions and undo, offline use, the ranked picker.
 3. **FTC parts and robots.** Part library, hole snapping, joints and poses, robot projects that combine subsystems, all checks, "My FTC test".
-4. **Several laptops and polish.** Pairing screen, take over, sync, backup, weekly rank refresh, polished installer with updates.
+4. **Several laptops and polish.** Pairing screen, weekly rank refresh, polished installer with updates.
 
 Project types, connections, poses, versions and laptop IDs are in the data format from stage 1, so later stages aren't rewrites.
 
