@@ -53,6 +53,8 @@ export interface Proposal {
   isKeeping: boolean;
   /** Keep was tried and got no answer, so the server may have kept it. */
   isUnsure?: boolean;
+  /** It came under an older key of this laptop. The server takes it, but not with its job's id. */
+  isOfOldKey?: boolean;
 }
 
 interface Version {
@@ -104,6 +106,8 @@ export type SessionEvent =
   /** The job had ended before. */
   | { type: "stopRefused" }
   | { type: "disconnected" }
+  /** The server does not tell this laptop any more what it told it under its old key. */
+  | { type: "newKey" }
   | { type: "keeping"; projectId: string }
   | { type: "kept"; projectId: string; n: number }
   | { type: "notKept"; projectId: string; notice: string; isUnsure: boolean }
@@ -175,6 +179,8 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
       return changeAll((s) => withJob(s, { isStopping: false }));
     case "disconnected": // the wish to stop may not have arrived
       return changeAll((s) => (s.job && !isFinal(s.job.state) ? withJob(s, { isStopping: false, wasAway: true }) : s));
+    case "newKey":
+      return changeAll(underNewKey);
     case "keeping":
       return change(event.projectId, (s) => withProposal(s, { isKeeping: true }));
     case "notKept":
@@ -198,6 +204,14 @@ const empty = (id: string): SessionState => ({
   draft: "",
   isSending: false,
 });
+
+function underNewKey(session: SessionState): SessionState {
+  const { proposal, job } = session;
+  if (proposal) return { ...session, proposal: { ...proposal, isOfOldKey: true } };
+  if (!job || isFinal(job.state)) return session;
+  const reason = "This laptop has a new key, so its running job can't be followed any more.";
+  return withJob(session, { state: "failed", reason, isStopping: false, settled: "read" });
+}
 
 /** The user decided on its change. A job that was only read can still get its text and its change. */
 const isDone = ({ settled }: Job) => settled === "kept" || settled === "undone";

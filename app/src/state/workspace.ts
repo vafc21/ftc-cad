@@ -14,7 +14,7 @@ import {
   type Status,
   UNREACHABLE,
 } from "../lib/serverClient";
-import { type Settings, loadSettings, saveChoices, saveServer } from "../lib/settings";
+import { type Settings, checkServer, loadSettings, saveChoices, saveServer } from "../lib/settings";
 import { type ToolDeps, handleToolCall } from "../lib/toolCalls";
 import type { Plan, Usage } from "../lib/usage";
 import { takePictures } from "../view/pictures";
@@ -38,6 +38,12 @@ export interface WorkspaceState {
   effort: Effort;
   /** What the server told last about the plans. `null` if it never did. */
   usage: Usage | null;
+}
+
+/** Why the settings were not saved: one of both. */
+export interface NotSaved {
+  problem?: string;
+  question?: string;
 }
 
 export const CONFLICT = "This project changed on another laptop. Your change was not saved over it.";
@@ -104,6 +110,8 @@ export class Workspace {
   };
   #listeners = new Set<() => void>();
   #client: ServerClient | null = null;
+  /** Not in the state, so that the screen can't show it. */
+  #key: string | null = null;
   /** Changes with every start, so that the answer to an older one does not count. */
   #currentStart: object | null = null;
   #lastProject: string | null = null;
@@ -145,26 +153,47 @@ export class Workspace {
   stop(): void {
     this.#currentStart = null;
     this.#disconnect();
+    clearTimeout(this.#timers.answer);
     this.#set({ connection: "none" });
   }
 
-  // ---- settings; a returned text says what is wrong ----
+  // ---- settings ----
 
-  async saveServer(address: string, key: string): Promise<string | null> {
-    const oldUrl = this.#state.url;
+  /** Returns what is wrong, or what has to be confirmed first with `isSure`. */
+  async saveServer(address: string, key: string, isSure = false): Promise<NotSaved | null> {
+    const { url } = this.#state;
+    const oldKey = this.#key;
     let settings: Settings;
     try {
+      const lost = (await checkServer(address)) === url ? [] : this.#onScreen();
+      if (lost.length > 0 && !isSure) {
+        return { question: `This is another server. This leaves the screen: ${lost.join(", ")}.` };
+      }
       settings = await saveServer(address, key);
     } catch (error) {
-      return typeof error === "string" ? error : APP_PROBLEM;
+      return { problem: typeof error === "string" ? error : APP_PROBLEM };
     }
-    // To another server, or with another key, this laptop's jobs are not known.
-    if (settings.url !== oldUrl || key) {
+    if (settings.url !== url) {
       this.#opened++;
       this.#set({ sessions: {}, openId: null, models: [], projects: [], usage: null });
+    } else {
+      this.#dispatch({ type: "disconnected" });
+      if (settings.key !== oldKey) {
+        this.#dispatch({ type: "unanswered", notice: SEND_AGAIN });
+        this.#dispatch({ type: "newKey" });
+      }
     }
     this.#use(settings);
     return null;
+  }
+
+  /** What another server does not have. */
+  #onScreen(): string[] {
+    return Object.values(this.#state.sessions).flatMap(({ project: { name }, proposal, draft, job, isSending }) => [
+      ...(proposal ? [`the open change in ${name}`] : []),
+      ...(draft.trim() ? [`the typed message in ${name}`] : []),
+      ...(!isSending && job && !isFinal(job.state) ? [`the running job in ${name}`] : []),
+    ]);
   }
 
   choose(choice: { model?: string | null; effort?: Effort }): void {
@@ -174,6 +203,7 @@ export class Workspace {
 
   #use({ url, key, keepsKey, lastProject, model, effort }: Settings): void {
     this.#disconnect();
+    this.#key = key;
     this.#lastProject = lastProject;
     this.#set({ url, hasKey: key !== null, keepsKey, model, effort: isEffort(effort) ? effort : "high" });
     if (url === null || key === null) return this.#set({ connection: "none", isOpening: false });
@@ -195,10 +225,12 @@ export class Workspace {
 
   // ---- connection ----
 
+  /** A message that is on its way is still given up on after its time. */
   #disconnect(): void {
     this.#client?.close();
     this.#client = null;
-    for (const timer of Object.values(this.#timers)) clearTimeout(timer);
+    const { answer, ...others } = this.#timers;
+    for (const timer of Object.values(others)) clearTimeout(timer);
     this.#reading = null;
   }
 
@@ -397,8 +429,8 @@ export class Workspace {
     this.#dispatch({ type: "keeping", projectId });
     try {
       if (!this.#client) throw new ServerError(0, UNREACHABLE);
-      const { source, baseVersion } = proposal;
-      const version = { base_version: baseVersion, source, job_id: job.id };
+      const { source, baseVersion, isOfOldKey } = proposal;
+      const version = { base_version: baseVersion, source, job_id: isOfOldKey ? undefined : job.id };
       this.#dispatch({ type: "kept", projectId, n: await this.#client.keep(projectId, version) });
     } catch (error) {
       const { status, message } = error as ServerError;

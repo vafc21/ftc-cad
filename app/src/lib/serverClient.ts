@@ -218,7 +218,7 @@ export class ServerClient {
     this.#request(project, "/projects", { name, kind: "subsystem" });
 
   /** Returns the number of the new version. The status is 409 if there is a newer one than the base. */
-  async keep(projectId: string, version: { base_version: number; source: string; job_id: string }): Promise<number> {
+  async keep(projectId: string, version: { base_version: number; source: string; job_id?: string }): Promise<number> {
     const path = `/projects/${encodeURIComponent(projectId)}/versions`;
     return (await this.#request(object({ n: versionNumber }), path, version)).n;
   }

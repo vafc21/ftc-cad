@@ -1,17 +1,17 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
-import type { WorkspaceState } from "../state/workspace";
+import type { NotSaved, WorkspaceState } from "../state/workspace";
 
 interface Props {
   settings: Pick<WorkspaceState, "url" | "hasKey" | "keepsKey">;
-  /** Returns what is wrong, in words. */
-  onSave: (address: string, key: string) => Promise<string | null>;
+  /** Returns what is wrong, or what has to be confirmed. */
+  onSave: (address: string, key: string, isSure: boolean) => Promise<NotSaved | null>;
   onClose: () => void;
 }
 
 /** Asks for the server's address and the key. src-tauri/src/settings.rs checks them. */
 export function SettingsDialog({ settings: { url, hasKey, keepsKey }, onSave, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [answer, setAnswer] = useState<NotSaved | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
@@ -23,15 +23,17 @@ export function SettingsDialog({ settings: { url, hasKey, keepsKey }, onSave, on
     // Read only now, so that the key is in no state of the screen.
     const fields = new FormData(event.currentTarget);
     setIsSaving(true);
-    const problem = await onSave(String(fields.get("address")), String(fields.get("key")));
+    const isSure = answer?.question !== undefined;
+    const problem = await onSave(String(fields.get("address")), String(fields.get("key")), isSure);
     setIsSaving(false);
-    setProblem(problem);
+    setAnswer(problem);
     if (problem === null) dialog.current?.close();
   }
 
   return (
     <dialog className="settings" ref={dialog} aria-labelledby="settings" onClose={onClose}>
-      <form onSubmit={save}>
+      {/* What was asked is about what was entered then. */}
+      <form onSubmit={save} onInput={() => setAnswer(null)}>
         <h2 id="settings">Settings</h2>
         <label>
           Server address
@@ -52,9 +54,9 @@ export function SettingsDialog({ settings: { url, hasKey, keepsKey }, onSave, on
           )}
         </p>
         {!keepsKey && <p className="quiet">This computer forgets the key when the app closes.</p>}
-        {problem && (
-          <p className="problem" role="alert">
-            {problem}
+        {answer && (
+          <p className={answer.problem && "problem"} role="alert">
+            {answer.problem ?? answer.question}
           </p>
         )}
         <div className="buttons">
@@ -62,7 +64,7 @@ export function SettingsDialog({ settings: { url, hasKey, keepsKey }, onSave, on
             Cancel
           </button>
           <button type="submit" className="primary" disabled={isSaving}>
-            Save
+            {answer?.question ? "Save anyway" : "Save"}
           </button>
         </div>
       </form>

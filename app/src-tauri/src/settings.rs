@@ -307,6 +307,12 @@ pub fn load_settings<R: Runtime>(
     Ok(loaded)
 }
 
+/// The address in full, so that the web side can tell whether it is another server. Saves nothing.
+#[tauri::command]
+pub fn check_server(address: String) -> Result<String, &'static str> {
+    check_address(&address).ok_or(BAD_ADDRESS)
+}
+
 /// The web side asks this before each connection and each request, and sends nothing if it is false.
 #[tauri::command]
 pub fn is_way_safe(url: String) -> bool {

@@ -32,7 +32,6 @@ beforeEach(() => {
     if (command === "load_settings") return { ...settings };
     if (command === "save_choices") return void saved.push(args.choices);
     if (command === "save_server") {
-      if (args.address === "example.com") throw "Not that one.";
       settings = { ...settings, url: args.address, key: args.key ?? settings.key };
       return { ...settings };
     }
@@ -752,21 +751,104 @@ test("an answer that got lost on its way is given again without another run", as
 
 // ---- settings ----
 
-test("a new address starts afresh", async () => {
+const OTHER = "http://100.101.102.103:8787";
+
+test("another address asks first if something would leave the screen, and then starts afresh", async () => {
   await proposed();
-  server.address = "http://100.101.102.103:8787";
-  server.key = "other-key";
+  workspace.type("my long message");
+  await workspace.open(ARM);
+  server.send(state("running", { job: JOB_2, project: ARM }));
+  server.address = OTHER;
   server.projects = [];
-  expect(await workspace.saveServer("http://100.101.102.103:8787", "other-key")).toBeNull();
+
+  const { question } = (await workspace.saveServer(OTHER, "other-key"))!;
+  expect(question).toBe(
+    "This is another server. This leaves the screen: the open change in Claw, the typed message in Claw, the running job in Arm.",
+  );
+  expect(workspace.getState().sessions[CLAW]).toMatchObject({ draft: "my long message", proposal: {} });
+  expect(settings.url).not.toBe(OTHER);
+
+  server.key = "other-key";
+  expect(await workspace.saveServer(OTHER, "other-key", true)).toBeNull();
   expect(workspace.getState().sessions).toEqual({});
   await seconds(0);
   expect(server.openSockets).toBe(1);
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: null, projects: [] });
 });
 
+test("another address needs no question if nothing is lost", async () => {
+  await started();
+  server.address = OTHER;
+  expect(await workspace.saveServer(OTHER, "")).toBeNull();
+  await seconds(0);
+  expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
+});
+
+test("a new key keeps the open change and the typed message, and Keep does not name the old job", async () => {
+  await proposed();
+  workspace.type("my long message");
+  server.close(1008); // the laptop was removed
+  server.key = "new-key";
+  expect(await workspace.saveServer(server.address, "new-key")).toBeNull();
+  await seconds(60); // the server has nothing for the new key
+  expect(session()).toMatchObject({ draft: "my long message", proposal: { source: "claw new" } });
+  await workspace.keep();
+  // The server refuses a job of another key with 400.
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ base_version: 1, source: "claw new" });
+  expect(session()).toMatchObject({ version: 2, source: "claw new", draft: "my long message" });
+});
+
+test("the same key entered again changes nothing", async () => {
+  await proposed();
+  await workspace.saveServer(server.address, server.key);
+  await seconds(0);
+  await workspace.keep();
+  expect(JSON.parse(server.lastRequest!.body)).toMatchObject({ job_id: JOB });
+});
+
+test("a job of the old key is not followed any more, and says so", async () => {
+  await started();
+  workspace.type("make it");
+  workspace.send();
+  server.send(state("running"));
+  await workspace.open(ARM);
+  workspace.type("for the arm");
+  workspace.send();
+  server.key = "new-key";
+  await workspace.saveServer(server.address, "new-key");
+  await seconds(1);
+  expect(session()).toMatchObject({ draft: "for the arm", isSending: false, notice: expect.stringMatching(/again/) });
+  await workspace.open(CLAW);
+  expect(session().job).toMatchObject({ state: "failed", reason: expect.stringMatching(/new key/) });
+  expect(server.receivedOf("job.dismiss")).toEqual([]); // it means nothing to the server now
+});
+
+test("after saving the same settings, Stop can be pressed again", async () => {
+  await started();
+  server.send(state("running"));
+  workspace.stopJob();
+  await workspace.saveServer(server.address, "");
+  await seconds(1);
+  server.send(state("running"));
+  expect(session().job!.isStopping).toBe(false);
+  workspace.stopJob();
+  expect(server.receivedOf("job.stop")).toHaveLength(2);
+});
+
+test("a message on its way does not stay there if the settings are saved meanwhile", async () => {
+  await started();
+  workspace.type("hello");
+  workspace.send();
+  server.isUp = false;
+  server.drop();
+  await workspace.saveServer(server.address, "");
+  await seconds(40);
+  expect(session()).toMatchObject({ draft: "hello", isSending: false });
+});
+
 test("a refused address is told in plain words and changes nothing", async () => {
   await started();
-  expect(await workspace.saveServer("example.com", "")).toBe("Not that one.");
+  expect(await workspace.saveServer("example.com", "")).toEqual({ problem: "Not that one." });
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
   expect(server.attempts).toBe(1);
 });

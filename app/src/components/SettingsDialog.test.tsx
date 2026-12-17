@@ -1,9 +1,10 @@
+import type { ComponentProps } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { SettingsDialog } from "./SettingsDialog";
 
-const save = vi.fn<(address: string, key: string) => Promise<string | null>>();
+const save = vi.fn<ComponentProps<typeof SettingsDialog>["onSave"]>();
 const close = vi.fn();
 const settings = { url: "http://100.101.102.103:8787", hasKey: true, keepsKey: true };
 
@@ -27,7 +28,7 @@ test("the first time it asks for the address and the key", async () => {
   await key.fill("a-key");
   await expect.element(page.getByText(/add-laptop/)).toBeVisible();
   await saveButton.click();
-  expect(save).toHaveBeenCalledExactlyOnceWith("100.101.102.103", "a-key");
+  expect(save).toHaveBeenCalledExactlyOnceWith("100.101.102.103", "a-key", false);
   await vi.waitFor(() => expect(close).toHaveBeenCalled());
 });
 
@@ -37,17 +38,37 @@ test("a saved key is not shown, and stays if nothing is entered", async () => {
   await expect.element(key).toHaveValue("");
   await expect.element(page.getByText(/keep the saved one/)).toBeVisible();
   await userEvent.keyboard("{Enter}");
-  expect(save).toHaveBeenCalledExactlyOnceWith("http://100.101.102.103:8787", "");
+  expect(save).toHaveBeenCalledExactlyOnceWith("http://100.101.102.103:8787", "", false);
 });
 
 test("what is wrong is told, and the dialog stays open", async () => {
-  save.mockResolvedValue("That is not a key.");
+  save.mockResolvedValue({ problem: "That is not a key." });
   await render(<SettingsDialog settings={settings} onSave={save} onClose={close} />);
   await key.fill("two words");
   await saveButton.click();
   await expect.element(page.getByRole("alert")).toHaveTextContent("That is not a key.");
   await expect.element(saveButton).toBeEnabled();
   expect(close).not.toHaveBeenCalled();
+});
+
+test("what leaves the screen has to be confirmed", async () => {
+  save.mockResolvedValueOnce({ question: "This leaves the screen: the open change in Claw." });
+  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} />);
+  await address.fill("100.64.0.9");
+  await saveButton.click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("the open change in Claw");
+  expect(close).not.toHaveBeenCalled();
+  await address.fill("100.64.0.10"); // another address is another question
+  await expect.element(saveButton).toBeVisible();
+  save.mockResolvedValueOnce({ question: "This leaves the screen: the open change in Claw." });
+  await saveButton.click();
+  await page.getByRole("button", { name: "Save anyway" }).click();
+  expect(save.mock.calls).toEqual([
+    ["100.64.0.9", "", false],
+    ["100.64.0.10", "", false],
+    ["100.64.0.10", "", true],
+  ]);
+  await vi.waitFor(() => expect(close).toHaveBeenCalled());
 });
 
 test("Cancel and Escape change nothing", async () => {

@@ -93,6 +93,7 @@ pub fn run() {
             run_design,
             export_step,
             settings::load_settings,
+            settings::check_server,
             settings::is_way_safe,
             settings::save_server,
             settings::save_choices,

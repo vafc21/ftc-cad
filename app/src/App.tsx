@@ -70,7 +70,7 @@ export function App() {
       {isSettingsOpen && (
         <SettingsDialog
           settings={state}
-          onSave={(address, key) => workspace.saveServer(address, key)}
+          onSave={(...entered) => workspace.saveServer(...entered)}
           onClose={() => setIsSettingsOpen(false)}
         />
       )}

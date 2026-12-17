@@ -131,6 +131,10 @@ export class FakeServer {
     const others = internals().invoke;
     internals().invoke = async (command: string, args: any, options?: InvokeOptions) => {
       if (command.startsWith("plugin:http|")) return this.#http(command.split("|")[1], args, options);
+      if (command === "check_server") {
+        if (args.address === "example.com") throw "Not that one.";
+        return args.address.startsWith("http") ? args.address : `http://${args.address}:8787`;
+      }
       if (command === "is_way_safe") {
         if (this.hasTailscale === "unknown") throw "the command failed";
         return this.hasTailscale && args.url === this.address;
