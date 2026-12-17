@@ -70,7 +70,7 @@ No "commit", "push", "pull", "merge" or "head" on screen. [Call]
 A design that doesn't run can't be shared. A shared version stays shared; a mistake is fixed by sharing a newer one.
 
 **When two people changed the same subsystem.** Share looks at the newest shared version that this design comes from. If the branch has a newer shared one, the app says who shared it, with their note, shows both models, and offers:
-- **Replace theirs with mine:** mine becomes the latest on this branch. Theirs stays in History, and the new version counts as made from both. The app first shows what would be lost: sizes and parts that are only in theirs. [Call]
+- **Replace theirs with mine:** mine becomes the latest on this branch. Theirs stays in History, and the new version counts as made from both. The app first warns and shows what would be lost: sizes and parts that are only in theirs. Nothing is replaced until the user confirms. [Vlad]
 - **Share mine as a branch**, with a name. This makes a new version on the new branch, because a kept version never changes.
 - **Repeat my request on v15**: the AI does the same request again on the newest version, as a normal change with Keep and Undo. Only if the changes came from requests, and the laptop may use the AI.
 - **Use theirs**: opens v15. Mine stays in History.
