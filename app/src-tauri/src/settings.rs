@@ -228,8 +228,14 @@ fn is_this_computer(address: IpAddr) -> bool {
 }
 
 /// Whether what is sent to this address stays inside Tailscale, or on this computer. `local` says
-/// from which of its own addresses the system would send something there.
-fn goes_through_tailscale(url: &str, local: impl FnOnce(SocketAddr) -> io::Result<IpAddr>) -> bool {
+/// from which of its own addresses the system would send something there. `owner` finds the network
+/// adapter that holds such an address: other networks and VPNs give out addresses in Tailscale's
+/// range too, so that alone proves nothing. Without it, the address is enough.
+fn goes_through_tailscale(
+    url: &str,
+    local: impl FnOnce(SocketAddr) -> io::Result<IpAddr>,
+    owner: Option<&dyn Fn(IpAddr) -> io::Result<Adapter>>,
+) -> bool {
     if check_address(url).as_deref() != Some(url) {
         return false;
     }
@@ -242,13 +248,108 @@ fn goes_through_tailscale(url: &str, local: impl FnOnce(SocketAddr) -> io::Resul
     ) else {
         return false;
     };
-    local(SocketAddr::new(address, port)).is_ok_and(|from| {
-        if is_this_computer(address) {
-            from.is_loopback()
-        } else {
-            is_tailscale(from)
+    let Ok(from) = local(SocketAddr::new(address, port)) else {
+        return false;
+    };
+    if is_this_computer(address) {
+        return from.is_loopback();
+    }
+    is_tailscale(from) && owner.is_none_or(|owner| owner(from).is_ok_and(|a| is_tailscales(&a)))
+}
+
+/// A network adapter, as far as the check needs it.
+pub struct Adapter {
+    /// Set by its maker. Unlike the name that Windows shows, users don't change it.
+    pub description: String,
+    pub addresses: Vec<IpAddr>,
+    pub is_up: bool,
+}
+
+/// Tailscale's own adapter holds an address of its IPv6 range. With IPv6 off, its description tells.
+fn is_tailscales(adapter: &Adapter) -> bool {
+    let has_ours = adapter
+        .addresses
+        .iter()
+        .any(|address| address.is_ipv6() && is_tailscale(*address));
+    adapter.is_up && (has_ours || adapter.description.starts_with("Tailscale"))
+}
+
+/// The adapter that holds this address, asked fresh each time: Tailscale makes its adapter anew when
+/// it is updated.
+#[cfg(windows)]
+fn adapter_of(address: IpAddr) -> io::Result<Adapter> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    // In u64, so that the structures in it are aligned.
+    let mut buffer: Vec<u64>;
+    loop {
+        buffer = vec![0; (size as usize).div_ceil(8)];
+        let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: the buffer has `size` bytes, and Windows writes no more than that.
+        let result = unsafe {
+            GetAdaptersAddresses(AF_UNSPEC.0.into(), flags, None, Some(first), &mut size)
+        };
+        match result {
+            code if code == ERROR_SUCCESS.0 => break,
+            code if code == ERROR_BUFFER_OVERFLOW.0 => continue, // `size` is the size it needs now
+            code => return Err(io::Error::from_raw_os_error(code as i32)),
         }
-    })
+    }
+    let mut next = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !next.is_null() {
+        // SAFETY: a list that Windows wrote into the buffer, which lives until the end.
+        let adapter = unsafe { &*next };
+        let mut addresses = Vec::new();
+        let mut unicast = adapter.FirstUnicastAddress;
+        while !unicast.is_null() {
+            // SAFETY: as above.
+            let entry = unsafe { &*unicast };
+            addresses.extend(socket_address(entry.Address.lpSockaddr));
+            unicast = entry.Next;
+        }
+        if addresses.contains(&address) {
+            // SAFETY: Windows ends the text with a zero.
+            let description = unsafe { adapter.Description.to_string() }.unwrap_or_default();
+            let is_up = adapter.OperStatus == IfOperStatusUp;
+            return Ok(Adapter {
+                description,
+                addresses,
+                is_up,
+            });
+        }
+        next = adapter.Next;
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
+#[cfg(windows)]
+fn socket_address(address: *const windows::Win32::Networking::WinSock::SOCKADDR) -> Option<IpAddr> {
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
+    if address.is_null() {
+        return None;
+    }
+    // SAFETY: Windows gave a valid address; its family says which kind it is.
+    unsafe {
+        match (*address).sa_family {
+            AF_INET => {
+                let v4 = &*address.cast::<SOCKADDR_IN>();
+                Some(Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr)).into())
+            }
+            AF_INET6 => {
+                let v6 = &*address.cast::<SOCKADDR_IN6>();
+                Some(Ipv6Addr::from(v6.sin6_addr.u.Byte).into())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// "Connecting" such a socket only picks the way. Nothing is sent.
@@ -371,7 +472,12 @@ pub fn check_server(address: String) -> Result<String, &'static str> {
 /// The web side asks this before each connection and each request, and sends nothing if it is false.
 #[tauri::command]
 pub fn is_way_safe(url: String) -> bool {
-    goes_through_tailscale(&url, local_address)
+    // Where the app is only worked on, the address is enough.
+    #[cfg(windows)]
+    let owner: Option<&dyn Fn(IpAddr) -> io::Result<Adapter>> = Some(&adapter_of);
+    #[cfg(not(windows))]
+    let owner = None;
+    goes_through_tailscale(&url, local_address, owner)
 }
 
 #[tauri::command]
@@ -478,7 +584,7 @@ mod tests {
     fn nothing_is_sent_past_tailscale() {
         let way = |url: &str, from: &str| {
             let from: IpAddr = from.parse().unwrap();
-            goes_through_tailscale(url, |_| Ok(from))
+            goes_through_tailscale(url, |_| Ok(from), None)
         };
         assert!(way(URL, "100.64.7.8"));
         assert!(way("http://[fd7a:115c:a1e0::1]:8787", "fd7a:115c:a1e0::9"));
@@ -492,9 +598,8 @@ mod tests {
         assert!(way("http://[::1]:8787", "::1"));
         assert!(!way("http://127.0.0.1:8787", "192.168.1.20"));
 
-        assert!(!goes_through_tailscale(URL, |_| Err(
-            io::ErrorKind::NetworkUnreachable.into()
-        )));
+        let unreachable = |_| Err(io::ErrorKind::NetworkUnreachable.into());
+        assert!(!goes_through_tailscale(URL, unreachable, None));
         // Never asked about an address that the app does not use.
         for other in [
             "http://example.com:8787",
@@ -502,15 +607,88 @@ mod tests {
             "jetson",
             "",
         ] {
-            assert!(!goes_through_tailscale(other, |_| panic!("{other}")));
+            assert!(!goes_through_tailscale(other, |_| panic!("{other}"), None));
         }
+    }
+
+    fn adapter(description: &str, addresses: &[&str]) -> io::Result<Adapter> {
+        Ok(Adapter {
+            description: description.into(),
+            addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
+            is_up: true,
+        })
+    }
+
+    /// School and phone networks, and other VPNs, give out addresses in Tailscale's range too.
+    #[test]
+    fn the_address_must_belong_to_tailscales_adapter() {
+        let way = |from: &str, owner: io::Result<Adapter>| {
+            let from: IpAddr = from.parse().unwrap();
+            let owner = std::cell::RefCell::new(Some(owner));
+            let lookup = |ip: IpAddr| {
+                assert_eq!(ip, from); // the address that the system picked
+                owner.borrow_mut().take().unwrap()
+            };
+            goes_through_tailscale(URL, |_| Ok(from), Some(&lookup))
+        };
+        let tailscale = ["100.71.3.4", "fd7a:115c:a1e0::4"];
+        assert!(way("100.71.3.4", adapter("Tailscale Tunnel", &tailscale)));
+        assert!(way(
+            "100.71.3.4",
+            adapter("Wintun Userspace Tunnel", &tailscale)
+        ));
+        assert!(way(
+            "100.71.3.4",
+            adapter("Tailscale Tunnel", &["100.71.3.4"])
+        )); // IPv6 off
+        assert!(!way(
+            "100.71.3.4",
+            adapter("Intel(R) Wi-Fi 6 AX201", &["100.71.3.4"])
+        ));
+        assert!(!way(
+            "100.96.0.7",
+            adapter("Cloudflare WARP Interface Tunnel", &["100.96.0.7"])
+        ));
+        assert!(!way(
+            "100.71.3.4",
+            adapter("WireGuard Tunnel", &["100.71.3.4", "fd00::4"])
+        ));
+        assert!(!way("100.71.3.4", Err(io::ErrorKind::NotFound.into())));
+        let down = Adapter {
+            is_up: false,
+            ..adapter("Tailscale Tunnel", &tailscale).unwrap()
+        };
+        assert!(!way("100.71.3.4", Ok(down)));
+        // This computer needs no adapter.
+        let nobody = |_: IpAddr| -> io::Result<Adapter> { panic!("asked") };
+        let to_here = |_| Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(goes_through_tailscale(
+            "http://127.0.0.1:8787",
+            to_here,
+            Some(&nobody)
+        ));
     }
 
     #[test]
     fn the_system_tells_the_way_to_this_computer() {
         for url in ["http://127.0.0.1:8787", "http://[::1]:8787"] {
-            assert!(goes_through_tailscale(url, local_address), "{url}");
+            assert!(goes_through_tailscale(url, local_address, None), "{url}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tells_the_adapter_of_an_address() {
+        let loopback = adapter_of(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+        assert!(loopback.is_up, "{}", loopback.description);
+        assert!(
+            loopback
+                .addresses
+                .contains(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert!(!is_tailscales(&loopback), "{}", loopback.description);
+        let nowhere = IpAddr::V4(Ipv4Addr::new(100, 64, 254, 253));
+        assert!(adapter_of(nowhere).is_err());
     }
 
     #[test]
@@ -670,6 +848,16 @@ mod tests {
             .save_server("127.0.0.1", Some("another-key"))
             .unwrap();
         assert_eq!(start().load().key.as_deref(), Some("another-key"));
+
+        // Written by something else: not text, or not a key. Neither is used.
+        let entry = KeyStore::new(NAME).entry().unwrap().unwrap();
+        entry.set_secret(&[1, 2, 3]).unwrap();
+        assert_eq!(start().load().key, None);
+        assert_eq!(start().load().key_problem, Some(DAMAGED_KEY));
+        entry.set_password("two words").unwrap();
+        assert_eq!(start().load().key, None);
+        assert_eq!(start().load().key_problem, Some(DAMAGED_KEY));
+        assert!(start().save_server("127.0.0.1", None).is_err());
 
         KeyStore::new(NAME)
             .entry()
