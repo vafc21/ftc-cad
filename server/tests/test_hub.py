@@ -23,13 +23,17 @@ class FakeSocket:
     def __init__(self):
         self.sent = []
         self.closed = False
+        self.closing = asyncio.Event()   # set when close has been called
         self.fail = None          # an exception to raise from send
         self.got = asyncio.Event()
         self.active = 0
         self.overlapped = False
         self.pause = None         # an Event that send waits for
+        self.entered = asyncio.Event()   # set when a send has started
+        self.close_pause = None   # an Event that close waits for
 
     async def send(self, msg):
+        self.entered.set()
         self.active += 1
         self.overlapped |= self.active > 1
         try:
@@ -45,6 +49,9 @@ class FakeSocket:
 
     async def close(self):
         self.closed = True
+        self.closing.set()
+        if self.close_pause is not None:
+            await self.close_pause.wait()
 
     async def next_matching(self, test):
         while True:
@@ -162,7 +169,8 @@ async def test_second_connection_from_same_laptop_replaces_first():
     hub = Hub()
     first, first_connection = await join(hub)
     second, _ = await join(hub)
-    assert first.closed and not second.closed
+    await asyncio.wait_for(first.closing.wait(), 2)
+    assert not second.closing.is_set()
     task = start_call(hub)
     call = await second.next_call()
     assert [m for m in first.sent if isinstance(m, ToolCall)] == []
@@ -293,7 +301,7 @@ async def test_send_failure_does_not_raise_and_counts_as_disconnect():
     socket.fail = ConnectionError("wifi")
     job = uid()
     await hub.send("desk", state(job))                  # must not raise
-    assert socket.closed
+    await asyncio.wait_for(socket.closing.wait(), 2)
     second, _ = await join(hub)
     assert second.sent == [state(job)]                  # kept
 
@@ -352,18 +360,21 @@ async def test_connected_calls_have_no_time_limit():
 
 
 async def test_each_absence_gets_a_fresh_clock():
-    hub = Hub(laptop_wait_s=0.3)
+    # Two absences of 0.25 s add up to more than the 0.4 s limit; one clock would give up.
+    hub = Hub(laptop_wait_s=0.4)
     socket, connection = await join(hub)
     waits = Waits()
     task = start_call(hub, on_wait=waits)
     call = await socket.next_call()
     await hub.disconnect(connection)
     await waits.until(1)
+    await asyncio.sleep(0.25)
     second, connection = await join(hub)
     await second.next_call()
     await waits.until(2)
     await hub.disconnect(connection)
     await waits.until(3)
+    await asyncio.sleep(0.25)
     third, _ = await join(hub)
     await third.next_call()
     await waits.until(4)
@@ -479,3 +490,169 @@ async def test_stale_disconnect_for_a_dropped_connection_is_harmless():
     await hub.disconnect(connection)                        # old one again: second stays
     await hub.send("desk", state(uid()))
     assert len(second.sent) == 1
+
+
+# ---- hanging sockets ----
+
+async def test_hanging_send_does_not_stop_an_answer_ending_the_call():
+    hub = Hub(laptop_wait_s=0.2)
+    old = FakeSocket()
+    old.pause = asyncio.Event()                             # never set: the send hangs
+    await hub.connect("desk", old.send, old.close)
+    task = start_call(hub)
+    await old.entered.wait()
+    new, _ = await join(hub)
+    call = await new.next_call()
+    assert hub.resolve("desk", ok(call.call_id))
+    assert (await asyncio.wait_for(task, 2)).call_id == call.call_id
+
+
+async def test_hanging_send_then_disconnect_counts_as_away():
+    hub = Hub(laptop_wait_s=0.1)
+    old = FakeSocket()
+    old.pause = asyncio.Event()
+    connection = await hub.connect("desk", old.send, old.close)
+    waits = Waits()
+    task = start_call(hub, on_wait=waits)
+    await old.entered.wait()
+    await hub.disconnect(connection)
+    with pytest.raises(LaptopGone):
+        await asyncio.wait_for(task, 2)
+    assert waits.calls == [True]
+
+
+async def test_hanging_close_after_a_failed_send_blocks_nothing():
+    hub = Hub()
+    socket, _ = await join(hub)
+    socket.fail = ConnectionError("wifi")
+    socket.close_pause = asyncio.Event()                    # close never finishes
+    job = uid()
+    await asyncio.wait_for(hub.send("desk", state(job)), 2)
+    second, _ = await asyncio.wait_for(join(hub), 2)
+    assert second.sent == [state(job)]
+
+
+async def test_a_slow_live_send_still_works():
+    hub = Hub(laptop_wait_s=0.05)
+    socket, _ = await join(hub)
+    socket.pause = asyncio.Event()
+    waits = Waits()
+    task = start_call(hub, on_wait=waits)
+    await socket.entered.wait()
+    await asyncio.sleep(0.2)                                # slow, well past the wait limit
+    socket.pause.set()
+    call = await socket.next_call()
+    assert hub.resolve("desk", ok(call.call_id))
+    await task
+    assert waits.calls == []
+
+
+async def test_reconnect_replays_at_once_even_if_the_old_close_hangs_or_sends():
+    hub = Hub()
+    job = uid()
+    await hub.send("desk", state(job))
+    first = FakeSocket()
+
+    async def close_that_sends():
+        await hub.send("desk", JobText(job_id=job, text="from close"))
+        await asyncio.Event().wait()                        # and never finishes
+
+    await hub.connect("desk", first.send, close_that_sends)
+    second = FakeSocket()
+    await asyncio.wait_for(hub.connect("desk", second.send, second.close), 2)
+    assert second.sent[0] == state(job)
+
+
+async def test_cancelled_connect_leaves_the_laptop_away():
+    hub = Hub(laptop_wait_s=0.1)
+    await hub.send("desk", state(uid()))
+    socket = FakeSocket()
+    socket.pause = asyncio.Event()
+    connecting = asyncio.create_task(hub.connect("desk", socket.send, socket.close))
+    await socket.entered.wait()
+    connecting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+    waits = Waits()
+    with pytest.raises(LaptopGone):
+        await asyncio.wait_for(start_call(hub, on_wait=waits), 2)
+    assert waits.calls == [True]
+
+
+async def test_replay_skips_answered_calls_and_stops_when_replaced():
+    hub = Hub()
+    a, b = start_call(hub), start_call(hub)
+    await asyncio.sleep(0)
+    call_ids = list(hub._laptops["desk"].calls)
+    first = FakeSocket()
+    first.pause = asyncio.Event()
+    connecting = asyncio.create_task(hub.connect("desk", first.send, first.close))
+    await first.entered.wait()                              # the first call is being sent
+    hub.resolve("desk", ok(call_ids[1]))                    # the second is answered meanwhile
+    first.pause.set()
+    await connecting
+    assert [m.call_id for m in first.sent] == [call_ids[0]]
+    hub.resolve("desk", ok(call_ids[0]))
+    await asyncio.gather(a, b)
+
+
+async def test_replay_stops_when_the_connection_is_replaced():
+    hub = Hub()
+    await hub.send("desk", state(uid()))
+    await hub.send("desk", state(uid(), OTHER_PROJECT))
+    first = FakeSocket()
+    first.pause = asyncio.Event()
+    connecting = asyncio.create_task(hub.connect("desk", first.send, first.close))
+    await first.entered.wait()
+    second, _ = await join(hub)
+    await connecting
+    assert first.sent == []
+    assert len(second.sent) == 2
+
+
+# ---- late messages, logging ----
+
+async def test_a_late_message_from_an_older_job_does_not_wipe_the_newest():
+    hub = Hub()
+    old, new = uid(), uid()
+    await hub.send("desk", state(old))
+    await hub.send("desk", state(new))
+    await hub.send("desk", JobText(job_id=new, text="B1 "))
+    live, _ = await join(hub)
+    stopped = state(old, value="stopped")
+    await hub.send("desk", stopped)                         # late
+    assert live.sent[-1] == stopped                         # still sent live
+    await hub.send("desk", JobText(job_id=old, text="late words"))
+    await hub.send("desk", JobText(job_id=new, text="B2"))
+    later, _ = await join(hub)
+    assert later.sent == [state(new), JobText(job_id=new, text="B1 B2", reset=True)]
+
+
+async def test_a_forgotten_job_stays_forgotten():
+    hub = Hub()
+    job = uid()
+    await hub.send("desk", state(job))
+    hub.forget("desk", job)
+    await hub.send("desk", state(job, value="done"))
+    socket, _ = await join(hub)
+    assert socket.sent == []
+
+
+async def test_send_and_close_failures_are_logged_without_contents(caplog):
+    hub = Hub()
+    socket, _ = await join(hub)
+    socket.fail = ConnectionError("secret-detail")
+    with caplog.at_level("WARNING", logger="ftccad_server.hub"):
+        await hub.send("desk", JobText(job_id=uid(), text="private words"))
+
+    async def bad_close():
+        raise RuntimeError("secret-close")
+
+    await hub.connect("desk", FakeSocket().send, bad_close)
+    with caplog.at_level("WARNING", logger="ftccad_server.hub"):
+        await hub.connect("desk", FakeSocket().send, FakeSocket().close)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    text = caplog.text
+    assert "ConnectionError" in text and "RuntimeError" in text
+    assert "private words" not in text

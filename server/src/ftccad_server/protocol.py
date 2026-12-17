@@ -82,7 +82,7 @@ class ToolResult(_Model):
     call_id: Uuid4
     ok: bool
     report: Report | None = None
-    pictures: list[Picture] | None = None
+    pictures: list[Picture] | None = Field(default=None, min_length=1)
     error: ToolError | None = None
 
     @model_validator(mode="after")
@@ -145,6 +145,9 @@ _client = TypeAdapter(ClientMessage)
 _server = TypeAdapter(ServerMessage)
 
 
+MAX_BAD_MESSAGE = 200
+
+
 class BadMessage(Exception):
     """The text is not a valid message. The message is short and plain."""
 
@@ -157,7 +160,8 @@ def parse_client(text: str) -> ClientMessage:
         if first["type"] == "json_invalid":
             raise BadMessage("That is not valid JSON.") from None
         where = ".".join(str(p) for p in first["loc"][1:])  # [0] is the message type
-        raise BadMessage(f"Bad message: {where}." if where else "Bad message.") from None
+        text = f"Bad message: {where}." if where else "Bad message."
+        raise BadMessage(text[:MAX_BAD_MESSAGE]) from None
 
 
 def parse_server(text: str) -> ServerMessage:

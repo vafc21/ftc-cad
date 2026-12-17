@@ -209,3 +209,15 @@ def test_tool_names_and_states_are_limited():
 def test_dump_leaves_out_none_and_is_valid_json():
     message = parse_server(json.dumps({**fixture("job.state"), "reason": None}))
     assert "reason" not in json.loads(protocol.dump(message))
+
+
+def test_bad_message_text_is_short():
+    data = fixture("tool.result.run")
+    data["report"]["sizes"] = {"x" * 5000: "not a number"}
+    assert len(bad(data)) <= 200
+
+
+def test_ok_result_with_empty_pictures_is_invalid():
+    data = fixture("tool.result.pictures")
+    data["pictures"] = []
+    bad(data)
