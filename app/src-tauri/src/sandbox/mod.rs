@@ -73,7 +73,7 @@ impl fmt::Display for SandboxError {
         f.write_str(match self {
             SandboxError::Unavailable(_) => "Designs can't run safely on this computer.",
             SandboxError::Start(_) => "The CAD engine couldn't start.",
-            SandboxError::TimedOut => "The design took too long and was stopped.",
+            SandboxError::TimedOut => "That took too long and was stopped.",
             SandboxError::OutOfMemory => "The design needed too much memory and was stopped.",
             SandboxError::Crashed(_) => "The CAD engine stopped unexpectedly.",
         })

@@ -65,3 +65,11 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: app/src-tauri
         run: cargo test --locked --no-fail-fast -- --test-threads=1 --nocapture
+      - name: TEMPORARY is the network still blocked with the Windows Firewall off
+        if: ${{ !cancelled() }}
+        working-directory: app/src-tauri
+        run: |
+          Get-NetFirewallProfile | Select-Object Name, Enabled
+          Set-NetFirewallProfile -All -Enabled False
+          Get-NetFirewallProfile | Select-Object Name, Enabled
+          cargo test --locked --test lockdown internet -- --nocapture

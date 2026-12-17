@@ -271,12 +271,10 @@ fn writing_outside_job_dir_fails() {
     ));
     assert_eq!(fs::read(&engine_file).unwrap(), engine_source);
     // It cannot change who may use its own folder either, which could lock the user out.
-    let everyone = "assert ctypes.windll.advapi32.SetNamedSecurityInfoW(os.getcwd(), 1, 4, None, None, None, None) == 0";
-    assert!(
-        project
-            .blocked("import ctypes, os", everyone)
-            .starts_with("AssertionError")
-    );
+    let open_to_everyone = "import ctypes, os; error = ctypes.windll.advapi32.SetNamedSecurityInfoW(\
+                            os.getcwd(), 1, 4, None, None, None, None)";
+    let message = project.blocked(open_to_everyone, "assert error == 0, error");
+    assert_eq!(message, "AssertionError: 5"); // 5 is "access denied"
 }
 
 #[test]
