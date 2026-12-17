@@ -1,0 +1,9 @@
+from build123d import *
+
+SIZES = {"edge": 10.0}
+CONNECTIONS = []
+POSES = {"start": {}, "extended": {}}
+
+
+def build(s):
+    return {"start_here": Box(s["edge"], s["edge"], s["edge"])}

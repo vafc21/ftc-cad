@@ -1,0 +1,236 @@
+import sqlite3
+import stat
+import threading
+import time
+import uuid
+
+import pytest
+
+from ftccad_server.store import NameInUse, NotFound, Store, VersionConflict
+
+
+def raw_bytes(db_path):
+    """Everything the database wrote to disk, the write-ahead log included."""
+    return b"".join(
+        p.read_bytes() for p in db_path.parent.glob(db_path.name + "*") if p.is_file()
+    )
+
+
+def test_key_is_not_stored_in_plain_text(store, db_path):
+    key = store.add_laptop("desk")
+    assert key.encode() not in raw_bytes(db_path)
+    assert store.laptop_for_key(key) is not None
+
+
+def test_keys_are_long_and_different(store):
+    keys = {store.add_laptop(f"laptop-{i}") for i in range(5)}
+    assert len(keys) == 5
+    assert all(len(k) >= 43 for k in keys)
+
+
+def test_wrong_key_finds_no_laptop(store):
+    store.add_laptop("desk")
+    assert store.laptop_for_key("nope") is None
+    assert store.laptop_for_key("") is None
+
+
+def test_removed_laptop_is_refused(store):
+    key = store.add_laptop("desk")
+    assert store.remove_laptop("desk") is True
+    assert store.laptop_for_key(key) is None
+    assert store.remove_laptop("desk") is False
+    assert store.remove_laptop("never-added") is False
+
+
+def test_active_name_cannot_be_added_twice(store):
+    first = store.add_laptop("desk")
+    with pytest.raises(NameInUse):
+        store.add_laptop("desk")
+    assert store.laptop_for_key(first) is not None
+
+
+def test_blank_name_is_refused(store):
+    with pytest.raises(ValueError):
+        store.add_laptop("  ")
+
+
+def test_removed_name_can_be_used_again_with_a_new_id_and_key(store):
+    old_key = store.add_laptop("desk")
+    old_id = store.laptop_for_key(old_key)
+    store.remove_laptop("desk")
+    new_key = store.add_laptop("desk")
+    new_id = store.laptop_for_key(new_key)
+    assert new_key != old_key and new_id != old_id
+    assert store.laptop_for_key(old_key) is None
+
+
+def test_old_versions_keep_their_removed_laptop(store):
+    key = store.add_laptop("desk")
+    laptop = store.laptop_for_key(key)
+    project = store.create_project("arm", "subsystem")
+    store.keep_version(project, 1, "# two", laptop, None)
+    store.remove_laptop("desk")
+    assert store.get_version(project, 2)["laptop_id"] == laptop
+
+
+def test_new_project_starts_at_version_one_with_the_start_design(store):
+    project = store.create_project("arm", "subsystem")
+    uuid.UUID(project)  # an id that is safe as a folder name
+    v1 = store.get_version(project)
+    assert v1["n"] == 1
+    assert "start_here" in v1["source"] and "def build" in v1["source"]
+    assert v1["laptop_id"] is None and v1["job_id"] is None
+    assert store.list_projects() == [
+        {"id": project, "name": "arm", "kind": "subsystem", "latest": 1}
+    ]
+
+
+def test_project_kind_must_be_known(store):
+    with pytest.raises(ValueError):
+        store.create_project("arm", "gadget")
+    assert store.list_projects() == []
+
+
+def test_versions_count_up_and_old_ones_stay(store):
+    laptop = store.laptop_for_key(store.add_laptop("desk"))
+    project = store.create_project("arm", "robot")
+    assert store.keep_version(project, 1, "# two", laptop, None) == 2
+    assert store.keep_version(project, 2, "# three", laptop, "job-7") == 3
+    assert store.get_version(project)["source"] == "# three"
+    assert store.get_version(project, 2)["source"] == "# two"
+    assert store.get_version(project, 3)["job_id"] == "job-7"
+    assert store.get_version(project, 1)["n"] == 1
+    assert store.list_projects()[0]["latest"] == 3
+
+
+def test_keep_on_old_base_raises_conflict_and_changes_nothing(store):
+    laptop = store.laptop_for_key(store.add_laptop("desk"))
+    project = store.create_project("arm", "robot")
+    store.keep_version(project, 1, "# two", laptop, None)
+    with pytest.raises(VersionConflict) as error:
+        store.keep_version(project, 1, "# late", laptop, None)
+    assert error.value.latest == 2
+    assert store.list_projects()[0]["latest"] == 2
+    assert store.get_version(project)["source"] == "# two"
+    with pytest.raises(NotFound):
+        store.get_version(project, 3)
+
+
+def test_two_threads_keeping_same_base_only_one_wins(store):
+    laptop = store.laptop_for_key(store.add_laptop("desk"))
+    for round_ in range(40):
+        project = store.create_project(f"p{round_}", "subsystem")
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def keep(who):
+            barrier.wait()
+            try:
+                results[who] = store.keep_version(project, 1, f"# {who}", laptop, None)
+            except VersionConflict as conflict:
+                results[who] = conflict
+
+        threads = [threading.Thread(target=keep, args=(who,)) for who in ("a", "b")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        winners = [w for w, r in results.items() if r == 2]
+        losers = [r for r in results.values() if isinstance(r, VersionConflict)]
+        assert len(winners) == 1 and len(losers) == 1, results
+        assert losers[0].latest == 2
+        assert store.get_version(project, 2)["source"] == f"# {winners[0]}"
+        assert store.list_projects()[-1]["latest"] == 2
+
+
+def test_a_writer_waits_for_a_busy_database(store, db_path):
+    blocker = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
+    blocker.execute("BEGIN IMMEDIATE")
+    started = time.monotonic()
+    threading.Timer(0.5, lambda: blocker.execute("COMMIT")).start()
+    project = store.create_project("arm", "subsystem")  # must wait, not fail
+    assert time.monotonic() - started >= 0.4
+    assert store.get_version(project)["n"] == 1
+
+
+def test_versions_cannot_be_changed_or_deleted_even_with_raw_sql(store, db_path):
+    project = store.create_project("arm", "subsystem")
+    raw = sqlite3.connect(db_path)
+    with pytest.raises(sqlite3.DatabaseError):
+        raw.execute("UPDATE versions SET source = 'x'")
+    with pytest.raises(sqlite3.DatabaseError):
+        raw.execute("DELETE FROM versions")
+    raw.close()
+    assert "start_here" in store.get_version(project)["source"]
+
+
+def test_unknown_project_or_version_is_not_found(store):
+    project = store.create_project("arm", "subsystem")
+    with pytest.raises(NotFound):
+        store.get_version("no-such-project")
+    with pytest.raises(NotFound):
+        store.get_version(project, 9)
+    with pytest.raises(NotFound):
+        store.keep_version("no-such-project", 1, "x", None, None)
+    with pytest.raises(NotFound):
+        store.save_draft("job", "no-such-project", "x")
+    with pytest.raises(NotFound):
+        store.get_session("no-such-project", "m")
+    with pytest.raises(NotFound):
+        store.set_session("no-such-project", "m", "s")
+
+
+def test_project_name_with_emoji_round_trips(store, db_path):
+    name = "Greifer 🤖 – 机械臂 ✨"
+    project = store.create_project(name, "subsystem")
+    assert store.list_projects()[0]["name"] == name
+    again = Store(db_path)  # a fresh start reads it back from the file
+    assert again.list_projects()[0]["name"] == name
+    assert again.get_version(project)["n"] == 1
+
+
+def test_source_with_emoji_round_trips(store):
+    laptop = store.laptop_for_key(store.add_laptop("desk"))
+    project = store.create_project("arm", "subsystem")
+    store.keep_version(project, 1, "# 🔩 Schraube\n", laptop, None)
+    assert store.get_version(project)["source"] == "# 🔩 Schraube\n"
+
+
+def test_draft_is_replaced_not_added(store, db_path):
+    project = store.create_project("arm", "subsystem")
+    store.save_draft("job-1", project, "# first")
+    store.save_draft("job-1", project, "# second")
+    raw = sqlite3.connect(db_path)
+    rows = raw.execute("SELECT job_id, project_id, source FROM drafts").fetchall()
+    raw.close()
+    assert rows == [("job-1", project, "# second")]
+    assert store.list_projects()[0]["latest"] == 1  # a draft is not a version
+
+
+def test_session_is_kept_per_project_and_model(store):
+    a = store.create_project("a", "subsystem")
+    b = store.create_project("b", "subsystem")
+    assert store.get_session(a, "claude") is None
+    store.set_session(a, "claude", "s1")
+    store.set_session(a, "claude", "s2")
+    store.set_session(a, "gpt", "g1")
+    assert store.get_session(a, "claude") == "s2"
+    assert store.get_session(a, "gpt") == "g1"
+    assert store.get_session(b, "claude") is None
+
+
+def test_files_are_for_the_owner_only(store, db_path):
+    assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+    store.create_project("arm", "subsystem")
+    for extra in db_path.parent.glob(db_path.name + "-*"):
+        assert stat.S_IMODE(extra.stat().st_mode) == 0o600
+
+
+def test_data_survives_a_restart(db_path):
+    first = Store(db_path)
+    key = first.add_laptop("desk")
+    project = first.create_project("arm", "robot")
+    second = Store(db_path)
+    assert second.laptop_for_key(key) is not None
+    assert second.get_version(project)["n"] == 1

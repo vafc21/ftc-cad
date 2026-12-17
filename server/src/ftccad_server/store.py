@@ -1,0 +1,236 @@
+"""Projects, versions and laptop keys, in one SQLite file."""
+from __future__ import annotations
+
+import hashlib
+import os
+import secrets
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from importlib.resources import files
+from pathlib import Path
+from typing import Literal
+
+BUSY_TIMEOUT_S = 30
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS laptops (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    removed_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS laptops_active_name ON laptops(name) WHERE removed_at IS NULL;
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('subsystem', 'robot')),
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS versions (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    n INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    laptop_id TEXT REFERENCES laptops(id),
+    job_id TEXT,
+    PRIMARY KEY (project_id, n)
+);
+CREATE TRIGGER IF NOT EXISTS versions_no_update BEFORE UPDATE ON versions
+BEGIN SELECT RAISE(ABORT, 'a kept version is never changed'); END;
+CREATE TRIGGER IF NOT EXISTS versions_no_delete BEFORE DELETE ON versions
+BEGIN SELECT RAISE(ABORT, 'a kept version is never deleted'); END;
+CREATE TABLE IF NOT EXISTS drafts (
+    job_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    source TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    model TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    PRIMARY KEY (project_id, model)
+);
+"""
+
+
+class NotFound(Exception):
+    """No such project or version."""
+
+
+class NameInUse(Exception):
+    """A laptop with this name is already active."""
+
+
+class VersionConflict(Exception):
+    def __init__(self, latest: int):
+        super().__init__(f"The project is already at version {latest}.")
+        self.latest = latest
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+class Store:
+    """Safe to use from several threads: every call opens its own connection."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        if not self.path.parent.exists():
+            self.path.parent.mkdir(parents=True)
+            self.path.parent.chmod(0o700)
+        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S)
+        try:
+            db.execute("PRAGMA journal_mode=WAL").fetchone()  # kept in the file from now on
+            db.executescript(SCHEMA)
+        finally:
+            db.close()
+
+    @contextmanager
+    def _tx(self, write: bool = True):
+        db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S, isolation_level=None)
+        try:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                yield db
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            db.execute("COMMIT")
+        finally:
+            db.close()
+
+    def _need_project(self, db, project_id: str) -> None:
+        if db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+            raise NotFound("No such project.")
+
+    # laptops
+
+    def add_laptop(self, name: str) -> str:
+        if not name.strip():
+            raise ValueError("The laptop needs a name.")
+        key = secrets.token_urlsafe(32)
+        with self._tx() as db:
+            try:
+                db.execute(
+                    "INSERT INTO laptops (id, name, key_hash, created_at) VALUES (?,?,?,?)",
+                    (str(uuid.uuid4()), name, _hash(key), _now()),
+                )
+            except sqlite3.IntegrityError:
+                raise NameInUse(f"A laptop named {name!r} already exists.") from None
+        return key
+
+    def laptop_for_key(self, key: str) -> str | None:
+        with self._tx(write=False) as db:
+            row = db.execute(
+                "SELECT id FROM laptops WHERE key_hash=? AND removed_at IS NULL", (_hash(key),)
+            ).fetchone()
+        return row[0] if row else None
+
+    def remove_laptop(self, name: str) -> bool:
+        with self._tx() as db:
+            cur = db.execute(
+                "UPDATE laptops SET removed_at=? WHERE name=? AND removed_at IS NULL",
+                (_now(), name),
+            )
+        return cur.rowcount > 0
+
+    # projects and versions
+
+    def create_project(self, name: str, kind: Literal["subsystem", "robot"]) -> str:
+        if kind not in ("subsystem", "robot"):
+            raise ValueError("The kind must be 'subsystem' or 'robot'.")
+        project_id = str(uuid.uuid4())
+        source = files("ftccad_server").joinpath("start_design.py.txt").read_text("utf-8")
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO projects (id, name, kind, created_at) VALUES (?,?,?,?)",
+                (project_id, name, kind, _now()),
+            )
+            db.execute(
+                "INSERT INTO versions (project_id, n, source, created_at) VALUES (?,1,?,?)",
+                (project_id, source, _now()),
+            )
+        return project_id
+
+    def list_projects(self) -> list[dict]:
+        with self._tx(write=False) as db:
+            rows = db.execute(
+                "SELECT p.id, p.name, p.kind, MAX(v.n) FROM projects p "
+                "JOIN versions v ON v.project_id = p.id GROUP BY p.id ORDER BY p.rowid"
+            ).fetchall()
+        return [{"id": i, "name": n, "kind": k, "latest": latest} for i, n, k, latest in rows]
+
+    def get_version(self, project_id: str, n: int | None = None) -> dict:
+        with self._tx(write=False) as db:
+            self._need_project(db, project_id)
+            if n is None:
+                row = db.execute(
+                    "SELECT n, source, created_at, laptop_id, job_id FROM versions "
+                    "WHERE project_id=? ORDER BY n DESC LIMIT 1", (project_id,)
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT n, source, created_at, laptop_id, job_id FROM versions "
+                    "WHERE project_id=? AND n=?", (project_id, n)
+                ).fetchone()
+        if row is None:
+            raise NotFound("No such version.")
+        return dict(zip(("n", "source", "created_at", "laptop_id", "job_id"), row))
+
+    def keep_version(
+        self, project_id: str, base: int, source: str, laptop_id: str, job_id: str | None
+    ) -> int:
+        with self._tx() as db:
+            self._need_project(db, project_id)
+            latest = db.execute(
+                "SELECT MAX(n) FROM versions WHERE project_id=?", (project_id,)
+            ).fetchone()[0]
+            if base != latest:
+                raise VersionConflict(latest)
+            db.execute(
+                "INSERT INTO versions (project_id, n, source, created_at, laptop_id, job_id) "
+                "VALUES (?,?,?,?,?,?)",
+                (project_id, latest + 1, source, _now(), laptop_id, job_id),
+            )
+        return latest + 1
+
+    # drafts and AI sessions
+
+    def save_draft(self, job_id: str, project_id: str, source: str) -> None:
+        with self._tx() as db:
+            self._need_project(db, project_id)
+            db.execute(
+                "INSERT INTO drafts (job_id, project_id, source, updated_at) VALUES (?,?,?,?) "
+                "ON CONFLICT(job_id) DO UPDATE SET project_id=excluded.project_id, "
+                "source=excluded.source, updated_at=excluded.updated_at",
+                (job_id, project_id, source, _now()),
+            )
+
+    def get_session(self, project_id: str, model: str) -> str | None:
+        with self._tx(write=False) as db:
+            self._need_project(db, project_id)
+            row = db.execute(
+                "SELECT session_id FROM sessions WHERE project_id=? AND model=?",
+                (project_id, model),
+            ).fetchone()
+        return row[0] if row else None
+
+    def set_session(self, project_id: str, model: str, session_id: str) -> None:
+        with self._tx() as db:
+            self._need_project(db, project_id)
+            db.execute(
+                "INSERT INTO sessions (project_id, model, session_id) VALUES (?,?,?) "
+                "ON CONFLICT(project_id, model) DO UPDATE SET session_id=excluded.session_id",
+                (project_id, model, session_id),
+            )

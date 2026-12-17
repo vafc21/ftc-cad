@@ -3,7 +3,16 @@ name: CI
 on:
   push:
     branches: ["**"]
-    paths-ignore: ["**/*.md", "docs/**"]
+    # The server has its own workflow (server.yml). Windows minutes cost double, so a push that
+    # only touches the server does not start this one. The engine's tests read the server's start
+    # design, so that one file still does. A later pattern wins over an earlier one.
+    paths:
+      - "**"
+      - "!**/*.md"
+      - "!docs/**"
+      - "!server/**"
+      - "!protocol/**"
+      - "server/src/ftccad_server/start_design.py.txt"
 
 permissions:
   contents: read
@@ -30,6 +39,31 @@ jobs:
           cache-dependency-path: engine/pyproject.toml
       - run: pip install -e ".[dev]"
       - run: pytest
+
+  # The tests in src/sandbox/dev.rs run designs with the engine from engine/.venv, which they
+  # find by that path. They set the unlock switch themselves.
+  app-unix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: engine/pyproject.toml
+      - run: python -m venv engine/.venv && engine/.venv/bin/pip install -e engine
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-linux-${{ hashFiles('app/src-tauri/Cargo.lock') }}
+      - name: App tests
+        working-directory: app/src-tauri
+        run: cargo test --locked
 
   windows:
     runs-on: windows-latest
