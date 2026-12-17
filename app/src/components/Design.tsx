@@ -1,0 +1,171 @@
+import { save } from "@tauri-apps/plugin-dialog";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { type EngineError, type Report, exportStep, runDesign, toEngineError } from "../lib/engine";
+import { ModelView } from "../view/ModelView";
+import { FailedIcon } from "./FailedIcon";
+
+interface Props {
+  /** Of the project. Another one needs another React `key` too. */
+  id: string;
+  name: string;
+  source: string;
+}
+
+/** The last design that worked. It stays on screen when a later one fails. */
+interface Shown {
+  source: string;
+  report: Report;
+  glb: ArrayBuffer;
+}
+
+type ExportState = { step: "saving" } | { step: "saved"; path: string } | { step: "failed"; error: EngineError };
+
+/** The 3D view, its numbers and the export. Runs the project's design whenever it changes. */
+export const Design = memo(function Design({ id, name, source }: Props) {
+  const [shown, setShown] = useState<Shown | null>(null);
+  /** The model file that the 3D view shows. It can be an older one than that of `shown`. */
+  const [inView, setInView] = useState<ArrayBuffer | null>(null);
+  const [isRunning, setIsRunning] = useState(true);
+  const [problem, setProblem] = useState<EngineError | null>(null);
+  const [exported, setExported] = useState<ExportState | null>(null);
+  const lastRun = useRef(0);
+
+  const run = useCallback(async () => {
+    const thisRun = ++lastRun.current;
+    setIsRunning(true);
+    try {
+      const result = await runDesign(id, source);
+      if (thisRun !== lastRun.current) return;
+      setShown({ source, ...result });
+      setProblem(null);
+    } catch (error) {
+      if (thisRun !== lastRun.current) return;
+      setProblem(toEngineError(error));
+    }
+    setIsRunning(false);
+  }, [id, source]);
+
+  useEffect(() => {
+    void run();
+    return () => void lastRun.current++;
+  }, [run]);
+
+  async function exportShown(design: Shown) {
+    setExported({ step: "saving" });
+    try {
+      const path = await save({
+        title: "Export STEP",
+        defaultPath: `${fileName(name)}.step`,
+        filters: [{ name: "STEP file", extensions: ["step", "stp"] }],
+      });
+      if (path === null) return setExported(null);
+      await exportStep(id, design.source, path);
+      setExported({ step: "saved", path });
+    } catch (error) {
+      setExported({ step: "failed", error: toEngineError(error) });
+    }
+  }
+
+  const progress = isRunning
+    ? shown
+      ? "Running the design"
+      : "Starting the CAD engine"
+    : exported?.step === "saving"
+      ? "Saving the STEP file"
+      : null;
+
+  return (
+    <>
+      <div className="export">
+        <button
+          type="button"
+          className="primary"
+          disabled={!shown || exported?.step === "saving"}
+          onClick={() => shown && exportShown(shown)}
+        >
+          Export STEP
+        </button>
+      </div>
+
+      <main className="middle">
+        {progress && <div className="progress" />}
+        <ModelView glb={shown?.glb ?? null} onShown={setInView} onRefused={setProblem} />
+        {progress && !shown && (
+          <p className="starting" role="status">
+            {progress}
+          </p>
+        )}
+        {problem && !isRunning && (
+          <div className="message" role="alert">
+            <FailedIcon />
+            <p>
+              {problem.message}
+              {inView && (
+                <span className="quiet">
+                  {inView === shown?.glb
+                    ? " You still see the last version that worked."
+                    : " You still see the model before it."}
+                </span>
+              )}
+            </p>
+            {problem.line !== null && <span className="line">Line {problem.line}</span>}
+            <button type="button" onClick={run}>
+              Try again
+            </button>
+          </div>
+        )}
+        {exported?.step === "failed" && (
+          <div className="message" role="alert">
+            <FailedIcon />
+            <p>{exported.error.message}</p>
+            <CloseButton onClick={() => setExported(null)} />
+          </div>
+        )}
+        {exported?.step === "saved" && (
+          <div className="message" role="status">
+            <p>Saved to {exported.path}</p>
+            <CloseButton onClick={() => setExported(null)} />
+          </div>
+        )}
+      </main>
+
+      <footer className="bottom">
+        {shown && <Numbers report={shown.report} />}
+        {progress && shown && (
+          <p className="state" role="status">
+            {progress}
+          </p>
+        )}
+      </footer>
+    </>
+  );
+});
+
+/** Without what Windows does not allow in the name of a file. */
+function fileName(name: string): string {
+  const allowed = name.replace(/[\\/:*?"<>|\p{Cc}]+/gu, " ").trim();
+  const short = [...allowed].slice(0, 100).join("").replace(/[. ]+$/, "");
+  return !short || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(short) ? `Design ${short}`.trim() : short;
+}
+
+function CloseButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button type="button" onClick={onClick}>
+      Close
+    </button>
+  );
+}
+
+const millimetres = new Intl.NumberFormat("en", { maximumFractionDigits: 2, useGrouping: false });
+
+function Numbers({ report }: { report: Report }) {
+  return (
+    <>
+      <p>Size: {report.total_size.map((size) => millimetres.format(size)).join(" x ")} mm</p>
+      <p>{count(report.parts.length, "part")}</p>
+      <p>{count(report.holes.length, "hole")}</p>
+    </>
+  );
+}
+
+const count = (number: number, thing: string) => `${number} ${thing}${number === 1 ? "" : "s"}`;

@@ -10,6 +10,8 @@ const THEMES = {
 const FIRST_DIRECTION = new THREE.Vector3(0.55, -1, 0.8).normalize();
 const FIELD_OF_VIEW = 30;
 const MARGIN = 1.12;
+/** A new model that is this many times larger or smaller than the one before is fitted to the view. */
+const OTHER_SIZE = 2;
 const GRID_CELLS = 24;
 
 /**
@@ -67,22 +69,22 @@ export class Viewer {
 
   /**
    * Replaces the model and returns its box in mm with Z up. The first model is fitted to the
-   * view; later ones keep the camera. If the file is broken or too big, the old model stays and
+   * view; later ones keep the camera, unless their size is quite another. If the file is broken or too big, the old model stays and
    * this rejects with an `EngineError`.
    */
   async load(glb: ArrayBuffer): Promise<THREE.Box3> {
     const model = readModel(glb);
     const box = model.box.clone();
-    const isFirst = !this.#model;
+    const size = diagonal(box);
+    const growth = this.#model ? size / diagonal(this.#model.box) : Infinity;
     this.#removeModel();
     this.#model = model;
     this.#grid = gridBelow(box);
     this.#scene.add(model.object, this.#grid);
     this.#useTheme(); // colours the new grid, and draws
-    const radius = box.getSize(new THREE.Vector3()).length() / 2;
-    this.#controls.minDistance = radius / 20;
-    this.#controls.maxDistance = radius * 30;
-    if (isFirst) this.fit();
+    this.#controls.minDistance = size / 40;
+    this.#controls.maxDistance = size * 15;
+    if (growth > OTHER_SIZE || growth < 1 / OTHER_SIZE) this.fit();
     return box;
   }
 
@@ -181,6 +183,8 @@ export class Viewer {
     return true;
   }
 }
+
+const diagonal = (box: THREE.Box3) => box.getSize(new THREE.Vector3()).length();
 
 /** A faint grid on the ground below the model that fades out, with cells of 1, 2 or 5 x 10ⁿ mm. */
 function gridBelow(box: THREE.Box3) {

@@ -1,7 +1,9 @@
 /** A server for tests. It takes the place of Tauri's HTTP and WebSocket plugins and of the network. */
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { InvokeOptions } from "@tauri-apps/api/core";
-import { type ClientMessage, type ServerMessage, parseClientMessage } from "./lib/protocol";
+import type { Report } from "./lib/engine";
+import { type ClientMessage, type JobProposal, type ServerMessage, parseClientMessage } from "./lib/protocol";
+import type { Settings } from "./lib/settings";
 
 interface Socket {
   id: number;
@@ -30,6 +32,39 @@ export const MODELS = [
   { cli: "claude", id: "opus", label: "Claude Opus 5.5" },
   { cli: "codex", id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
 ];
+
+export const CLAW = "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85";
+export const ARM = "1c8fad4b-63e2-4a9f-b7c5-8d3eaf204b96";
+export const JOB = "4f6b1c52-8a0e-4d2b-9c7a-3e5d1b9f2a60";
+export const JOB_2 = "5a7c2d63-9b1f-4e3c-8d8b-4f6e2caf3b71";
+
+export const REPORT: Report = {
+  sizes: {},
+  total_size: [60, 40, 6],
+  parts: [],
+  holes: [],
+  poses: [],
+  connections: 0,
+};
+
+/** What the app remembers of this server. */
+export const savedSettings = (server: FakeServer): Settings => ({
+  url: server.address,
+  key: server.key,
+  keepsKey: true,
+  lastProject: CLAW,
+  model: "opus",
+  effort: "high",
+});
+
+export const proposalFor = (source: string): JobProposal => ({
+  type: "job.proposal",
+  job_id: JOB,
+  project_id: CLAW,
+  base_version: 1,
+  source,
+  report: REPORT,
+});
 
 export class FakeServer {
   address = "http://127.0.0.1:8787";

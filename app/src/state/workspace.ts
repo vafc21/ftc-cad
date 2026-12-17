@@ -28,8 +28,9 @@ export interface WorkspaceState {
   connection: "none" | "connecting" | Status;
   models: Model[];
   projects: ProjectInfo[];
-  /** `null` while the example is shown. */
   openId: string | null;
+  /** The last project is on its way, so it is too early for the example. */
+  isOpening: boolean;
   sessions: Sessions;
   model: string | null;
   effort: Effort;
@@ -50,6 +51,8 @@ const REPLAY_MS = 10_000;
 /** After a reconnect `done` comes before the change, so an answer without one is not read at once. */
 const READ_MS = 10_000;
 const RETRY_MS = 5_000;
+/** How long the start waits for the last project before the example is shown. */
+const OPENING_MS = 3_000;
 /** Answers to tool calls that are kept, in case the server asks again. Pictures have up to 1 MB. */
 const MAX_ANSWERS = 8;
 
@@ -81,6 +84,7 @@ export class Workspace {
     models: [],
     projects: [],
     openId: null,
+    isOpening: true,
     sessions: {},
     model: null,
     effort: "high",
@@ -94,7 +98,7 @@ export class Workspace {
   #answers = new Map<string, Promise<ToolResult>>();
   /** The finished job on screen that will count as read soon. */
   #reading: string | null = null;
-  #timers: { answer?: Timer; read?: Timer; retry?: Timer } = {};
+  #timers: { answer?: Timer; read?: Timer; retry?: Timer; opening?: Timer } = {};
 
   constructor(tools: Pick<ToolDeps, "runDesign" | "takePictures"> = { runDesign, takePictures }) {
     this.#tools = { ...tools, lastRuns: new Map() };
@@ -116,7 +120,7 @@ export class Workspace {
       },
       (error) => {
         console.error(error);
-        this.#set({ url: null });
+        this.#set({ url: null, isOpening: false });
       },
     );
   }
@@ -153,12 +157,13 @@ export class Workspace {
     this.#disconnect();
     this.#lastProject = lastProject;
     this.#set({ url, hasKey: key !== null, keepsKey, model, effort: isEffort(effort) ? effort : "high" });
-    if (url === null || key === null) return this.#set({ connection: "none" });
+    if (url === null || key === null) return this.#set({ connection: "none", isOpening: false });
     const client = new ServerClient({ url, key });
     this.#client = client;
     client.on((message) => this.#receive(client, message));
     client.onStatus((status) => this.#connectionIs(status));
-    this.#set({ connection: "connecting" });
+    this.#set({ connection: "connecting", isOpening: lastProject !== null && this.#state.openId === null });
+    this.#timers.opening = setTimeout(() => this.#set({ isOpening: false }), OPENING_MS);
     client.connect();
   }
 
@@ -184,6 +189,7 @@ export class Workspace {
       void this.#refresh();
       return;
     }
+    this.#set({ isOpening: false });
     this.#dispatch({ type: "disconnected" });
     if (status === "bad_key") this.#dispatch({ type: "unanswered", notice: BAD_KEY });
   }
@@ -198,9 +204,10 @@ export class Workspace {
       this.#set({ models, projects, model: models.some(({ id }) => id === model) ? model : null });
       if (openId !== null) await this.#lookUp(openId);
       else if (this.#lastProject !== null) await this.#openLast(this.#lastProject);
+      this.#set({ isOpening: false });
     } catch (error) {
       if (this.#client !== client || client.status !== "on") return; // the next connection does it
-      console.warn("The server did not tell everything:", (error as Error).message);
+      this.#set({ isOpening: false });
       this.#timers.retry = setTimeout(() => void this.#refresh(), RETRY_MS);
     }
   }

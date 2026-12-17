@@ -1,19 +1,14 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { EngineError, Report } from "../lib/engine";
+import type { EngineError } from "../lib/engine";
 import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Choices, Settings } from "../lib/settings";
-import { FakeServer, MODELS, json } from "../testingServer";
+import { ARM, CLAW, FakeServer, JOB, JOB_2, MODELS, REPORT as report, json, savedSettings } from "../testingServer";
 import { shownSource } from "./session";
 import { CONFLICT, Workspace, openSession, whyNotSend } from "./workspace";
 
-const CLAW = "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85";
-const ARM = "1c8fad4b-63e2-4a9f-b7c5-8d3eaf204b96";
-const JOB = "4f6b1c52-8a0e-4d2b-9c7a-3e5d1b9f2a60";
-const JOB_2 = "5a7c2d63-9b1f-4e3c-8d8b-4f6e2caf3b71";
 const CALL = "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36";
 const ODD = 'Say "hi"\nto the café 🤖 </script>';
 
-const report: Report = { sizes: {}, total_size: [60, 40, 6], parts: [], holes: [], poses: [], connections: 0 };
 const dismissed = (job_id: string) => ({ type: "job.dismiss", job_id });
 
 let server: FakeServer;
@@ -31,14 +26,7 @@ beforeEach(() => {
     { id: CLAW, name: "Claw", versions: ["claw 1"] },
     { id: ARM, name: "Arm", versions: ["arm 1", "arm 2"] },
   ];
-  settings = {
-    url: server.address,
-    key: server.key,
-    keepsKey: true,
-    lastProject: CLAW,
-    model: "opus",
-    effort: "high",
-  };
+  settings = savedSettings(server);
   saved = [];
   server.install((command, args) => {
     if (command === "load_settings") return { ...settings };
@@ -115,6 +103,41 @@ test("if the server is off at the start, the last project opens once it is back"
   server.isUp = true;
   await seconds(1);
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
+});
+
+test("the start waits a little for the last project, and not at all if there is none to wait for", async () => {
+  const opening = Promise.withResolvers<void>();
+  server.connecting = opening.promise;
+  expect(workspace.getState().isOpening).toBe(true); // the settings are not loaded yet
+  await started();
+  expect(workspace.getState()).toMatchObject({ isOpening: true, connection: "connecting" });
+  opening.resolve();
+  await seconds(0);
+  expect(workspace.getState()).toMatchObject({ isOpening: false, openId: CLAW });
+  workspace.stop();
+
+  for (const change of [{ url: null }, { key: null }, { lastProject: null }]) {
+    settings = { ...savedSettings(server), ...change };
+    workspace = new Workspace({ runDesign, takePictures });
+    await started();
+    expect(workspace.getState().isOpening, JSON.stringify(change)).toBe(false);
+    workspace.stop();
+  }
+
+  settings = savedSettings(server);
+  server.isUp = false;
+  workspace = new Workspace({ runDesign, takePictures });
+  await started();
+  expect(workspace.getState()).toMatchObject({ isOpening: false, connection: "off" });
+});
+
+test("a server that says nothing does not hold up the start for long", async () => {
+  server.connecting = new Promise(() => {});
+  await started();
+  await seconds(2);
+  expect(workspace.getState().isOpening).toBe(true);
+  await seconds(1);
+  expect(workspace.getState()).toMatchObject({ isOpening: false, connection: "connecting" });
 });
 
 test("a server that is busy right after the connection is asked again", async () => {

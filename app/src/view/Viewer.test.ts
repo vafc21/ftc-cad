@@ -117,6 +117,19 @@ test("of two loads at once, the last one is shown", async () => {
   expect(canvas.toDataURL()).toBe(image);
 });
 
+test.for([6, 1 / 6])("a model that is %f times as large is fitted again, from the same side", async (scale) => {
+  await viewer.load(changed(plate, (gltf) => (gltf.nodes[0].scale = [1 / scale, 1 / scale, 1 / scale])));
+  await drag(0, 120, 60);
+  viewer.fit();
+  await frames(2);
+  const before = edges();
+  await viewer.load(plate);
+  await frames(2);
+  const after = edges();
+  expect(after.width / before.width).toBeCloseTo(1, 1);
+  expect(after.height / before.height).toBeCloseTo(1, 1);
+});
+
 test("a new version keeps the camera, and fit shows all of it", async () => {
   await viewer.load(plate);
   await drag(0, 120, 60);

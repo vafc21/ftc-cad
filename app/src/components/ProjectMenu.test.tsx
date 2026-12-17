@@ -1,0 +1,87 @@
+import { beforeEach, expect, test, vi } from "vitest";
+import { page, userEvent } from "vitest/browser";
+import { render } from "vitest-browser-react";
+import { ProjectMenu } from "./ProjectMenu";
+
+const open = vi.fn<(id: string) => Promise<string | null>>();
+const create = vi.fn<(name: string) => Promise<string | null>>();
+const refresh = vi.fn();
+const ODD = '<b>Arm</b> "é" 🤖';
+const props = {
+  title: "Claw",
+  version: 3,
+  openId: "a",
+  projects: [
+    { id: "a", name: "Claw" },
+    { id: "b", name: ODD },
+  ],
+  canUse: true,
+  onOpen: open,
+  onCreate: create,
+  onRefresh: refresh,
+};
+
+beforeEach(() => {
+  open.mockReset().mockResolvedValue(null);
+  create.mockReset().mockResolvedValue(null);
+  refresh.mockReset();
+});
+
+const button = page.getByRole("button", { name: /^Claw/ }).first();
+const menu = page.getByRole("dialog", { name: "Projects" });
+
+test("the name of the project opens the list, which is asked for again", async () => {
+  const { container } = await render(<ProjectMenu {...props} />);
+  await expect.element(button).toHaveTextContent("Claw version 3");
+  expect(refresh).not.toHaveBeenCalled();
+  await button.click();
+  await expect.element(menu).toBeVisible();
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  await expect.element(menu.getByRole("button", { name: "Claw" })).toHaveAttribute("aria-current", "true");
+  expect(container.querySelector("b")).toBeNull(); // names are text
+  await menu.getByRole("button", { name: ODD }).click();
+  expect(open).toHaveBeenCalledExactlyOnceWith("b");
+  await expect.element(menu).not.toBeInTheDocument();
+});
+
+test("a project that can't be opened says why, and the menu stays", async () => {
+  open.mockResolvedValue("The server can't be reached.");
+  await render(<ProjectMenu {...props} />);
+  await button.click();
+  await menu.getByRole("button", { name: ODD }).click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("The server can't be reached.");
+  await expect.element(menu).toBeVisible();
+});
+
+test("New project asks for a name", async () => {
+  await render(<ProjectMenu {...props} />);
+  await button.click();
+  const name = menu.getByRole("textbox", { name: "New project" });
+  const createButton = menu.getByRole("button", { name: "Create" });
+  await expect.element(createButton).toBeDisabled();
+  create.mockResolvedValueOnce("The project needs a name.");
+  await name.fill(ODD);
+  await createButton.click();
+  expect(create).toHaveBeenCalledExactlyOnceWith(ODD);
+  await expect.element(page.getByRole("alert")).toHaveTextContent("The project needs a name.");
+  await expect.element(name).toHaveValue(ODD);
+  await name.click();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(menu).not.toBeInTheDocument();
+  await button.click();
+  await expect.element(name).toHaveValue("");
+  expect(page.getByRole("alert").query()).toBeNull();
+});
+
+test("without a server it says so, and nothing can be made", async () => {
+  await render(<ProjectMenu {...props} projects={[]} openId={null} title="Claw" version={null} canUse={false} />);
+  await button.click();
+  await expect.element(menu.getByText("The list of projects is on the server, which can't be reached.")).toBeVisible();
+  await expect.element(menu.getByRole("textbox", { name: "New project" })).toBeDisabled();
+});
+
+test("a server without projects says so", async () => {
+  await render(<ProjectMenu {...props} projects={[]} openId={null} version={null} />);
+  await button.click();
+  await expect.element(menu.getByText("There are no projects yet.")).toBeVisible();
+});

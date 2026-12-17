@@ -10,6 +10,7 @@
   --rule: #cdd3d9;
   --control: #e6e9ec;
   --control-border: #7f8994;
+  --field: #ffffff;
   --accent: #1f4e9e;
   --on-accent: #ffffff;
   --failed: #b3261e;
@@ -59,10 +60,11 @@ h2 {
   outline-offset: 2px;
 }
 
-button {
-  flex: none;
+button,
+select,
+input,
+textarea {
   min-height: 28px;
-  padding: 0 12px;
   border: 1px solid var(--control-border);
   border-radius: 4px;
   font: inherit;
@@ -70,11 +72,50 @@ button {
   background: var(--control);
 }
 
+button {
+  flex: none;
+  padding: 0 12px;
+}
+
+select,
+input,
+textarea {
+  display: block;
+  width: 100%;
+  padding: 0 8px;
+}
+
+input,
+textarea {
+  background: var(--field);
+}
+
+textarea {
+  padding-block: 4px;
+  resize: none;
+}
+
+label {
+  display: grid;
+  gap: 4px;
+}
+
+code {
+  font: 12px/1.4 ui-monospace, Consolas, monospace;
+  white-space: nowrap;
+}
+
+::placeholder {
+  color: var(--quiet);
+  opacity: 1;
+}
+
 button:hover:enabled {
   border-color: var(--text);
 }
 
-button:disabled {
+button:disabled,
+input:disabled {
   border-color: var(--rule);
   color: var(--quiet);
   background: transparent;
@@ -89,32 +130,158 @@ button:disabled {
 .app {
   display: grid;
   grid-template:
-    "top top" auto
+    "top export" 44px
     "middle assistant" minmax(0, 1fr)
-    "bottom bottom" auto / minmax(0, 1fr) clamp(200px, 22vw, 300px);
+    "bottom bottom" 30px / minmax(0, 1fr) clamp(240px, 25vw, 340px);
   height: 100vh;
 }
 
 .top,
+.export,
 .bottom {
   display: flex;
   align-items: center;
+  gap: 12px;
   padding: 0 12px;
 }
 
 .top {
   grid-area: top;
-  justify-content: space-between;
-  gap: 12px;
-  height: 44px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.top p {
+  flex: none;
+}
+
+.export {
+  grid-area: export;
+  justify-content: end;
   border-bottom: 1px solid var(--rule);
 }
 
 .top h1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.project {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin-left: -9px; /* the name lines up with the text below */
+  padding: 0 8px;
+  border-color: transparent;
+  font-weight: inherit;
+  white-space: nowrap;
+  background: none;
+}
+
+.project .name {
   overflow: hidden;
   font-size: 15px;
   text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.project .quiet {
+  flex: none;
+  font-weight: 400;
+}
+
+.project svg {
+  flex: none;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.5;
+}
+
+.menu,
+.settings {
+  padding: 12px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  color: inherit;
+  background: var(--surface);
+}
+
+.menu {
+  inset: 40px auto auto 8px;
+  width: 280px;
+  max-height: calc(100vh - 60px);
+  overflow: auto;
+}
+
+.menu ul {
+  max-height: 50vh;
+  padding: 0;
+  margin: 0 -8px;
+  overflow: auto;
+  list-style: none;
+}
+
+.menu li button {
+  width: 100%;
+  padding: 4px 8px;
+  border-color: transparent;
+  overflow-wrap: anywhere;
+  text-align: left;
+  background: none;
+}
+
+.menu li button:hover {
+  background: var(--control);
+}
+
+.menu li button:focus-visible {
+  outline-offset: -2px;
+}
+
+.menu li [aria-current] {
+  font-weight: 600;
+}
+
+.menu form {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--rule);
+}
+
+.menu label {
+  flex: 1;
+}
+
+.problem {
+  margin-top: 8px;
+  color: var(--failed);
+}
+
+.settings {
+  width: 360px;
+  margin: auto;
+}
+
+.settings::backdrop {
+  background: rgb(0 0 0 / 35%);
+}
+
+.settings h2 {
+  margin-bottom: 12px;
+  font-size: 15px;
+}
+
+.settings .quiet {
+  margin: 4px 0 12px;
+}
+
+.buttons {
+  display: flex;
+  justify-content: end;
+  gap: 8px;
+  margin-top: 12px;
 }
 
 .middle {
@@ -222,17 +389,116 @@ button:disabled {
 
 .assistant {
   grid-area: assistant;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
   padding: 12px;
   border-left: 1px solid var(--rule);
 }
 
-.assistant h2 {
-  margin-bottom: 4px;
+.picks {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 4px 8px;
+}
+
+.picks p {
+  grid-column: 1 / -1;
+}
+
+/* Upside down, so that the browser keeps the end in sight while the chat grows. */
+.chat {
+  display: flex;
+  flex: 1;
+  flex-direction: column-reverse;
+  min-height: 0;
+  padding: 8px 12px;
+  margin: 0 -12px;
+  border-block: 1px solid var(--rule);
+  overflow: auto;
+}
+
+.chat:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Keeps a short chat at the top. */
+.chat > div {
+  margin-bottom: auto;
+}
+
+.job + .job {
+  margin-top: 16px;
+}
+
+.job p {
+  overflow-wrap: anywhere;
+}
+
+.mine,
+.answer {
+  margin-bottom: 8px;
+  white-space: pre-wrap;
+}
+
+.mine {
+  padding-left: 8px;
+  border-left: 2px solid var(--accent);
+}
+
+.job .state {
+  font-weight: 600;
+}
+
+.failure {
+  display: flex;
+  gap: 8px;
+}
+
+.failure svg {
+  margin-top: 2px;
+}
+
+.failure p {
+  overflow-wrap: anywhere;
+}
+
+.connection {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+
+.composer {
+  display: grid;
+  gap: 8px;
+}
+
+.composer .failure p {
+  max-height: 4lh;
+  overflow: auto;
+}
+
+.decision,
+.send {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.decision p {
+  flex: 1 1 100%;
+}
+
+.send p {
+  flex: 1;
 }
 
 .bottom {
   grid-area: bottom;
-  height: 30px;
+  gap: 0;
   border-top: 1px solid var(--rule);
   white-space: nowrap;
 }
@@ -246,4 +512,28 @@ button:disabled {
 .bottom .state {
   margin-left: auto;
   color: var(--quiet);
+}
+
+/* A 1366 x 768 laptop with Windows set to 150 % has 480 pixels from top to bottom. */
+@media (max-height: 560px) {
+  .assistant {
+    gap: 6px;
+    padding-block: 8px;
+  }
+
+  .assistant h2 {
+    display: none;
+  }
+
+  .composer {
+    gap: 6px;
+  }
+
+  .composer .failure p {
+    max-height: 3lh;
+  }
+
+  .composer textarea {
+    height: calc(2lh + 10px);
+  }
 }

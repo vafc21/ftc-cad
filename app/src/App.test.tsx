@@ -1,198 +1,199 @@
-import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { clearMocks } from "@tauri-apps/api/mocks";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { commands, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { App } from "./App";
-import type { EngineError, Report } from "./lib/engine";
+import type { Report } from "./lib/engine";
 import plate from "./lib/plate.py?raw";
-import { answer, changed, copies, frames, inRows, plateGlb } from "./testing";
+import type { Settings } from "./lib/settings";
+import { DRAW_CALLS, answer, countCalls, frames, plateGlb } from "./testing";
+import { ARM, CLAW, FakeServer, JOB, JOB_2, REPORT, json, proposalFor, savedSettings } from "./testingServer";
 
-/** The Rust side of the app. */
+let server: FakeServer;
+let settings: Settings;
 const runDesign = vi.fn();
-const exportStep = vi.fn();
-const save = vi.fn();
 
-const report: Report = {
-  sizes: {},
-  total_size: [60, 40.004, 6.5],
-  parts: [{ name: "plate", size: [60, 40, 6], volume: 14400, valid: true }],
-  holes: [1, 2].map((x) => ({ part: "plate", diameter: 5, center: [x, 0, 0], axis: [0, 0, 1], depth: 6 })),
-  poses: ["start", "extended"],
-  connections: 0,
-};
-const failure: EngineError = { kind: "build", message: "The name 'wdith' was not found.", line: 6 };
+/** The width on screen says which design it is. */
+const WIDTHS: Record<string, number> = { "claw 1": 11, "claw new": 22, "claw from elsewhere": 33, "arm 1": 44, "start design": 55 };
+const size = (source: string) => page.getByText(`Size: ${WIDTHS[source] ?? 60} x 40 x 6 mm`);
 
 beforeEach(async () => {
-  mockIPC((command, args) => {
-    const rust = { run_design: runDesign, export_step: exportStep, "plugin:dialog|save": save }[command];
-    if (!rust) throw new Error(`unexpected command ${command}`);
-    return rust(args);
-  });
   await commands.setTheme("light");
   await page.viewport(1366, 768);
-  runDesign.mockResolvedValue(plateAnswer(await plateGlb()));
+  server = new FakeServer();
+  server.projects = [
+    { id: CLAW, name: "Claw", versions: ["claw 1"] },
+    { id: ARM, name: "Arm", versions: ["arm 1"] },
+  ];
+  settings = savedSettings(server);
+  const glb = await plateGlb();
+  runDesign.mockReset().mockImplementation(({ source }) => {
+    const report: Report = { ...REPORT, total_size: [WIDTHS[source] ?? 60, 40, 6] };
+    return answer(JSON.stringify(report), glb);
+  });
+  server.install((command, args) => {
+    if (command === "load_settings") return settings;
+    if (command === "save_choices") return null;
+    if (command === "save_server") return (settings = { ...settings, url: args.address, key: args.key });
+    if (command === "run_design") return runDesign(args);
+    if (command === "plugin:dialog|save") return null;
+    throw new Error(`unexpected command ${command}`);
+  });
 });
 
 afterEach(() => {
   clearMocks();
   vi.restoreAllMocks();
-  vi.resetAllMocks();
+  localStorage.clear();
+  sessionStorage.clear();
 });
 
-const plateAnswer = (glb: ArrayBuffer) => answer(JSON.stringify(report), glb);
+const keep = page.getByRole("button", { name: "Keep" });
+const undo = page.getByRole("button", { name: "Undo" });
+const projectButton = page.getByRole("heading", { level: 1 }).getByRole("button");
+const menu = page.getByRole("dialog", { name: "Projects" });
 
-const exportButton = page.getByRole("button", { name: "Export STEP" });
+const running = { type: "job.state", job_id: JOB, project_id: CLAW, state: "running" } as const;
+const done = { ...running, state: "done" } as const;
 
-test("it starts the engine and then shows the plate with its numbers", async () => {
-  const run = Promise.withResolvers<ArrayBuffer>();
-  runDesign.mockReturnValue(run.promise);
+async function opened() {
+  const screen = await render(<App />);
+  await expect.element(size("claw 1")).toBeVisible();
+  return screen;
+}
+async function proposed() {
+  const screen = await opened();
+  server.send(running, { type: "job.text", job_id: JOB, text: "I made it wider." }, proposalFor("claw new"), done);
+  await expect.element(size("claw new")).toBeVisible();
+  return screen;
+}
+
+test("without a server it shows the example, and says so", async () => {
+  settings = { ...settings, url: null, key: null };
   await render(<App />);
-  const starting = page.getByText("Starting the CAD engine");
-  await expect.element(starting).toBeVisible();
-  const { left, right, top } = starting.element().getBoundingClientRect();
-  expect(left).toBeGreaterThan(300); // in the middle of the empty view, not in a corner
-  expect(right).toBeLessThan(800);
-  expect(top).toBeGreaterThan(250);
-  await expect.element(exportButton).toBeDisabled();
-  run.resolve(plateAnswer(await plateGlb()));
-  await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
-  await expect.element(page.getByText("1 part", { exact: true })).toBeVisible();
-  await expect.element(page.getByText("2 holes", { exact: true })).toBeVisible();
-  await expect.element(page.getByText("Starting the CAD engine")).not.toBeInTheDocument();
-  await expect.element(exportButton).toBeEnabled();
+  await expect.element(projectButton).toHaveTextContent("Example plate");
+  await expect.element(size("the plate")).toBeVisible();
   expect(runDesign).toHaveBeenCalledWith({ projectId: "local", source: plate });
-  await expect.element(page.getByRole("heading", { name: "Assistant" })).toBeVisible();
+  await expect.element(page.getByText(/plate is only an example/)).toBeVisible();
+  await expect.element(page.getByText("Server: not set up")).toBeVisible();
 });
 
-test("a failed first run says what is wrong and can be tried again", async () => {
-  const start = { kind: "start", message: "The CAD engine couldn't start.", line: null };
-  runDesign.mockRejectedValueOnce(start);
+test("with a server it opens the last project, without showing the example first", async () => {
+  await opened();
+  await expect.element(projectButton).toHaveTextContent("Claw version 1");
+  await expect.element(page.getByText("Server: on")).toBeVisible();
+  expect(runDesign.mock.calls).toEqual([[{ projectId: CLAW, source: "claw 1" }]]);
+});
+
+test("a server that is off leaves the example, until it is back", async () => {
+  server.isUp = false;
   await render(<App />);
-  await expect.element(page.getByRole("alert")).toHaveTextContent("The CAD engine couldn't start.");
-  await expect.element(exportButton).toBeDisabled();
-  await page.getByRole("button", { name: "Try again" }).click();
-  await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
-  await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+  await expect.element(size("the plate")).toBeVisible();
+  await expect.element(page.getByText("Server: off")).toBeVisible();
+  server.isUp = true;
+  await expect.element(size("claw 1")).toBeVisible();
 });
 
-test("a design that fails keeps the last good model, with its numbers and export", async () => {
-  const project = { id: "claw", name: "Claw", source: "good" };
-  const { rerender } = await render(<App project={project} />);
-  await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
-  const canvas = document.querySelector("canvas");
-  runDesign.mockRejectedValue(failure);
-  await rerender(<App project={{ ...project, source: "bad" }} />);
-  const alert = page.getByRole("alert");
-  await expect.element(alert).toHaveTextContent(/The name 'wdith' was not found\..*Line 6/);
-  await expect.element(alert).toHaveTextContent("You still see the last version that worked.");
-  await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
-  expect(document.querySelector("canvas")).toBe(canvas);
-
-  save.mockResolvedValue("/a.step");
-  await exportButton.click();
-  await vi.waitFor(() =>
-    expect(exportStep).toHaveBeenCalledWith({ projectId: "claw", source: "good", destPath: "/a.step" }),
-  );
+test("a proposal shows the new model, and Undo brings back the old one", async () => {
+  await proposed();
+  await undo.click();
+  await expect.element(size("claw 1")).toBeVisible();
+  await expect.element(projectButton).toHaveTextContent("Claw version 1");
+  expect(server.receivedOf("job.dismiss")).toEqual([{ type: "job.dismiss", job_id: JOB }]);
 });
 
-test("only the newest design counts when several run", async () => {
-  const runs = [1, 2, 3].map(() => Promise.withResolvers<ArrayBuffer>());
-  for (const run of runs) runDesign.mockReturnValueOnce(run.promise);
-  const project = { id: "claw", name: "Claw", source: "first" };
-  const { rerender } = await render(<App project={project} />);
-  await rerender(<App project={{ ...project, source: "second" }} />);
-  await rerender(<App project={{ ...project, source: "third" }} />);
-  runs[0].reject(failure);
-  await frames(5);
-  expect(page.getByRole("alert").query()).toBeNull();
-  await expect.element(page.getByText("Starting the CAD engine")).toBeVisible();
-
-  const glb = await plateGlb();
-  runs[2].resolve(plateAnswer(glb));
-  await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
-  runs[1].resolve(answer(JSON.stringify({ ...report, total_size: [1, 2, 3] }), glb));
-  await frames(5);
-  await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
+test("Keep makes a new version and the model stays", async () => {
+  await proposed();
+  await keep.click();
+  await expect.element(projectButton).toHaveTextContent("Claw version 2");
+  await expect.element(size("claw new")).toBeVisible();
+  expect(server.projects[0].versions).toEqual(["claw 1", "claw new"]);
+  expect(runDesign).toHaveBeenCalledTimes(2); // keeping does not run it again
 });
 
-test("a model that can't be drawn says so", async () => {
-  vi.spyOn(console, "error").mockReturnValueOnce();
-  const empty = changed(await plateGlb(), (gltf) => (gltf.scenes[0].nodes = []));
-  runDesign.mockResolvedValue(plateAnswer(empty));
-  await render(<App />);
-  const alert = page.getByRole("alert");
-  await expect.element(alert).toHaveTextContent("This model has no solid parts to show.");
-  await expect.element(alert).not.toHaveTextContent("You still see");
+test("a 409 on Keep tells of the other laptop and keeps the proposal open", async () => {
+  await proposed();
+  server.projects[0].versions.push("claw from elsewhere");
+  await keep.click();
+  await expect
+    .element(page.getByRole("alert"))
+    .toHaveTextContent("This project changed on another laptop. Your change was not saved over it.");
+  await expect.element(size("claw new")).toBeVisible();
+  await expect.element(keep).toBeEnabled();
+  await undo.click();
+  await expect.element(size("claw from elsewhere")).toBeVisible();
+  await expect.element(projectButton).toHaveTextContent("Claw version 2");
 });
 
-test("a model that is too big says that the view still shows the one before it", async () => {
-  const project = { id: "claw", name: "Claw", source: "small" };
-  const { rerender } = await render(<App project={project} />);
-  await expect.element(page.getByText("2 holes")).toBeVisible();
+test("another project shows nothing of the first one", async () => {
+  await proposed();
+  await projectButton.click();
+  await menu.getByRole("button", { name: "Arm" }).click();
+  await expect.element(size("arm 1")).toBeVisible();
+  await expect.element(projectButton).toHaveTextContent("Arm version 1");
+  expect(page.getByText("I made it wider.").query()).toBeNull();
+  expect(keep.query()).toBeNull();
+  const failed = { ...running, job_id: JOB_2, state: "failed", reason: "claw trouble" } as const;
+  server.send({ ...running, job_id: JOB_2 }, failed);
   await frames(3);
-  const large = answer(
-    JSON.stringify({ ...report, total_size: [700, 500, 6] }),
-    copies(await plateGlb(), 10_000, inRows),
+  expect(page.getByText(/claw trouble/).query()).toBeNull();
+  await projectButton.click();
+  await menu.getByRole("button", { name: "Claw" }).click();
+  await expect.element(page.getByText("I made it wider.")).toBeVisible();
+  await expect.element(page.getByText(/claw trouble/)).toBeVisible();
+});
+
+test("a new project opens with the start design", async () => {
+  settings = { ...settings, lastProject: null };
+  await render(<App />);
+  await expect.element(page.getByText(/Open a project at the top left/)).toBeVisible();
+  await projectButton.click();
+  await menu.getByRole("textbox", { name: "New project" }).fill("Slide mount é");
+  await menu.getByRole("button", { name: "Create" }).click();
+  await expect.element(projectButton).toHaveTextContent("Slide mount é version 1");
+  await expect.element(size("start design")).toBeVisible();
+});
+
+test("the settings connect the app, and the key is nowhere to be found afterwards", async () => {
+  settings = { ...settings, url: null, key: null };
+  await render(<App />);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("textbox", { name: "Server address" }).fill(server.address);
+  await page.getByLabelText("This laptop's key").fill(server.key);
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect.element(size("claw 1")).toBeVisible();
+  expect(page.getByRole("dialog", { name: "Settings" }).query()).toBeNull();
+  expect(document.documentElement.outerHTML).not.toContain(server.key);
+  expect(JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.cookie])).not.toContain(server.key);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect.element(page.getByLabelText("This laptop's key")).toHaveValue("");
+});
+
+test("the assistant's text does not redraw the 3D view", async () => {
+  await opened();
+  server.send(running);
+  await expect.element(page.getByText("Working")).toBeVisible();
+  await frames(5);
+  const canvas = document.querySelector("canvas")!;
+  const draws = countCalls([...DRAW_CALLS], canvas);
+  for (let i = 0; i < 20; i++) {
+    server.send({ type: "job.text", job_id: JOB, text: `word ${i} ` });
+    await frames(1);
+  }
+  await expect.element(page.getByText(/word 19/)).toBeVisible();
+  expect(draws.count).toBe(0);
+  expect(document.getAnimations()).toEqual([]); // nothing keeps the fan going
+});
+
+test("in React's strict mode, which starts everything twice, there is one connection", async () => {
+  await render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
   );
-  runDesign.mockResolvedValue(large);
-  await rerender(<App project={{ ...project, source: "large" }} />);
-  const alert = page.getByRole("alert");
-  await expect.element(alert).toHaveTextContent("This model is too big to show. You still see the model before it.");
-  await expect.element(page.getByText("Size: 700 x 500 x 6 mm")).toBeVisible();
-
-  // The same is still true when the next design does not even run.
-  runDesign.mockRejectedValue(failure);
-  await rerender(<App project={{ ...project, source: "bad" }} />);
-  await expect.element(alert).toHaveTextContent("The name 'wdith' was not found. You still see the model before it.");
-
-  runDesign.mockResolvedValue(plateAnswer(await plateGlb()));
-  await rerender(<App project={{ ...project, source: "small again" }} />);
-  await expect.element(alert).not.toBeInTheDocument();
-});
-
-test("texts from a design are shown as text", async () => {
-  const message = '<img src="x" onerror="document.title = `hacked`"> & <b>bold</b>';
-  runDesign.mockRejectedValue({ kind: "build", message, line: 3 });
-  const { container } = await render(<App />);
-  await expect.element(page.getByText(message)).toBeVisible();
-  expect(container.querySelector("img, b")).toBeNull();
-});
-
-test("export asks for a place and says where the file is", async () => {
-  save.mockResolvedValue("/Users/vlad. é/my plate.step");
-  await render(<App />);
-  await exportButton.click();
-  await expect.element(page.getByText("Saved to /Users/vlad. é/my plate.step")).toBeVisible();
-  expect(save.mock.calls[0][0].options.defaultPath).toBe("Plate.step");
-  const destPath = "/Users/vlad. é/my plate.step";
-  expect(exportStep).toHaveBeenCalledExactlyOnceWith({ projectId: "local", source: plate, destPath });
-  await page.getByRole("button", { name: "Close" }).click();
-  await expect.element(page.getByText(/Saved to/)).not.toBeInTheDocument();
-});
-
-test("a cancelled export does nothing", async () => {
-  save.mockResolvedValue(null);
-  await render(<App />);
-  await exportButton.click();
-  await vi.waitFor(() => expect(save).toHaveBeenCalled());
-  await expect.element(exportButton).toBeEnabled();
-  expect(exportStep).not.toHaveBeenCalled();
-  await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
-});
-
-test("a failed export says why, and only one runs at a time", async () => {
-  save.mockResolvedValue("/no/a.step");
-  const writing = Promise.withResolvers<null>();
-  exportStep.mockReturnValue(writing.promise);
-  await render(<App />);
-  await exportButton.click();
-  await expect.element(page.getByText("Saving the STEP file")).toBeVisible();
-  await expect.element(exportButton).toBeDisabled();
-  const message = "The app can't save in that folder. Pick another one.";
-  writing.reject({ kind: "export", message, line: null });
-  await expect.element(page.getByRole("alert")).toHaveTextContent(message);
-  await expect.element(exportButton).toBeEnabled();
-  await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
+  await expect.element(size("claw 1")).toBeVisible();
+  expect(server.openSockets).toBe(1);
 });
 
 /** WCAG contrast of two colours as the browser gives them, such as "rgb(1, 2, 3)". */
@@ -221,60 +222,89 @@ function textElements(): Element[] {
 
 test.for(["light", "dark"] as const)("all texts can be read in the %s theme", async (theme) => {
   await commands.setTheme(theme);
-  save.mockResolvedValue("/no/a.step");
-  exportStep.mockRejectedValue(failure);
-  const { rerender } = await render(<App />);
-  await exportButton.click();
-  await expect.element(page.getByRole("alert")).toBeVisible();
-  const check = () => {
+  const check = (atLeast: number) => {
     const elements = textElements();
-    expect(elements.length).toBeGreaterThan(6);
+    expect(elements.length).toBeGreaterThan(atLeast);
     for (const element of elements) {
       const ratio = contrast(getComputedStyle(element).color, backgroundOf(element));
       expect(ratio, `${element.textContent} in ${theme}`).toBeGreaterThanOrEqual(4.5);
     }
   };
-  check();
-  runDesign.mockRejectedValue(failure);
-  await rerender(<App key="first run fails" />);
+  await proposed();
+  server.projects[0].versions.push("claw from elsewhere");
+  await keep.click();
+  await expect.element(page.getByRole("alert")).toBeVisible();
+  check(15);
+  await projectButton.click();
+  await expect.element(menu.getByRole("button", { name: "Arm" })).toBeVisible();
+  check(18);
+  await userEvent.keyboard("{Escape}");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect.element(page.getByText(/keep the saved one/)).toBeVisible();
+  check(20);
+  await userEvent.keyboard("{Escape}");
+  runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }));
+  await undo.click();
   await expect.element(page.getByText("Line 6")).toBeVisible();
-  check();
+  server.send({ ...running, job_id: JOB_2 }, { ...running, job_id: JOB_2, state: "failed", reason: "Limit" });
+  await expect.element(page.getByText("Failed", { exact: true })).toBeVisible();
+  check(15);
 });
 
 test("the keyboard reaches everything, with a visible focus", async () => {
-  await render(<App />);
-  await expect.element(exportButton).toBeEnabled();
+  await proposed();
   await expect.element(page.getByRole("button", { name: "Fit" })).toBeVisible();
   const names: string[] = [];
-  for (let i = 0; i < 3; i++) {
+  do {
     await userEvent.keyboard("{Tab}");
     const focused = document.activeElement!;
-    names.push(focused.textContent || focused.getAttribute("aria-label")!.split(".")[0]);
+    const label = focused.closest("label")?.firstChild?.textContent;
+    names.push(label ?? focused.getAttribute("aria-label")?.split(".")[0] ?? focused.textContent!);
     const { outlineStyle, outlineWidth } = getComputedStyle(focused);
-    expect(outlineStyle, names[i]).toBe("solid");
-    expect(parseFloat(outlineWidth), names[i]).toBeGreaterThanOrEqual(2);
-  }
-  expect(names).toEqual(["Export STEP", "3D view", "Fit"]);
+    expect(outlineStyle, names.at(-1)).toBe("solid");
+    expect(parseFloat(outlineWidth), names.at(-1)).toBeGreaterThanOrEqual(2);
+  } while (names.at(-1) !== "Message" && names.length < 20);
+  const top = ["Claw version 1", "Settings", "Export STEP", "3D view", "Fit"];
+  expect(names).toEqual([...top, "Model", "Speed", "Chat", "Keep", "Undo", "Message"]);
 });
 
 // A 1366 x 768 laptop, and the same one with Windows set to 150 %.
 test.for([
   [1366, 768],
   [911, 480],
-] as const)("it fits a window of %i x %i, with a long error too", async ([width, height]) => {
+] as const)("it fits a window of %i x %i, with much to show", async ([width, height]) => {
   await page.viewport(width, height);
-  await render(<App />);
-  await expect.element(page.getByText("2 holes")).toBeVisible();
+  const long = "Long words ".repeat(90) + "x".repeat(300);
+  server.projects[0].name = long;
+  settings.effort = "max";
+  await proposed();
   const view = () => page.getByRole("application").element().getBoundingClientRect();
   expect(view().width).toBeGreaterThan(width * 0.6);
   expect(view().height).toBeGreaterThan(height * 0.75);
 
-  save.mockResolvedValue("/no/a.step");
-  exportStep.mockRejectedValue({ ...failure, message: "Long words ".repeat(90) + "x".repeat(300) });
-  await exportButton.click();
+  server.send({ type: "job.text", job_id: JOB, text: long });
+  server.intercept = () => json(400, { error: long });
+  await keep.click();
   await expect.element(page.getByRole("alert")).toBeVisible();
-  expect(view().height).toBeGreaterThan(height * 0.4);
   const root = document.documentElement;
+  const isInside = (element: Element) => {
+    const { left, right, top, bottom } = element.getBoundingClientRect();
+    return left >= 0 && right <= width && top >= 0 && bottom <= height;
+  };
+  const buttons = ["Settings", "Export STEP", "Keep", "Undo", "Send"].map((name) =>
+    page.getByRole("button", { name, exact: true }).element(),
+  );
+  for (const element of [...buttons, page.getByRole("textbox", { name: "Message" }).element()]) {
+    expect(isInside(element), element.textContent!).toBe(true);
+  }
+  expect(page.getByRole("log").element().clientHeight).toBeGreaterThan(40);
   expect([root.scrollWidth, root.scrollHeight]).toEqual([width, height]);
-  expect(page.getByText("2 holes").element().getBoundingClientRect().bottom).toBeLessThanOrEqual(height);
+
+  runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: long, line: 6 }));
+  server.intercept = () => null;
+  await undo.click();
+  await expect.element(page.getByText("Line 6")).toBeVisible();
+  expect(view().height).toBeGreaterThan(height * 0.4);
+  expect([root.scrollWidth, root.scrollHeight]).toEqual([width, height]);
+  expect(isInside(page.getByText("0 holes").element())).toBe(true);
 });
