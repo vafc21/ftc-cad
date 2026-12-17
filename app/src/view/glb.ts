@@ -1,5 +1,6 @@
 /**
- * Reads the engine's model files: one mesh for each part, with one primitive for each face.
+ * Reads the engine's model files: one mesh for each part, with one primitive for each face. Loose
+ * edges and points of a design are primitives as well. They are not drawn.
  *
  * An AI-written design can write its file itself, and a few bytes can ask for endless work: one
  * mesh can be used a million times. So the work is counted before it begins, and only what the
@@ -16,14 +17,19 @@ export const TOO_BIG: EngineError = { kind: "too_big", message: "This model is t
  * socket head screws has 534,000 triangles and 19,500 pieces.
  */
 const MAX_TRIANGLES = 1_000_000;
-/** Faces and nodes. Each one costs time, however small it is. */
+/** Faces, loose edges and points, and nodes. Each one costs time, however small it is. */
 const MAX_PIECES = 100_000;
-/** The text that describes the model. The engine writes about 500 bytes for each face. */
-const MAX_JSON_BYTES = 64 * 1024 * 1024;
+/**
+ * The text that describes the model. The engine writes about 500 bytes for each new face, and 80
+ * for one that it can repeat. So this is enough for 48,000 different faces, or for all the pieces
+ * above if most of them are repeated, as screws are. 5,000 boxes of different sizes need 17 MB.
+ */
+const MAX_JSON_BYTES = 24 * 1024 * 1024;
 
 /** The engine's files are in metres with Y up. The app uses millimetres with Z up. */
 const TO_MM_Z_UP = new THREE.Matrix4().makeRotationX(Math.PI / 2).scale(new THREE.Vector3(1000, 1000, 1000));
 
+/** Has at least one face. */
 export interface Part {
   /** `null` if the design gave it no colour. */
   colour: THREE.Color | null;
@@ -52,7 +58,11 @@ interface Primitive {
   attributes: { POSITION: number; NORMAL?: number };
   indices: number;
   material?: number;
+  /** What the index means: 4 is triangles, 1 is lines, and 0 is points. */
+  mode?: number;
 }
+
+const isFace = ({ mode = 4 }: Primitive) => mode === 4;
 
 const NUMBER_TYPES = { 5121: Uint8Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array };
 const FLOAT = 5126;
@@ -96,19 +106,18 @@ export function readGlb(glb: ArrayBuffer): Part[] {
   return usedMeshes(gltf).map(({ mesh, place }) => {
     let part = meshes.get(mesh);
     if (!part) {
-      const { primitives } = gltf.meshes[mesh];
-      part = { colour: colourOf(gltf, primitives[0]), faces: primitives.map(readFace) };
+      const faces = gltf.meshes[mesh].primitives.filter(isFace);
+      part = { colour: colourOf(gltf, faces[0]), faces: faces.map(readFace) };
       meshes.set(mesh, part);
     }
     return { colour: part.colour, faces: part.faces.map((face) => face.clone().applyMatrix4(place)) };
   });
 }
 
-/** Each use of a mesh, with its place. Throws `TOO_BIG` before any of the costly work is done. */
+/** Each use of a mesh that has faces, with its place. Throws `TOO_BIG` before the costly work. */
 function usedMeshes(gltf: Gltf): { mesh: number; place: THREE.Matrix4 }[] {
-  const triangles = gltf.meshes.map(({ primitives }) =>
-    primitives.reduce((sum, primitive) => sum + trianglesOf(gltf, primitive), 0),
-  );
+  const faces = gltf.meshes.map(({ primitives }) => primitives.filter(isFace));
+  const triangles = faces.map((list) => list.reduce((sum, face) => sum + trianglesOf(gltf, face), 0));
   const used = [];
   const seen = new Set<number>();
   const open = gltf.scenes.flatMap(({ nodes }) => nodes).map((index) => ({ index, parent: TO_MM_Z_UP }));
@@ -120,7 +129,7 @@ function usedMeshes(gltf: Gltf): { mesh: number; place: THREE.Matrix4 }[] {
     const node = gltf.nodes[index];
     const place = parent.clone().multiply(placeOf(node));
     if (node.mesh !== undefined) {
-      used.push({ mesh: node.mesh, place });
+      if (faces[node.mesh].length > 0) used.push({ mesh: node.mesh, place });
       allTriangles += triangles[node.mesh];
       pieces += gltf.meshes[node.mesh].primitives.length;
     }
@@ -136,6 +145,7 @@ function usedMeshes(gltf: Gltf): { mesh: number; place: THREE.Matrix4 }[] {
 function trianglesOf({ accessors }: Gltf, { attributes, indices }: Primitive): number {
   const counts = [accessors[indices].count, accessors[attributes.POSITION].count];
   if (!counts.every((count) => Number.isInteger(count) && count >= 0)) throw new Error("A count is not a number.");
+  if (counts[0] % 3 !== 0) throw new Error("A face ends in the middle of a triangle.");
   return Math.max(...counts) / 3;
 }
 

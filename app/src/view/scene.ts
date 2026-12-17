@@ -8,6 +8,7 @@ import type { EngineError } from "../lib/engine";
 import { type Part, TOO_BIG, readGlb } from "./glb";
 
 const BROKEN: EngineError = { kind: "view", message: "The 3D view can't show this model.", line: null };
+const EMPTY: EngineError = { kind: "empty", message: "This model has no solid parts to show.", line: null };
 
 /** For parts that have no colour of their own. */
 const PART_COLOUR = new THREE.Color("#b3bcc6");
@@ -18,6 +19,13 @@ const LIGHT_EDGE = "#aab4bf";
 const EDGE_WIDTH = 1.5;
 /** Only corners sharper than this get a line. The engine makes round walls of steps up to 17°. */
 const EDGE_ANGLE = 25;
+/**
+ * Triangles that don't touch each other have three lines each, which takes long to draw. Honest
+ * models have about one line for two triangles: 279,000 for 1,500 socket head screws.
+ */
+const MAX_LINES = 500_000;
+/** In mm. The camera can't look at less. */
+const SMALLEST_MODEL = 0.001;
 
 /** A model that is ready to draw, in mm with Z up. */
 export interface Model {
@@ -31,7 +39,7 @@ export function readModel(glb: ArrayBuffer): Model {
   try {
     return build(readGlb(glb));
   } catch (error) {
-    if (error === TOO_BIG) throw error;
+    if (error === TOO_BIG || error === EMPTY) throw error;
     console.error(error);
     throw BROKEN;
   }
@@ -39,7 +47,8 @@ export function readModel(glb: ArrayBuffer): Model {
 
 /** Puts all parts in one mesh and all edges in one or two, because each one costs time to draw. */
 function build(parts: Part[]): Model {
-  if (parts.length === 0) throw new Error("The model is empty.");
+  if (parts.length === 0) throw EMPTY;
+  let lines = 0;
   const edges = { [DARK_EDGE]: [] as number[], [LIGHT_EDGE]: [] as number[] };
   const solids = parts.map((part) => {
     const solid = merge(part.faces);
@@ -50,14 +59,18 @@ function build(parts: Part[]): Model {
     for (let i = 0; i < count; i++) colour.toArray(colours, 3 * i);
     solid.setAttribute("color", new THREE.BufferAttribute(colours, 3));
     const list = edges[l <= DARKEST ? LIGHT_EDGE : DARK_EDGE];
-    for (const value of new THREE.EdgesGeometry(solid, EDGE_ANGLE).attributes.position.array) list.push(value);
+    const { array, count: ends } = new THREE.EdgesGeometry(solid, EDGE_ANGLE).attributes.position;
+    lines += ends / 2;
+    if (lines > MAX_LINES) throw TOO_BIG;
+    for (const value of array) list.push(value);
     return solid;
   });
 
   const geometry = merge(solids);
   geometry.computeBoundingBox();
   const box = geometry.boundingBox!;
-  if (!Number.isFinite(box.getSize(new THREE.Vector3()).length())) throw new Error("The model has no size.");
+  const size = box.getSize(new THREE.Vector3()).length();
+  if (!(size >= SMALLEST_MODEL && size < Infinity)) throw new Error(`The size of the model is ${size} mm.`);
   // The offset moves the faces back a little, so that edges are drawn in front of them.
   const material = new THREE.MeshLambertMaterial({
     vertexColors: true,

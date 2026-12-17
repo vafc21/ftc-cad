@@ -121,7 +121,7 @@ test("a model that can't be drawn says so", async () => {
   runDesign.mockResolvedValue(plateAnswer(empty));
   await render(<App />);
   const alert = page.getByRole("alert");
-  await expect.element(alert).toHaveTextContent("The 3D view can't show this model.");
+  await expect.element(alert).toHaveTextContent("This model has no solid parts to show.");
   await expect.element(alert).not.toHaveTextContent("You still see");
 });
 

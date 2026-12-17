@@ -139,11 +139,13 @@ test("a broken model is refused and the old one stays", async () => {
   const broken = {
     "not a model": new TextEncoder().encode("not a model").buffer,
     "a file that ends early": plate.slice(0, -100),
-    "no parts": changed(plate, (gltf) => (gltf.scenes[0].nodes = [])),
     "a part that does not exist": changed(plate, (gltf) => (gltf.nodes[1].mesh = 7)),
     "a node inside itself": changed(plate, (gltf) => (gltf.nodes[1].children = [0])),
     "more corners than the file has": changed(plate, (gltf) => (gltf.accessors[0].count = 500_000)),
     "fewer corners than none": changed(plate, (gltf) => (gltf.accessors[0].count = -4)),
+    "no size": changed(plate, (gltf) => (gltf.nodes[0].scale = [0, 0, 0])),
+    "almost no size": changed(plate, (gltf) => (gltf.nodes[0].scale = [1e-9, 1e-9, 1e-9])),
+    "faces without corners": changed(plate, ({ accessors }) => accessors.forEach((list: any) => (list.count = 0))),
     "endless size": changed(plate, (gltf) => (gltf.nodes[0].scale = [1e38, 1e38, 1e38])),
   };
   for (const [name, glb] of Object.entries(broken)) await expect(viewer.load(glb), name).rejects.toEqual(BROKEN);
@@ -167,6 +169,21 @@ const ATTACKS: Record<string, (plate: ArrayBuffer) => ArrayBuffer> = {
       for (let i = 0; i < 200_000; i++) nodes[0].children.push(nodes.push({}) - 1);
     }),
 };
+
+test("a good model shows after one without a size", async () => {
+  vi.spyOn(console, "error").mockReturnValue();
+  await viewer.load(changed(plate, (gltf) => (gltf.nodes[0].scale = [0, 0, 0]))).catch(() => {});
+  await viewer.load(plate);
+  await frames(2);
+  expect(edges().width).toBeGreaterThan(560);
+  expect(edges().width).toBeLessThan(780);
+});
+
+test("a flat model is shown", async () => {
+  await viewer.load(changed(plate, (gltf) => (gltf.nodes[1].scale = [1, 1, 0])));
+  await frames(2);
+  expect(edges().width).toBeGreaterThan(560);
+});
 
 test.for(Object.entries(ATTACKS))("a small file can't ask for endless work: %s", { timeout: 60_000 }, async ([, make]) => {
   await viewer.load(plate);

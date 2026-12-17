@@ -22,18 +22,23 @@ export async function plateGlb(): Promise<ArrayBuffer> {
   return (await fetch(plateUrl)).arrayBuffer();
 }
 
-/** The same model file with changes to the JSON that describes it. */
-export function changed(glb: ArrayBuffer, change: (gltf: any) => void): ArrayBuffer {
+/** The same model file with changes to the JSON that describes it, and with more numbers at its end. */
+export function changed(
+  glb: ArrayBuffer,
+  change: (gltf: any) => void,
+  { more = new Uint16Array() } = {},
+): ArrayBuffer {
   const length = new DataView(glb).getUint32(12, true);
   const gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(glb, 20, length)));
   change(gltf);
   let text = JSON.stringify(gltf);
   text = text.padEnd(Math.ceil(text.length / 4) * 4);
   const rest = new Uint8Array(glb, 20 + length);
-  const result = new Uint8Array(20 + text.length + rest.length);
+  const result = new Uint8Array(20 + text.length + rest.length + more.byteLength);
   result.set(new Uint8Array(glb, 0, 20));
   result.set(new TextEncoder().encode(text), 20);
   result.set(rest, 20 + text.length);
+  result.set(new Uint8Array(more.buffer), 20 + text.length + rest.length);
   new DataView(result.buffer).setUint32(8, result.length, true);
   new DataView(result.buffer).setUint32(12, text.length, true);
   return result.buffer;
