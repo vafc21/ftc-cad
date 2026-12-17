@@ -23,21 +23,22 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
     args = _parser().parse_args(argv)
     env = os.environ if env is None else env
     try:
-        store = Store(data_dir_from_env(env) / DB_NAME)
+        db_path = data_dir_from_env(env) / DB_NAME
+        name = args.name.strip()
         if args.command == "add-laptop":
-            key = store.add_laptop(args.name)
-            print(f"Key for {args.name}: {key}")
+            key = Store(db_path).add_laptop(name)
+            print(f"Key for {name}: {key}")
             print("This key won't be shown again.")
-        elif store.remove_laptop(args.name):
-            print(f"Removed {args.name}. Its key no longer works.")
-        else:
-            print(f"No laptop named {args.name} is active.", file=sys.stderr)
+        elif db_path.exists() and Store(db_path).remove_laptop(name):
+            print(f"Removed {name}. Its key no longer works.")
+        else:  # no database yet means no laptops; do not create the folder just to say so
+            print(f"No laptop named {name} is active.", file=sys.stderr)
             return 1
     except (ConfigError, NameInUse, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
     except (OSError, sqlite3.Error) as error:
-        print(f"Could not use the data folder: {error}", file=sys.stderr)
+        print(f"Could not open the server data: {error}", file=sys.stderr)
         return 1
     return 0
 

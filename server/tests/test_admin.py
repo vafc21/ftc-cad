@@ -65,3 +65,29 @@ def test_unknown_command_is_refused(env, capsys):
     with pytest.raises(SystemExit) as stop:
         main(["explode"], env)
     assert stop.value.code == 2
+
+
+def test_removing_from_a_missing_data_folder_does_not_create_it(tmp_path, capsys):
+    data = tmp_path / "data"
+    code, out, err = run(["remove-laptop", "desk"], {"FTCCAD_DATA_DIR": str(data)}, capsys)
+    assert code == 1 and "desk" in err and "Traceback" not in err
+    assert not data.exists()
+
+
+def test_laptop_names_with_spaces_match_in_the_command_line(env, capsys):
+    run(["add-laptop", "desk "], env, capsys)
+    assert run(["add-laptop", " desk"], env, capsys)[0] == 1
+    assert run(["remove-laptop", " desk  "], env, capsys)[0] == 0
+
+
+def test_a_locked_database_is_not_called_a_folder_problem(env, tmp_path, capsys, monkeypatch):
+    run(["add-laptop", "desk"], env, capsys)
+    import sqlite3
+    import ftccad_server.admin as admin
+
+    def locked(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(admin.Store, "add_laptop", locked)
+    code, out, err = run(["add-laptop", "other"], env, capsys)
+    assert code == 1 and "locked" in err and "folder" not in err and "Traceback" not in err

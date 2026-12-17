@@ -234,3 +234,55 @@ def test_data_survives_a_restart(db_path):
     second = Store(db_path)
     assert second.laptop_for_key(key) is not None
     assert second.get_version(project)["n"] == 1
+
+
+def test_a_version_cannot_be_replaced_even_with_insert_or_replace(store, db_path):
+    project = store.create_project("arm", "subsystem")
+    raw = sqlite3.connect(db_path)
+    for verb in ("INSERT OR REPLACE", "INSERT OR IGNORE", "INSERT"):
+        with pytest.raises(sqlite3.DatabaseError):
+            raw.execute(
+                f"{verb} INTO versions (project_id, n, source, created_at) VALUES (?,1,'x','now')",
+                (project,),
+            )
+    raw.close()
+    assert "start_here" in store.get_version(project)["source"]
+
+
+def test_a_folder_that_others_can_read_is_locked_down(tmp_path):
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    folder.chmod(0o755)
+    Store(folder / "ftccad.db")
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+
+
+def test_a_folder_that_cannot_be_locked_down_stops_with_a_plain_message(tmp_path, monkeypatch):
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    folder.chmod(0o755)
+
+    def refuse(self, mode):
+        raise PermissionError("not yours")
+
+    monkeypatch.setattr(type(folder), "chmod", refuse)
+    with pytest.raises(OSError, match="other users"):
+        Store(folder / "ftccad.db")
+    assert not (folder / "ftccad.db").exists()
+
+
+def test_laptop_names_are_stored_stripped(store):
+    key = store.add_laptop("  desk ")
+    with pytest.raises(NameInUse):
+        store.add_laptop("desk")
+    assert store.remove_laptop("desk  ") is True
+    assert store.laptop_for_key(key) is None
+
+
+def test_project_names_are_stored_stripped_and_cannot_be_blank(store):
+    store.create_project("  arm \n", "subsystem")
+    assert store.list_projects()[0]["name"] == "arm"
+    for blank in ("", "   ", "\n"):
+        with pytest.raises(ValueError, match="name"):
+            store.create_project(blank, "subsystem")
+    assert len(store.list_projects()) == 1

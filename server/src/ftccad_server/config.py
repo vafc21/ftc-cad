@@ -13,19 +13,25 @@ class ConfigError(Exception):
     """A setting is missing or wrong; the message is meant to be shown as it is."""
 
 
-def _check_host(host: str) -> None:
-    text = host.strip().strip("[]")
-    unspecified = text in ("", "*")
-    if not unspecified:
-        try:
-            unspecified = ipaddress.ip_address(text).is_unspecified
-        except ValueError:
-            pass
-    if unspecified:
+# The only addresses the public port may use: this computer's Tailscale address, or loopback
+# for tests and development. Nothing else, so the server cannot end up on a home or school network.
+_ALLOWED = [ipaddress.ip_network(n) for n in (
+    "100.64.0.0/10", "fd7a:115c:a1e0::/48", "127.0.0.0/8", "::1/128",
+)]
+
+
+def _clean_host(host: str) -> str:
+    text = host.strip().removeprefix("[").removesuffix("]").strip()
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        address = None
+    if address is None or not any(address in net for net in _ALLOWED if net.version == address.version):
         raise ConfigError(
-            "FTCCAD_PUBLIC_HOST must be this computer's private Tailscale address, "
-            "not an address that listens everywhere."
+            "FTCCAD_PUBLIC_HOST must be this computer's Tailscale address. "
+            "Use the address from `tailscale ip -4`."
         )
+    return str(address)
 
 
 @dataclass(frozen=True)
@@ -38,7 +44,7 @@ class Settings:
     laptop_wait_s: int = 1800
 
     def __post_init__(self):
-        _check_host(self.public_host)
+        object.__setattr__(self, "public_host", _clean_host(self.public_host))
 
     @property
     def db_path(self) -> Path:

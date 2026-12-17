@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS versions (
 );
 CREATE TRIGGER IF NOT EXISTS versions_no_update BEFORE UPDATE ON versions
 BEGIN SELECT RAISE(ABORT, 'a kept version is never changed'); END;
+CREATE TRIGGER IF NOT EXISTS versions_no_replace BEFORE INSERT ON versions
+WHEN EXISTS (SELECT 1 FROM versions WHERE project_id = NEW.project_id AND n = NEW.n)
+BEGIN SELECT RAISE(ABORT, 'a kept version is never replaced'); END;
 CREATE TRIGGER IF NOT EXISTS versions_no_delete BEFORE DELETE ON versions
 BEGIN SELECT RAISE(ABORT, 'a kept version is never deleted'); END;
 CREATE TABLE IF NOT EXISTS drafts (
@@ -84,9 +87,15 @@ class Store:
 
     def __init__(self, path: Path):
         self.path = Path(path)
-        if not self.path.parent.exists():
-            self.path.parent.mkdir(parents=True)
-            self.path.parent.chmod(0o700)
+        folder = self.path.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        if folder.stat().st_mode & 0o077:  # the folder is ours alone
+            try:
+                folder.chmod(0o700)
+            except OSError:
+                raise OSError(
+                    f"The data folder {folder} can be used by other users and could not be closed."
+                ) from None
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
         db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S)
         try:
@@ -117,7 +126,8 @@ class Store:
     # laptops
 
     def add_laptop(self, name: str) -> str:
-        if not name.strip():
+        name = name.strip()
+        if not name:
             raise ValueError("The laptop needs a name.")
         key = secrets.token_urlsafe(32)
         with self._tx() as db:
@@ -138,6 +148,7 @@ class Store:
         return row[0] if row else None
 
     def remove_laptop(self, name: str) -> bool:
+        name = name.strip()
         with self._tx() as db:
             cur = db.execute(
                 "UPDATE laptops SET removed_at=? WHERE name=? AND removed_at IS NULL",
@@ -148,6 +159,9 @@ class Store:
     # projects and versions
 
     def create_project(self, name: str, kind: Literal["subsystem", "robot"]) -> str:
+        name = name.strip()
+        if not name:
+            raise ValueError("The project needs a name.")
         if kind not in ("subsystem", "robot"):
             raise ValueError("The kind must be 'subsystem' or 'robot'.")
         project_id = str(uuid.uuid4())
