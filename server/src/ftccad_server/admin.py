@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from .adapters import Adapter, ClaudeAdapter, CodexAdapter
 from .config import DB_NAME, ConfigError, Settings, data_dir_from_env
 from .launch import local_launcher
+from .protocol import clean_text
 from .store import NameInUse, Store
 
 
@@ -68,7 +69,7 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             run_server(settings, {"claude": ClaudeAdapter(), "codex": CodexAdapter(settings.mcp_port)})
             return 0
         db_path = data_dir_from_env(env) / DB_NAME
-        name = args.name.strip()
+        name = clean_text(args.name).strip()   # Linux allows arguments that can't be printed
         if args.command == "add-laptop":
             key = Store(db_path).add_laptop(name)
             print(f"Key for {name}: {key}")

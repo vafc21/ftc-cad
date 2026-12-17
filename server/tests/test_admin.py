@@ -96,6 +96,13 @@ def test_a_locked_database_is_not_called_a_folder_problem(env, tmp_path, capsys,
     assert code == 1 and "locked" in err and "folder" not in err and "Traceback" not in err
 
 
+def test_a_laptop_name_with_broken_characters_still_gives_its_key(env, capsys):
+    """What Linux makes of an argument that is not valid UTF-8."""
+    code, out, err = run(["add-laptop", "desk\udcff"], env, capsys)
+    assert (code, err) == (0, "") and out.startswith("Key for desk\ufffd: ")
+    assert run(["remove-laptop", "desk\udcff"], env, capsys)[:2] == (0, "Removed desk\ufffd. Its key no longer works.\n")
+
+
 def test_serve_needs_the_public_address(env, capsys):
     code, out, err = run(["serve"], env, capsys)
     assert code == 1 and "FTCCAD_PUBLIC_HOST" in err and "Traceback" not in err

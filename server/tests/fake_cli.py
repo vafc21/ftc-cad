@@ -99,14 +99,14 @@ class Program:
             time.sleep(0.01)
 
 
-def plate(program: Program) -> None:
+def plate(program: Program, *last_words: str) -> None:
     """Changes the design, runs it and finishes: the normal case."""
     program.begin()
     program.say("I'll make ", "the plate.")
     program.tool("read_design")
     program.tool("write_design", source=PLATE)
     program.tool("run_design")
-    program.say("The plate is 60 x 40 x 6 mm, ", "with two 5 mm holes 40 mm apart.")
+    program.say(*last_words or ("The plate is 60 x 40 x 6 mm, ", "with two 5 mm holes 40 mm apart."))
     program.finish()
 
 
@@ -288,6 +288,20 @@ def talkative(program: Program) -> None:
     program.finish()
 
 
+def half_emoji(program: Program) -> None:
+    """The output can hold one half of an emoji, which no file or database can."""
+    plate(program, "Ready \ud83d now.")
+
+
+def split_emoji(program: Program) -> None:
+    plate(program, "Ready \ud83d", "\ude00 now.")
+
+
+def half_emoji_reason(program: Program) -> int:
+    program.begin()
+    return program.fail("Limit \ud83d reached")
+
+
 def leaves_early(program: Program) -> None:
     """Ends while its last tool call is still open."""
     program.begin()
@@ -305,7 +319,8 @@ def login(program: Program) -> int:
 
 MODES = {mode.__name__: mode for mode in (
     plate, answer_only, unverified, unverified_bad, limit, bad_model, hang, stubborn, leaves_helper, slow_helper,
-    odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login)}
+    odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative,
+    half_emoji, split_emoji, half_emoji_reason, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login)}
 
 
 class FakeClaude(ClaudeAdapter):

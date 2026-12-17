@@ -764,6 +764,22 @@ async def test_a_result_survives_restarts_until_it_is_dismissed(rig, tmp_path):
     assert (await restarted(rig))[1].got == []
 
 
+@pytest.mark.parametrize("mode, state, text", [
+    ("half_emoji", "done", "I'll make the plate.\n\nReady \ufffd now."),
+    ("split_emoji", "done", "I'll make the plate.\n\nReady \ufffd\ufffd now."),
+    ("half_emoji_reason", "failed", "")])
+async def test_broken_characters_do_not_lose_a_result(rig, mode, state, text):
+    job = await rig.mode(mode).start()
+    told = await rig.desk.got.end(job)
+    assert (told.state, told.reason) == (state, "Limit \ufffd reached" if state == "failed" else None)
+    assert rig.desk.got.text(job) == text
+    _, laptop = await restarted(rig)
+    assert await laptop.got.end(job) == told   # the same as before the restart
+    assert laptop.got.text(job) == text
+    assert laptop.got.proposals(job) == rig.desk.got.proposals(job)
+    assert len(laptop.got.proposals(job)) == (state == "done")
+
+
 async def test_a_newer_job_replaces_an_older_result(rig, tmp_path):
     older = await finished_while_away(rig, tmp_path)
     await rig.desk.join()

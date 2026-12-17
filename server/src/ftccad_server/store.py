@@ -1,4 +1,8 @@
-"""Projects, versions, jobs and laptop keys, in one SQLite file."""
+"""Projects, versions, jobs and laptop keys, in one SQLite file.
+
+SQLite can't store half an emoji, and one would lose everything that is saved with it. So all text
+from outside goes through `clean_text` here, whoever calls.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +16,8 @@ from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
 from typing import Literal
+
+from .protocol import clean_text
 
 BUSY_TIMEOUT_S = 30
 
@@ -155,7 +161,7 @@ class Store:
     # laptops
 
     def add_laptop(self, name: str) -> str:
-        name = name.strip()
+        name = clean_text(name).strip()
         if not name:
             raise ValueError("The laptop needs a name.")
         key = secrets.token_urlsafe(32)
@@ -183,7 +189,7 @@ class Store:
         return row is not None
 
     def remove_laptop(self, name: str) -> bool:
-        name = name.strip()
+        name = clean_text(name).strip()
         with self._tx() as db:
             cur = db.execute(
                 "UPDATE laptops SET removed_at=? WHERE name=? AND removed_at IS NULL",
@@ -194,7 +200,7 @@ class Store:
     # projects and versions
 
     def create_project(self, name: str, kind: Literal["subsystem", "robot"]) -> str:
-        name = name.strip()
+        name = clean_text(name).strip()
         if not name:
             raise ValueError("The project needs a name.")
         if kind not in ("subsystem", "robot"):
@@ -238,8 +244,10 @@ class Store:
         return dict(zip(("n", "source", "created_at", "laptop_id", "job_id"), row))
 
     def keep_version(
-        self, project_id: str, base: int, source: str, laptop_id: str, job_id: str | None
+        self, project_id: str, base: int, source: str, laptop_id: str, job_id: str | None,
+        dismiss_job: bool = False
     ) -> int:
+        """`dismiss_job`: the version is what the job offered, so the laptop has dealt with the job."""
         with self._tx() as db:
             self._need_project(db, project_id)
             latest = db.execute(
@@ -250,10 +258,10 @@ class Store:
             db.execute(
                 "INSERT INTO versions (project_id, n, source, created_at, laptop_id, job_id) "
                 "VALUES (?,?,?,?,?,?)",
-                (project_id, latest + 1, source, _now(), laptop_id, job_id),
+                (project_id, latest + 1, clean_text(source), _now(), laptop_id, job_id),
             )
-            # In the same step, or a kept change could be offered again.
-            db.execute(f"UPDATE jobs SET dismissed=1 WHERE id=? AND {_FINISHED}", (job_id,))
+            if dismiss_job:   # in the same step, or a kept change could be offered again
+                db.execute("UPDATE jobs SET dismissed=1 WHERE id=?", (job_id,))
         return latest + 1
 
     # drafts and AI sessions
@@ -265,7 +273,7 @@ class Store:
                 "INSERT INTO drafts (job_id, project_id, source, updated_at) VALUES (?,?,?,?) "
                 "ON CONFLICT(job_id) DO UPDATE SET project_id=excluded.project_id, "
                 "source=excluded.source, updated_at=excluded.updated_at",
-                (job_id, project_id, source, _now()),
+                (job_id, project_id, clean_text(source), _now()),
             )
 
     def get_session(self, project_id: str, model: str) -> str | None:
@@ -307,10 +315,13 @@ class Store:
 
     def end_job(self, job_id: str, state: str, reason: str | None, text: str, proposal: dict | None) -> None:
         """Keeps all that the laptop must see of a finished job. `proposal` is plain JSON data."""
+        reason = clean_text(reason) if reason is not None else None
+        # Cleaned as a whole: not escaped, so that it also finds what is deep inside.
+        offer = clean_text(json.dumps(proposal, ensure_ascii=False)) if proposal else None
         with self._tx() as db:
             db.execute(
                 "UPDATE jobs SET state=?, reason=?, text=?, proposal=? WHERE id=?",
-                (state, reason, text, json.dumps(proposal) if proposal else None, job_id),
+                (state, reason, clean_text(text), offer, job_id),
             )
 
     def get_job(self, job_id: str) -> dict | None:

@@ -384,14 +384,35 @@ def test_a_dismissed_result_is_gone_and_no_older_one_takes_its_place(store, desk
     assert unseen(store) == []
 
 
-def test_keeping_a_version_dismisses_its_job_in_the_same_step(store, desk):
+def test_keeping_a_version_can_dismiss_its_job_in_the_same_step(store, desk):
     project = store.create_project("a", "subsystem")
-    job = new_job(store, project, desk, "done")
+    job = new_job(store, project, desk, "running")   # its end could not be saved
     with pytest.raises(VersionConflict):
-        store.keep_version(project, 2, "x", desk, job)
-    assert unseen(store) == [job]   # not kept: it is still offered
+        store.keep_version(project, 2, "x", desk, job, dismiss_job=True)
     store.keep_version(project, 1, "x", desk, job)
+    store.fail_running_jobs("Restarted.")
+    assert unseen(store) == [job]   # not asked to
+    store.keep_version(project, 2, "x", desk, job, dismiss_job=True)
     assert unseen(store) == []
+
+
+def test_broken_characters_are_cleaned_in_every_text(store, db_path):
+    bad, good = "a \ud83d b", "a \ufffd b"
+    laptop = store.laptop_for_key(store.add_laptop(bad))
+    project = store.create_project(bad, "subsystem")
+    assert store.list_projects()[0]["name"] == good
+    job = new_job(store, project, laptop)
+    store.end_job(job, "failed", bad, bad, {"base_version": 1, "source": bad, "report": {bad: [bad]}})
+    [result] = store.unseen_results()
+    assert (result["reason"], result["text"]) == (good, good)
+    assert result["proposal"] == {"base_version": 1, "source": good, "report": {good: [good]}}
+    store.keep_version(project, 1, bad, laptop, job)
+    assert store.get_version(project)["source"] == good
+    store.save_draft(job, project, bad)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT source FROM drafts").fetchone() == (good,)
+    db.close()
+    assert store.remove_laptop(bad) is True
 
 
 def test_a_busy_database_is_an_error_of_its_own_after_the_wait(db_path):

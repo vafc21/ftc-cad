@@ -222,20 +222,19 @@ class Jobs:
         job.stopped = True
         job.stopping.set()
 
-    def forget(self, laptop_id: str, job_id: str) -> bool:
-        """Stops sending a finished job to its laptop again. False if it is not finished yet."""
-        if job_id in self._jobs:
-            return False
-        self._hub.forget(laptop_id, job_id)
-        return True
+    def has_ended(self, job_id: str) -> bool:
+        """For a job that was started. The store may not know it, if it was busy for too long."""
+        return job_id not in self._jobs
 
     def dismiss(self, laptop_id: str, job_id: str) -> None:
         """The laptop has dealt with a finished job, so it isn't sent again, also after a restart."""
-        if self.forget(laptop_id, job_id):
-            try:
-                self._store.dismiss_job(job_id, laptop_id)
-            except sqlite3.Error:   # then it comes back after a restart and is dismissed again
-                log.warning("job %s: that it was dismissed could not be saved", job_id)
+        if not self.has_ended(job_id):
+            return
+        self._hub.forget(laptop_id, job_id)
+        try:
+            self._store.dismiss_job(job_id, laptop_id)
+        except sqlite3.Error:   # then it comes back after a restart and is dismissed again
+            log.warning("job %s: that it was dismissed could not be saved", job_id)
 
     # ---- for the start and the end of the server ----
 

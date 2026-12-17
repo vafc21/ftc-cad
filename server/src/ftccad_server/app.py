@@ -184,12 +184,14 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs) -> None:
             job = store.get_job(body.job_id)
             if job is None or (job["project_id"], job["laptop_id"]) != (project_id, laptop_id):
                 raise HTTPException(400, "That job is not from this project and laptop.")
+        offered = body.job_id is not None and jobs.has_ended(body.job_id)   # a running job has offered nothing
         try:
-            n = store.keep_version(project_id, body.base_version, body.source, laptop_id, body.job_id)
+            n = store.keep_version(project_id, body.base_version, body.source, laptop_id, body.job_id,
+                                   dismiss_job=offered)
         except VersionConflict as conflict:
             return _error(409, str(conflict), latest=conflict.latest)
-        if body.job_id is not None:
-            jobs.forget(laptop_id, body.job_id)   # the store has already marked it as dealt with
+        if offered:
+            hub.forget(laptop_id, body.job_id)
         return {"n": n}
 
     @app.websocket("/ws")

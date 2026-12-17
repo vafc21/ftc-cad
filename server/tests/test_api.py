@@ -17,6 +17,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 import ftccad_server.app as app_module
+import ftccad_server.jobs as jobs_module
 from fake_cli import PLATE, fake_adapters
 from ftccad_server.app import create_app, serve
 from ftccad_server.config import ConfigError, Settings
@@ -242,11 +243,34 @@ async def test_a_project_that_makes_no_sense_is_refused(server, body, error):
         assert len((await http.get("/projects")).json()) == 1
 
 
-async def test_half_an_emoji_in_a_name_is_cleaned(server):
+async def test_half_an_emoji_is_never_an_error_in_the_server(server):
+    """Every place that takes text."""
+    is_json = {"Content-Type": "application/json"}
+    versions = f"/projects/{server.project}/versions"
     async with server.http() as http:
-        answer = await http.post("/projects", content=b'{"name": "a\\ud83d", "kind": "robot"}',
-                                 headers={"Content-Type": "application/json"})
+        answer = await http.post("/projects", content=b'{"name": "a\\ud83d", "kind": "robot"}', headers=is_json)
         assert answer.json()["name"] == "a�"
+        answer = await http.post("/projects", content=b'{"name": "a", "kind": "\\ud83d"}', headers=is_json)
+        assert (answer.status_code, answer.json()) == (400, {"error": "The request is not valid: kind."})
+        answer = await http.post(versions, content=b'{"base_version": 1, "source": "# \\ud83d"}', headers=is_json)
+        assert answer.json() == {"n": 2}
+        assert (await http.get(f"/projects/{server.project}")).json()["version"]["source"] == "# �"
+        answer = await http.post(versions, headers=is_json,
+                                 content=b'{"base_version": 2, "source": "x", "job_id": "\\ud83d"}')
+        assert (answer.status_code, answer.json()) == (
+            400, {"error": "That job is not from this project and laptop."})
+        for method, path in (("GET", "/projects/%ED%A0%BD"), ("POST", "/projects/%ED%A0%BD/versions")):
+            answer = await http.request(method, path, json={"base_version": 1, "source": "x"})
+            assert (answer.status_code, answer.json()) == (404, {"error": "No such project."})
+    server.mode("answer_only")
+    async with server.ws() as desk:
+        ask = json.loads(dump(server.ask("hi HALF")))
+        await desk.send(json.dumps({**ask, "model": "\ud83d"}))
+        assert await desk.error() == "The server does not know this model."
+        await desk.send(json.dumps(ask).replace("HALF", "\\ud83d"))
+        job = await job_of(desk)
+        assert (await desk.got.end(job)).state == "done"
+        assert "You wrote: hi �\n" in desk.got.text(job)
 
 
 async def test_keeping_on_an_old_base_is_a_conflict(server):
@@ -383,6 +407,38 @@ async def test_a_result_survives_a_restart_until_the_laptop_has_dealt_with_it(tm
         await desk.send("{nope")
         await desk.error()
         assert len(desk.got) == 1   # nothing was sent before it
+
+
+async def test_a_kept_job_stays_away_even_if_its_end_was_never_saved(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs_module, "SAVE_PAUSES_S", (0.01,))
+    async with serving(tmp_path) as server:
+        async with server.ws() as desk, server.http() as http:
+            await desk.send(server.ask())
+            job = await job_of(desk)
+            with locked(server.store):
+                assert (await desk.got.end(job)).state == "done"
+            assert server.store.get_job(job)["state"] != "done"
+            [proposal] = desk.got.proposals(job)
+            kept = await http.post(f"/projects/{server.project}/versions",
+                                   json={"base_version": 1, "source": proposal.source, "job_id": job})
+            assert kept.json() == {"n": 2}
+    async with serving(tmp_path, before=server) as server, server.ws() as desk:
+        await desk.send("{nope")
+        await desk.error()
+        assert len(desk.got) == 1   # nothing was sent before it
+
+
+async def test_a_version_that_names_a_running_job_does_not_hide_its_result(server, tmp_path):
+    server.mode("gate")
+    async with server.ws() as desk, server.http() as http:
+        await desk.send(server.ask(str(tmp_path / "go")))
+        job = await job_of(desk)
+        kept = await http.post(f"/projects/{server.project}/versions",
+                               json={"base_version": 1, "source": "# mine", "job_id": job})
+        assert kept.json() == {"n": 2}
+        (tmp_path / "go").touch()
+        assert (await desk.got.end(job)).state == "done"
+    assert [result["id"] for result in server.store.unseen_results()] == [job]
 
 
 async def test_a_bad_message_gets_an_error_and_the_connection_stays(server):
