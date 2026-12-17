@@ -19,9 +19,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-http = { version = "2", default-features = false }
 tauri-plugin-single-instance = "2"
+tauri-plugin-websocket = { version = "2", default-features = false }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "macros"] }
+
+[target.'cfg(not(windows))'.dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"

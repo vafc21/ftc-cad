@@ -1,7 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "All that the window may ask of the app, besides the app's own commands in src/lib.rs.",
+  "description": "All that the window may ask of the app, besides the app's own commands in src/lib.rs. http:allow-fetch is added by src/settings.rs while the app runs, for the server's address only.",
   "windows": ["main"],
-  "permissions": ["dialog:allow-save"]
+  "permissions": [
+    "dialog:allow-save",
+    "http:allow-fetch-send",
+    "http:allow-fetch-read-body",
+    "http:allow-fetch-cancel",
+    "http:allow-fetch-cancel-body",
+    "websocket:allow-connect",
+    "websocket:allow-send"
+  ]
 }

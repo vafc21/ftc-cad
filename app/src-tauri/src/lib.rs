@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod sandbox;
+pub mod settings;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use tauri::{App, Manager, State};
 
 use engine::{Engine, EngineError, EngineFiles, Sizes};
 use sandbox::Limits;
+use settings::{KeyStore, Settings};
 
 /// Answers with the bytes of `Model::into_bytes`.
 #[tauri::command]
@@ -78,12 +80,22 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_http::init())
+        .plugin(tauri_plugin_websocket::init())
         .setup(|app| {
             let engine = Engine::new(engine_files(app)?, Limits::default());
             app.manage(Arc::new(engine));
+            let file = app.path().app_config_dir()?.join("settings.json");
+            app.manage(Settings::new(file, KeyStore::new("FTC CAD")));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![run_design, export_step])
+        .invoke_handler(tauri::generate_handler![
+            run_design,
+            export_step,
+            settings::load_settings,
+            settings::save_server,
+            settings::save_choices,
+        ])
         // `cargo test` and `cargo check` need no finished web build: with a `devUrl` in
         // tauri.conf.json, Tauri puts `dist/` into the program only when `tauri build` turns on
         // its `custom-protocol` feature.
