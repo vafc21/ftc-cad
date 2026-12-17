@@ -1,0 +1,717 @@
+"""Jobs with the real hub, tool server, store and adapters. The AI program is fake_cli.py, a real
+process that calls the real MCP endpoint; only the laptop's socket is replaced."""
+import asyncio
+import os
+import sqlite3
+import time
+import uuid
+
+import pytest
+import uvicorn
+
+import ftccad_server.jobs as jobs_module
+from fake_cli import BAD_PLATE, LIMIT_TEXT, MODEL_TEXT, PLATE, fake_adapters
+from ftccad_server.hub import Hub
+from ftccad_server.jobs import Jobs, Refused, _short, _Visible
+from ftccad_server.launch import local_launcher
+from ftccad_server.protocol import (
+    JobProposal, JobStart, JobStateMsg, JobText, Report, ToolCall, ToolError, ToolResult,
+)
+from ftccad_server.tools import ToolServer
+
+ENDED = ("done", "failed", "stopped")
+
+
+def report_for(source: str) -> Report:
+    """A report that shows which source it was made from."""
+    return Report(sizes={"chars": float(len(source))}, total_size=[1.0, 1.0, 1.0],
+                  parts=[], holes=[], poses=[], connections=0)
+
+
+def good(call: ToolCall) -> ToolResult:
+    return ToolResult(call_id=call.call_id, ok=True, report=report_for(call.source))
+
+
+class Messages(list):
+    """What was sent, with a way to wait for something."""
+
+    def __init__(self):
+        super().__init__()
+        self._news = asyncio.Event()
+
+    def append(self, message):
+        super().append(message)
+        self._news.set()
+        self._news = asyncio.Event()
+
+    async def until(self, test):
+        while True:
+            for message in self:
+                if test(message):
+                    return message
+            await self._news.wait()
+
+    async def state(self, job_id, *states):
+        return await self.until(lambda m: isinstance(m, JobStateMsg) and m.job_id == job_id and m.state in states)
+
+    async def end(self, job_id):
+        return await self.state(job_id, *ENDED)
+
+    async def said(self, job_id, part):
+        await self.until(lambda m: isinstance(m, JobText) and part in self.text(job_id))
+        return self.text(job_id)
+
+    def states(self, job_id):
+        return [m.state for m in self if isinstance(m, JobStateMsg) and m.job_id == job_id]
+
+    def text(self, job_id):
+        """Put together the way the app does it."""
+        text = ""
+        for m in self:
+            if isinstance(m, JobText) and m.job_id == job_id:
+                text = m.text if m.reset else text + m.text
+        return text
+
+    def proposals(self, job_id):
+        return [m for m in self if isinstance(m, JobProposal) and m.job_id == job_id]
+
+
+class WatchedHub(Hub):
+    """The real hub; it only notes what the server sends, also while no laptop is there."""
+
+    def __init__(self, laptop_wait_s):
+        super().__init__(laptop_wait_s)
+        self.sent = Messages()
+
+    async def send(self, laptop_id, message):
+        self.sent.append(message)
+        await super().send(laptop_id, message)
+
+
+class Laptop:
+    """The app on one laptop: notes the messages and answers tool calls with `answer`."""
+
+    def __init__(self, hub, laptop_id):
+        self.hub, self.id = hub, laptop_id
+        self.got = Messages()
+        self.calls: list[ToolCall] = []
+        self.tasks: set[asyncio.Task] = set()
+        self.connection = None
+        self.answer = self.default
+
+    async def join(self):
+        self.connection = await self.hub.connect(self.id, self._send)
+        return self
+
+    async def leave(self):
+        await self.hub.disconnect(self.connection)
+
+    async def _send(self, message):
+        self.got.append(message)
+        if isinstance(message, ToolCall):
+            self.calls.append(message)
+            task = asyncio.create_task(self._work(message))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    async def _work(self, call):
+        result = await self.answer(call)
+        if result is not None:
+            self.hub.resolve(self.id, result)
+
+    @staticmethod
+    async def default(call):
+        if call.source == BAD_PLATE:
+            return ToolResult(call_id=call.call_id, ok=False,
+                              error=ToolError(kind="build", message="KeyError: 'wdith'", line=6))
+        return good(call)
+
+
+class Launches(list):
+    """The real launcher; it notes every start and how many programs ran at once."""
+
+    def __init__(self):
+        super().__init__()
+        self.most_at_once = 0
+
+    async def __call__(self, job_id, cli, argv, env):
+        process = await local_launcher(job_id, cli, argv, env)
+        process.job_id, process.argv, process.env = job_id, argv, env
+        self.append(process)
+        self.most_at_once = max(self.most_at_once, sum(running(p) for p in self))
+        return process
+
+
+def running(process) -> bool:
+    """Whether the program, or anything it started, is still there."""
+    try:
+        os.killpg(process._group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class Rig:
+    def __init__(self, store, hub, tools, port, make_jobs):
+        self.store, self.hub, self.tools, self.port = store, hub, tools, port
+        self.launches = Launches()
+        self.make_jobs = make_jobs
+        self.jobs: Jobs = None
+        self.project = store.create_project("claw", "subsystem")
+        self.desk = self.new_laptop("desk")
+
+    def mode(self, mode, **options):
+        self.adapters = fake_adapters(mode, self.port)
+        self.jobs = self.make_jobs(self, **options)
+        return self
+
+    def change_mode(self, mode):
+        for adapter in self.adapters.values():
+            adapter.mode = mode
+
+    def new_laptop(self, name):
+        return Laptop(self.hub, self.store.laptop_for_key(self.store.add_laptop(name)))
+
+    async def start(self, message="make a plate", project=None, model="opus", laptop=None, version=1):
+        return await self.jobs.start((laptop or self.desk).id, JobStart(
+            project_id=project or self.project, base_version=version, message=message, model=model, effort="high"))
+
+    def draft(self, job_id):
+        with sqlite3.connect(self.store.path) as db:
+            row = db.execute("SELECT source FROM drafts WHERE job_id=?", (job_id,)).fetchone()
+        db.close()
+        return row[0] if row else None
+
+
+def make_jobs(rig, max_jobs=2):
+    return Jobs(rig.store, rig.hub, rig.tools, rig.adapters, rig.launches, max_jobs=max_jobs, laptop_wait_s=1800)
+
+
+@pytest.fixture
+async def rig(store):
+    hub = WatchedHub(laptop_wait_s=1800)
+    tools = ToolServer(hub)
+    server = uvicorn.Server(uvicorn.Config(tools.asgi_app(), host="127.0.0.1", port=0, log_config=None,
+                                           lifespan="on", timeout_graceful_shutdown=2))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+    rig = Rig(store, hub, tools, server.servers[0].sockets[0].getsockname()[1], make_jobs)
+    await rig.desk.join()
+    yield rig
+    await rig.jobs.close()
+    server.should_exit = True
+    await serving
+    assert not any(running(process) for process in rig.launches)
+
+
+# ---- how a job ends ----
+
+async def test_an_answer_only_is_done_without_a_proposal(rig):
+    job = await rig.mode("answer_only").start("how thick is it?")
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == ("done", None)
+    assert rig.desk.got.states(job) == ["queued", "running", "done"]
+    assert "You wrote: how thick is it?" in rig.desk.got.text(job)
+    assert rig.desk.got.proposals(job) == [] and rig.desk.calls == []
+    assert rig.draft(job) is None
+    assert rig.store.get_job(job)["state"] == "done"
+
+
+async def test_a_change_it_ran_is_proposed_then_done(rig):
+    job = await rig.mode("plate").start()
+    assert (await rig.desk.got.end(job)).state == "done"
+    assert rig.desk.got.proposals(job) == [JobProposal(
+        job_id=job, project_id=rig.project, base_version=1, source=PLATE, report=report_for(PLATE))]
+    assert isinstance(rig.desk.got[-2], JobProposal) and rig.desk.got[-1].state == "done"
+    assert len(rig.desk.calls) == 1
+    assert rig.draft(job) is None
+    assert rig.desk.got.text(job) == (
+        "I'll make the plate.\n\nThe plate is 60 x 40 x 6 mm, with two 5 mm holes 40 mm apart.")
+    assert rig.store.get_version(rig.project)["n"] == 1   # only the student keeps a version
+
+
+async def test_codex_output_works_the_same(rig):
+    job = await rig.mode("plate").start(model="gpt-6-luna")
+    assert (await rig.desk.got.end(job)).state == "done"
+    assert len(rig.desk.got.proposals(job)) == 1
+    assert rig.desk.got.text(job).startswith("I'll make the plate.\n\nThe plate is")
+
+
+async def test_a_change_it_did_not_run_is_run_once_then_proposed(rig):
+    job = await rig.mode("unverified").start()
+    assert (await rig.desk.got.end(job)).state == "done"
+    assert [(c.tool, c.source) for c in rig.desk.calls] == [("run_design", PLATE)]
+    assert [p.report for p in rig.desk.got.proposals(job)] == [report_for(PLATE)]
+    assert rig.draft(job) is None
+
+
+async def test_a_change_it_did_not_run_and_that_fails_is_a_failed_job(rig):
+    job = await rig.mode("unverified_bad").start()
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == ("failed", "The design has an error on line 6: KeyError: 'wdith'")
+    assert len(rig.desk.calls) == 1
+    assert rig.desk.got.proposals(job) == []
+    assert rig.draft(job) == BAD_PLATE
+
+
+async def test_a_reached_limit_fails_with_the_programs_own_words_and_saves_the_draft(rig):
+    job = await rig.mode("limit").start()
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == ("failed", LIMIT_TEXT)
+    assert rig.desk.got.proposals(job) == [] and rig.desk.calls == []
+    assert rig.draft(job) == PLATE
+    assert rig.store.get_job(job)["reason"] == LIMIT_TEXT
+
+
+async def test_a_failure_without_a_change_saves_no_draft(rig):
+    job = await rig.mode("login").start()
+    assert (await rig.desk.got.end(job)).reason == "Not logged in · Please run /login then try again"
+    assert rig.draft(job) is None
+
+
+@pytest.mark.parametrize("mode, model, reason", [
+    ("crash", "opus", "Error: the disk is full"),                       # the last line of stderr
+    ("trouble", "gpt-6-luna", "Connection failed: no network"),         # the last trouble comes first
+    ("silent_crash", "opus", "The assistant stopped without saying why."),
+    ("silent_exit", "opus", "The assistant stopped without saying why."),
+    ("bad_exit", "opus", "Error: the chat could not be saved"),
+    ("leaves_helper", "opus", "Killed: out of memory"),
+])
+async def test_a_bad_end_without_a_message_still_has_a_plain_reason(rig, mode, model, reason):
+    job = await rig.mode(mode).start(model=model)
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == ("failed", reason)
+    assert rig.desk.got.proposals(job) == []
+    assert rig.draft(job) == (PLATE if mode in ("silent_exit", "bad_exit") else None)
+
+
+async def test_trouble_is_not_the_end(rig):
+    job = await rig.mode("recovers").start(model="gpt-6-luna")
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == ("done", None)
+    assert rig.desk.got.text(job) == "It worked after all."
+
+
+async def test_a_laptop_that_stays_away_fails_the_job(rig):
+    rig.hub._laptop_wait_s = 0.3
+
+    async def vanish(call):
+        await rig.desk.leave()
+
+    rig.desk.answer = vanish
+    job = await rig.mode("plate").start()
+    end = await rig.hub.sent.end(job)
+    assert (end.state, end.reason) == ("failed", "Laptop was offline for 30 minutes")
+    assert rig.hub.sent.states(job) == ["queued", "running", "waiting_laptop", "failed"]
+    assert rig.draft(job) == PLATE
+    assert rig.hub.sent.proposals(job) == []
+    assert not running(rig.launches[0])
+
+
+async def test_a_laptop_that_is_away_when_the_server_runs_the_design_itself(rig):
+    rig.hub._laptop_wait_s = 0.3
+    await rig.desk.leave()
+    job = await rig.mode("unverified").start()
+    end = await rig.hub.sent.end(job)
+    assert (end.state, end.reason) == ("failed", "Laptop was offline for 30 minutes")
+    assert rig.draft(job) == PLATE
+
+
+def test_the_offline_text_names_the_real_wait():
+    assert jobs_module.offline_text(1800) == "Laptop was offline for 30 minutes"
+    assert jobs_module.offline_text(600) == "Laptop was offline for 10 minutes"
+    assert jobs_module.offline_text(20) == "Laptop was offline too long"
+
+
+# ---- stop ----
+
+@pytest.mark.parametrize("mode", ["hang", "stubborn"])
+async def test_stop_ends_the_program_within_5_seconds_and_saves_the_draft(rig, mode):
+    job = await rig.mode(mode).start()
+    pids = [int(p) for p in (await rig.desk.got.said(job, "Programs:")).split()[-2:]]
+    began = time.monotonic()
+    assert await rig.jobs.stop(rig.desk.id, job) is True
+    end = await rig.desk.got.end(job)
+    assert time.monotonic() - began < 5
+    assert (end.state, end.reason) == ("stopped", None)
+    assert len(pids) == 2
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    assert rig.draft(job) == PLATE
+    assert rig.store.get_job(job)["state"] == "stopped"
+    assert await rig.jobs.stop(rig.desk.id, job) is False   # it has ended already
+
+
+async def test_stop_while_queued_never_starts_the_program(rig, tmp_path):
+    rig.mode("gate", max_jobs=1)
+    first = await rig.start(str(tmp_path / "go"))
+    await rig.desk.got.state(first, "running")
+    second = await rig.start(project=rig.store.create_project("arm", "subsystem"))
+    await rig.desk.got.state(second, "queued")
+    assert await rig.jobs.stop(rig.desk.id, second) is True
+    assert (await rig.desk.got.end(second)).state == "stopped"
+    assert rig.desk.got.states(second) == ["queued", "stopped"]
+    (tmp_path / "go").touch()
+    assert (await rig.desk.got.end(first)).state == "done"
+    assert [p.job_id for p in rig.launches] == [first]
+
+
+async def test_stop_while_the_laptop_is_away(rig):
+    async def vanish(call):
+        await rig.desk.leave()
+
+    rig.desk.answer = vanish
+    job = await rig.mode("plate").start()
+    await rig.hub.sent.state(job, "waiting_laptop")
+    assert await rig.jobs.stop(rig.desk.id, job) is True
+    assert (await rig.hub.sent.end(job)).state == "stopped"
+    assert not running(rig.launches[0])
+    assert rig.draft(job) == PLATE
+    back = await Laptop(rig.hub, rig.desk.id).join()
+    assert back.got.states(job) == ["stopped"]   # it hears how it ended
+    assert back.calls == []
+
+
+async def test_stop_while_the_server_runs_the_design_itself(rig):
+    held = asyncio.Event()
+
+    async def hold(call):
+        held.set()
+
+    rig.desk.answer = hold
+    job = await rig.mode("unverified").start()
+    await held.wait()
+    assert await rig.jobs.stop(rig.desk.id, job) is True
+    assert (await rig.desk.got.end(job)).state == "stopped"
+    assert rig.draft(job) == PLATE and rig.desk.got.proposals(job) == []
+
+
+async def test_a_laptop_cannot_stop_another_laptops_job(rig):
+    other = rig.new_laptop("other")
+    job = await rig.mode("hang").start()
+    await rig.desk.got.said(job, "Programs:")
+    assert await rig.jobs.stop(other.id, job) is False
+    assert await rig.jobs.stop(rig.desk.id, str(uuid.uuid4())) is False
+    assert running(rig.launches[0])
+
+
+async def test_stop_laptop_stops_only_that_laptops_jobs(rig, tmp_path):
+    other = await rig.new_laptop("other").join()
+    rig.mode("gate")
+    mine = await rig.start(str(tmp_path / "never"))
+    theirs = await rig.start(str(tmp_path / "go"), project=rig.store.create_project("arm", "subsystem"),
+                             laptop=other)
+    await other.got.state(theirs, "running")
+    rig.jobs.stop_laptop(rig.desk.id)
+    assert (await rig.desk.got.end(mine)).state == "stopped"
+    (tmp_path / "go").touch()
+    assert (await other.got.end(theirs)).state == "done"
+
+
+# ---- the queue ----
+
+async def test_third_job_is_queued_and_starts_when_one_ends(rig, tmp_path):
+    rig.mode("gate")
+    projects = [rig.store.create_project(name, "subsystem") for name in "abc"]
+    one, two, three = [await rig.start(str(tmp_path / str(i)), project=p) for i, p in enumerate(projects)]
+    await rig.desk.got.state(one, "running")
+    await rig.desk.got.state(two, "running")
+    await rig.desk.got.state(three, "queued")
+    assert rig.desk.got.states(three) == ["queued"]
+    assert rig.store.get_job(three)["state"] == "queued"
+    (tmp_path / "1").touch()
+    assert (await rig.desk.got.end(two)).state == "done"
+    await rig.desk.got.state(three, "running")
+    assert rig.desk.got.states(one) == ["queued", "running"]
+    (tmp_path / "0").touch()
+    (tmp_path / "2").touch()
+    assert (await rig.desk.got.end(one)).state == (await rig.desk.got.end(three)).state == "done"
+    assert rig.launches.most_at_once == 2
+
+
+async def test_two_jobs_ending_at_once_let_the_next_ones_in_by_order(rig, tmp_path):
+    rig.mode("gate")
+    both, rest = tmp_path / "both", tmp_path / "rest"
+    files = [both, both, rest, rest, rest]
+    jobs = [await rig.start(str(f), project=rig.store.create_project(f"p{i}", "subsystem"))
+            for i, f in enumerate(files)]
+    await rig.desk.got.state(jobs[1], "running")
+    await rig.desk.got.state(jobs[4], "queued")
+    both.touch()
+    await rig.desk.got.state(jobs[2], "running")
+    await rig.desk.got.state(jobs[3], "running")
+    assert rig.desk.got.states(jobs[4]) == ["queued"]
+    rest.touch()
+    for job in jobs:
+        assert (await rig.desk.got.end(job)).state == "done"
+    assert [p.job_id for p in rig.launches][4] == jobs[4]
+    assert rig.launches.most_at_once == 2
+
+
+async def test_a_project_has_one_job_at_a_time(rig, tmp_path):
+    other = await rig.new_laptop("other").join()
+    job = await rig.mode("gate").start(str(tmp_path / "go"))
+    for laptop in (rig.desk, other):
+        with pytest.raises(Refused, match="^This project already has a job running.$"):
+            await rig.start(laptop=laptop)
+    (tmp_path / "go").touch()
+    assert (await rig.desk.got.end(job)).state == "done"
+    again = await rig.start(str(tmp_path / "go"))   # as soon as the app knows that it ended
+    assert (await rig.desk.got.end(again)).state == "done"
+
+
+async def test_queued_comes_first_also_when_the_laptop_is_away(rig):
+    await rig.desk.leave()
+    job = await rig.mode("answer_only").start("hello")
+    await rig.hub.sent.end(job)
+    back = await Laptop(rig.hub, rig.desk.id).join()
+    assert back.got.states(job) == ["done"]
+    assert "You wrote: hello" in back.got.text(job)
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"project": str(uuid.uuid4())}, "No such project."),
+    ({"version": 2}, "No such version."),
+    ({"version": 10**30}, "No such version."),
+    ({"model": "gpt-2"}, "The server does not know this model."),
+    ({"message": " \n\t"}, "Write a message first."),
+    ({"message": "x" * 20_001}, "The message is too long. Use at most 20,000 characters."),
+])
+async def test_a_job_that_makes_no_sense_is_refused(rig, change, message):
+    rig.mode("plate")
+    with pytest.raises(Refused) as refused:
+        await rig.start(**change)
+    assert str(refused.value) == message
+    assert rig.hub.sent == [] and rig.launches == []
+    with sqlite3.connect(rig.store.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM jobs").fetchone() == (0,)
+    db.close()
+
+
+async def test_the_longest_allowed_message_arrives_whole(rig):
+    message = "ü" * 20_000
+    job = await rig.mode("answer_only").start(message)
+    assert (await rig.desk.got.end(job)).state == "done"
+    assert f"You wrote: {message}\n" in rig.desk.got.text(job)
+
+
+# ---- the program and its chat ----
+
+async def test_failed_model_is_not_replaced(rig):
+    job = await rig.mode("bad_model").start(model="fable")
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == ("failed", MODEL_TEXT)
+    assert len(rig.launches) == 1
+    argv = rig.launches[0].argv
+    assert argv[argv.index("--model") + 1] == "fable" and argv[argv.index("--effort") + 1] == "high"
+
+
+async def test_the_message_reaches_the_program_unchanged(rig):
+    message = "/help \"quotes\" 'and' $HOME\r\nnew line, é ü 机械臂 🤖"
+    job = await rig.mode("answer_only").start(message)
+    await rig.desk.got.end(job)
+    assert f"You wrote: {message}\n" in rig.desk.got.text(job)
+
+
+async def test_second_message_resumes_session(rig):
+    rig.mode("answer_only")
+    first = await rig.start("one")
+    await rig.desk.got.end(first)
+    assert "Guide: yes. Earlier chat: none." in rig.desk.got.text(first)
+    session = rig.store.get_session(rig.project, "opus")
+    second = await rig.start("two")
+    await rig.desk.got.end(second)
+    assert f"Guide: no. Earlier chat: {session}." in rig.desk.got.text(second)
+    other_model = await rig.start("three", model="gpt-6-luna")
+    await rig.desk.got.end(other_model)
+    assert "Guide: yes. Earlier chat: none." in rig.desk.got.text(other_model)
+
+
+async def test_the_session_is_saved_while_the_job_still_runs(rig):
+    job = await rig.mode("hang").start()
+    await rig.desk.got.said(job, "Programs:")
+    assert rig.store.get_session(rig.project, "opus") is not None
+
+
+@pytest.mark.parametrize("model", ["opus", "gpt-6-luna"])
+async def test_a_lost_chat_is_cleared_and_the_next_message_starts_afresh(rig, model):
+    gone = str(uuid.uuid4())
+    rig.store.set_session(rig.project, model, gone)
+    rig.store.set_session(rig.project, "haiku", "stays")
+    job = await rig.mode("lost_chat").start(model=model)
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == (
+        "failed", "The assistant lost its earlier chat for this project. Send your message again.")
+    assert len(rig.launches) == 1   # no second try by itself
+    assert rig.store.get_session(rig.project, model) is None
+    assert rig.store.get_session(rig.project, "haiku") == "stays"
+    again = await rig.start(model=model)
+    assert (await rig.desk.got.end(again)).state == "done"
+    assert "Guide: yes. Earlier chat: none." in rig.desk.got.text(again)
+
+
+async def test_other_failures_keep_the_chat(rig):
+    rig.mode("limit")
+    await rig.desk.got.end(await rig.start())
+    assert rig.store.get_session(rig.project, "opus") is not None
+
+
+async def test_an_answer_that_was_not_streamed_is_shown(rig):
+    job = await rig.mode("not_streamed").start()
+    assert (await rig.desk.got.end(job)).state == "done"
+    assert rig.desk.got.text(job) == "The hole is 5 mm.\n\nAnything else?"
+
+
+async def test_a_noisy_program_does_not_block(rig):
+    job = await rig.mode("noisy").start()
+    assert (await rig.desk.got.end(job)).state == "done"
+    assert len(rig.desk.got.proposals(job)) == 1
+
+
+async def test_a_program_that_is_not_installed_is_a_plain_failure(rig):
+    rig.mode("plate")
+    rig.adapters["claude"].command = lambda *_: ["no-such-program-here"]
+    job = await rig.start()
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == ("failed", "Claude Code could not be started on the server.")
+
+
+async def test_the_program_ends_while_its_last_tool_call_is_open(rig, tmp_path):
+    async def hold_the_first(call):
+        if len(rig.desk.calls) == 1:
+            (tmp_path / "go").touch()
+            return None
+        return good(call)
+
+    rig.desk.answer = hold_the_first
+    job = await rig.mode("leaves_early").start(str(tmp_path / "go"))
+    assert (await rig.desk.got.end(job)).state == "done"
+    assert len(rig.desk.calls) == 2   # its own call was dropped; the server ran the design once
+    assert len(rig.desk.got.proposals(job)) == 1
+    assert rig.hub.resolve(rig.desk.id, good(rig.desk.calls[0])) is False
+
+
+async def test_an_error_in_the_server_ends_the_job_and_frees_its_place(rig, monkeypatch):
+    def broken(*_):
+        raise sqlite3.OperationalError("secret detail")
+
+    rig.mode("hang", max_jobs=1)
+    monkeypatch.setattr(rig.store, "set_session", broken)
+    job = await rig.start()
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == ("failed", "Something went wrong on the server.")
+    assert not any(running(p) for p in rig.launches)
+    monkeypatch.undo()
+    rig.change_mode("plate")
+    assert (await rig.desk.got.end(await rig.start())).state == "done"
+
+
+# ---- the laptop drops and returns ----
+
+async def test_a_laptop_that_comes_back_gets_the_call_again_and_the_job_goes_on(rig):
+    async def vanish(call):
+        await rig.desk.leave()
+
+    rig.desk.answer = vanish
+    job = await rig.mode("plate").start()
+    await rig.hub.sent.state(job, "waiting_laptop")
+    assert rig.store.get_job(job)["state"] == "waiting_laptop"
+    back = await Laptop(rig.hub, rig.desk.id).join()
+    assert (await back.got.end(job)).state == "done"
+    assert back.calls == rig.desk.calls   # the same call
+    assert back.got.states(job) == ["waiting_laptop", "running", "done"]
+    assert len(back.got.proposals(job)) == 1
+    assert back.got.text(job) == (
+        "I'll make the plate.\n\nThe plate is 60 x 40 x 6 mm, with two 5 mm holes 40 mm apart.")
+
+
+# ---- the server stops and starts ----
+
+async def test_server_restart_marks_running_jobs_failed(rig):
+    ids = []
+    for state in ("queued", "running", "done"):
+        ids.append(str(uuid.uuid4()))
+        rig.store.add_job(ids[-1], rig.store.create_project(state, "subsystem"), rig.desk.id)
+        rig.store.set_job_state(ids[-1], state)
+    await rig.desk.leave()
+    await rig.mode("plate").jobs.recover()
+    assert [rig.store.get_job(i)["state"] for i in ids] == ["failed", "failed", "done"]
+    back = await Laptop(rig.hub, rig.desk.id).join()
+    assert [(m.job_id, m.state, m.reason) for m in back.got] == [
+        (ids[0], "failed", "The server was restarted."), (ids[1], "failed", "The server was restarted.")]
+
+
+async def test_close_stops_the_programs_saves_drafts_and_leaves_the_rest_to_the_next_start(rig):
+    rig.mode("hang", max_jobs=1)
+    first = await rig.start()
+    await rig.desk.got.said(first, "Programs:")
+    second = await rig.start(project=rig.store.create_project("arm", "subsystem"))
+    await rig.desk.got.state(second, "queued")
+    await rig.jobs.close()
+    assert not running(rig.launches[0]) and len(rig.launches) == 1
+    assert rig.draft(first) == PLATE
+    assert rig.store.get_job(first)["state"] == "running"
+    assert rig.store.get_job(second)["state"] == "queued"
+    assert "stopped" not in rig.desk.got.states(first) + rig.desk.got.states(second)
+    with pytest.raises(Refused, match="^The server is stopping. Try again in a minute.$"):
+        await rig.start(project=rig.store.create_project("new", "subsystem"))
+    await rig.mode("plate").jobs.recover()
+    assert (await rig.desk.got.end(first)).reason == "The server was restarted."
+    assert (await rig.desk.got.end(second)).reason == "The server was restarted."
+
+
+async def test_close_does_not_wait_for_a_hanging_laptop(rig, monkeypatch):
+    monkeypatch.setattr(jobs_module, "CLOSE_S", 0.5)
+    other = rig.new_laptop("other")
+
+    async def never(message):
+        await asyncio.Event().wait()
+
+    await rig.hub.connect(other.id, never)
+    job = await rig.mode("hang").start(laptop=other)
+    await rig.hub.sent.state(job, "queued")
+    began = time.monotonic()
+    await rig.jobs.close()
+    assert time.monotonic() - began < 3
+
+
+async def test_logs_hold_no_message_text_design_or_token(rig, caplog):
+    caplog.set_level("DEBUG", logger="ftccad_server")
+    rig.mode("limit")
+    await rig.desk.got.end(await rig.start("my secret wish"))
+    rig.change_mode("plate")
+    await rig.desk.got.end(await rig.start("my secret wish"))
+    assert "ftccad_server" in caplog.text
+    for secret in ("secret wish", "I'll make", "build123d", "session limit",
+                   *(p.env["CAD_JOB_TOKEN"] for p in rig.launches)):
+        assert secret not in caplog.text
+
+
+# ---- tidy text ----
+
+@pytest.mark.parametrize("raw, tidy", [
+    ("Hello", "Hello"),
+    ("\n\n  Hello\n\n", "Hello"),
+    ("One.\n\nTwo.", "One.\n\nTwo."),
+    ("One.\n\n\n\n\nTwo.", "One.\n\nTwo."),
+    ("One.\n \n\t\n  Two.", "One.\n\n  Two."),
+    ("One.\r\n\r\n\r\nTwo.", "One.\n\nTwo."),
+    ("- a\n- b\n    code  here\n", "- a\n- b\n    code  here"),
+    (" \n\n ", ""),
+])
+def test_text_is_tidy_however_it_is_cut(raw, tidy):
+    def shown(pieces):
+        visible = _Visible()
+        return "".join(visible.add(piece) for piece in pieces)
+
+    assert shown([raw]) == tidy
+    assert shown(raw) == tidy   # one character at a time
+    for cut in range(len(raw)):
+        assert shown([raw[:cut], raw[cut:]]) == tidy
+
+
+def test_a_reason_is_one_short_line():
+    assert _short("  Error:\n  the \x1b[1mdisk\x1b[0m is full\n") == "Error: the disk is full"
+    assert len(_short("word " * 200)) == 300 and _short("word " * 200).endswith("…")

@@ -1,0 +1,22 @@
+"""Serves the real app with the fake AI program, to try things by hand without using the plan:
+
+    export FTCCAD_DATA_DIR=/tmp/ftccad
+    ftccad-server add-laptop test          # prints the key for the app
+    python server/tests/serve_fake.py plate
+
+The settings are those of `ftccad-server serve`, but the address is 127.0.0.1 unless set.
+The modes are the functions in fake_cli.py, for example plate, unverified_bad, limit and hang.
+"""
+import argparse
+import os
+
+from fake_cli import MODES, fake_adapters
+from ftccad_server.admin import run_server
+from ftccad_server.config import Settings
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=MODES, nargs="?", default="plate")
+    mode = parser.parse_args().mode
+    settings = Settings.from_env({"FTCCAD_PUBLIC_HOST": "127.0.0.1", **os.environ})
+    run_server(settings, fake_adapters(mode, settings.mcp_port))

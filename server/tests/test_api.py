@@ -1,0 +1,552 @@
+"""The whole server over real sockets: HTTP, WebSocket and the MCP port, with fake_cli.py as the AI."""
+import asyncio
+import contextlib
+import json
+import os
+import signal
+import socket
+import sqlite3
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import httpx2
+import pytest
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+import ftccad_server.app as app_module
+from fake_cli import PLATE, fake_adapters
+from ftccad_server.app import create_app, serve
+from ftccad_server.config import ConfigError, Settings
+from ftccad_server.protocol import (
+    ErrorMsg, JobProposal, JobStart, JobStop, ToolCall, dump, parse_server,
+)
+from ftccad_server.store import Store
+from test_jobs import Launches, Messages, good, report_for, running
+
+SERVE_FAKE = str(Path(__file__).with_name("serve_fake.py"))
+
+
+def free_port(host="127.0.0.1") -> int:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family) as sock:
+        sock.bind((host, 0))
+        return sock.getsockname()[1]
+
+
+def listening() -> set:
+    """Every address this process listens on: its TCP sockets with an address but no other end."""
+    found = set()
+    for fd in os.listdir("/dev/fd"):
+        with contextlib.suppress(OSError), socket.socket(fileno=os.dup(int(fd))) as sock:
+            if sock.family in (socket.AF_INET, socket.AF_INET6):
+                try:
+                    sock.getpeername()
+                except OSError:
+                    found.add(sock.getsockname()[:2])
+    return found
+
+
+class App:
+    """What the app on one laptop does: a WebSocket that answers tool calls with `answer`."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.got = Messages()
+        self.answer = good
+        self.reading = asyncio.create_task(self._read())
+
+    async def _read(self):
+        with contextlib.suppress(ConnectionClosed):
+            async for text in self.ws:
+                message = parse_server(text)
+                self.got.append(message)
+                if isinstance(message, ToolCall) and (result := self.answer(message)) is not None:
+                    await self.send(result)
+
+    async def send(self, message):
+        await self.ws.send(message if isinstance(message, (str, bytes)) else dump(message))
+
+    async def error(self):
+        return (await self.got.until(lambda m: isinstance(m, ErrorMsg))).message
+
+    async def call(self):
+        return await self.got.until(lambda m: isinstance(m, ToolCall))
+
+    async def closed(self):
+        await self.reading
+        return self.ws.close_code
+
+
+class Server:
+    def __init__(self, settings, app, launches, adapters):
+        self.settings, self.app, self.launches, self.adapters = settings, app, launches, adapters
+        self.store = app.state.store
+        self.host = f"[{settings.public_host}]" if ":" in settings.public_host else settings.public_host
+        self.keys = {}
+        self.add_laptop("desk")
+        self.project = self.store.create_project("claw", "subsystem")
+
+    def add_laptop(self, name):
+        self.keys[name] = self.store.add_laptop(name)
+        return name
+
+    def laptop_id(self, name="desk"):
+        return self.store.laptop_for_key(self.keys[name])
+
+    def mode(self, mode):
+        for adapter in self.adapters.values():
+            adapter.mode = mode
+
+    def http(self, laptop="desk", key=None):
+        return httpx2.AsyncClient(base_url=f"http://{self.host}:{self.settings.public_port}",
+                                  headers={"Authorization": f"Bearer {key or self.keys[laptop]}"})
+
+    @contextlib.asynccontextmanager
+    async def ws(self, laptop="desk", **options):
+        async with connect(f"ws://{self.host}:{self.settings.public_port}/ws", max_size=None,
+                           additional_headers={"Authorization": f"Bearer {self.keys[laptop]}"}, **options) as ws:
+            app = App(ws)
+            yield app
+        await app.reading
+
+    def ask(self, message="make a plate", project=None, **changes):
+        return JobStart(**{"project_id": project or self.project, "base_version": 1, "message": message,
+                           "model": "opus", "effort": "high", **changes})
+
+
+async def job_of(app):
+    return (await app.got.until(lambda m: getattr(m, "state", None) == "queued")).job_id
+
+
+@contextlib.asynccontextmanager
+async def serving(tmp_path, host="127.0.0.1"):
+    settings = Settings(tmp_path / "data", host, free_port(host), free_port())
+    adapters, launches = fake_adapters("plate", settings.mcp_port), Launches()
+    app = create_app(settings, adapters, launches)
+    stop = asyncio.Event()
+    task = asyncio.create_task(serve(app, settings, stop))
+    await asyncio.sleep(0)   # its ports are open now; a request waits until they are served
+    try:
+        yield Server(settings, app, launches, adapters)
+    finally:
+        stop.set()
+        await task
+        assert not any(running(process) for process in launches)
+
+
+@pytest.fixture
+async def server(tmp_path):
+    async with serving(tmp_path) as server:
+        yield server
+
+
+# ---- keys ----
+
+ROUTES = {
+    ("GET", "/health"), ("GET", "/models"), ("GET", "/projects"), ("POST", "/projects"),
+    ("GET", "/projects/{project_id}"), ("POST", "/projects/{project_id}/versions"), ("WS", "/ws"),
+}
+
+
+async def test_every_route_refuses_missing_or_wrong_key(server):
+    routes = {(method, route.path) for route in server.app.routes
+              for method in (getattr(route, "methods", None) or {"WS"})}
+    assert routes == ROUTES   # a new route must be covered here too
+    gone = server.add_laptop("gone")
+    server.store.remove_laptop(gone)
+    key = server.keys["desk"]
+    wrong = [{}, {"Authorization": "Bearer nope"}, {"Authorization": "Bearer"}, {"Authorization": key},
+             {"Authorization": f"Basic {key}"}, {"Authorization": f"Bearer {server.keys[gone]}"},
+             {"Authorization": "Bearer ü".encode("latin-1")}]
+    other = {("GET", path) for path in ("/", "/nope", "/docs", "/redoc", "/openapi.json")}
+    async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{server.settings.public_port}") as client:
+        for method, path in (routes | other) - {("WS", "/ws")}:
+            for headers in wrong:
+                answer = await client.request(method, path.format(project_id=server.project), headers=headers)
+                assert answer.status_code == 401, (method, path, headers)
+                assert answer.json() == {"error": "This laptop's key is not valid."}
+        huge = await client.post("/projects", content=b"x" * 3_000_000)   # not even read
+        assert huge.status_code == 401
+        assert (await client.get(f"/health?key={key}")).status_code == 401
+    for headers in wrong[:-1]:
+        with pytest.raises(InvalidStatus) as refused:   # an HTTP answer: it was never a WebSocket
+            await connect(f"ws://127.0.0.1:{server.settings.public_port}/ws", additional_headers=headers)
+        assert refused.value.response.status_code == 401
+
+
+# ---- the HTTP routes ----
+
+async def test_health_models_and_no_docs(server):
+    async with server.http() as http:
+        assert (await http.get("/health")).json() == {"ok": True}
+        models = (await http.get("/models")).json()
+        assert len(models) == 8
+        assert models[0] == {"cli": "claude", "id": "fable", "label": "Claude Fable 5.2"}
+        for path in ("/docs", "/redoc", "/openapi.json", "/nope"):
+            answer = await http.get(path)
+            assert (answer.status_code, answer.json()) == (404, {"error": "There is nothing at this address."})
+        answer = await http.delete("/projects")
+        assert (answer.status_code, answer.json()) == (405, {"error": "This address can't do that."})
+
+
+async def test_projects_can_be_made_listed_and_read(server):
+    async with server.http() as http:
+        made = (await http.post("/projects", json={"name": " Greifer 🤖 ", "kind": "robot"})).json()
+        start = made["version"].pop("source")
+        assert "def build(s):" in start
+        created = made["version"].pop("created_at")
+        assert made == {"id": made["id"], "name": "Greifer 🤖", "kind": "robot", "latest": 1, "version": {"n": 1}}
+        assert (await http.get("/projects")).json() == [
+            {"id": server.project, "name": "claw", "kind": "subsystem", "latest": 1},
+            {"id": made["id"], "name": "Greifer 🤖", "kind": "robot", "latest": 1}]
+        kept = await http.post(f"/projects/{made['id']}/versions",
+                               json={"base_version": 1, "source": PLATE, "job_id": None})
+        assert (kept.status_code, kept.json()) == (200, {"n": 2})
+        newest = (await http.get(f"/projects/{made['id']}")).json()
+        assert newest["latest"] == 2 and newest["version"]["n"] == 2 and newest["version"]["source"] == PLATE
+        first = (await http.get(f"/projects/{made['id']}?version=1")).json()
+        assert first["latest"] == 2
+        assert first["version"] == {"n": 1, "source": start, "created_at": created}
+
+
+@pytest.mark.parametrize("path, status, error", [
+    ("/projects/nope", 404, "No such project."),
+    ("/projects/{id}?version=7", 404, "No such version."),
+    ("/projects/{id}?version=x", 400, "The request is not valid: version."),
+    ("/projects/{id}?version=0", 400, "The request is not valid: version."),
+    ("/projects/{id}?version=99999999999999999999999", 400, "The request is not valid: version."),
+])
+async def test_reading_what_is_not_there(server, path, status, error):
+    async with server.http() as http:
+        answer = await http.get(path.format(id=server.project))
+        assert (answer.status_code, answer.json()) == (status, {"error": error})
+
+
+@pytest.mark.parametrize("body, error", [
+    (b'{"name": "a", ', "That is not valid JSON."),
+    (b"", "The request is not valid."),
+    (b'{"name": "a"}', "The request is not valid: kind."),
+    (b'{"name": "a", "kind": "house"}', "The request is not valid: kind."),
+    (b'{"name": 5, "kind": "robot"}', "The request is not valid: name."),
+    (b'{"name": "  ", "kind": "robot"}', "The project needs a name."),
+])
+async def test_a_project_that_makes_no_sense_is_refused(server, body, error):
+    async with server.http() as http:
+        answer = await http.post("/projects", content=body, headers={"Content-Type": "application/json"})
+        assert (answer.status_code, answer.json()) == (400, {"error": error})
+        assert len((await http.get("/projects")).json()) == 1
+
+
+async def test_half_an_emoji_in_a_name_is_cleaned(server):
+    async with server.http() as http:
+        answer = await http.post("/projects", content=b'{"name": "a\\ud83d", "kind": "robot"}',
+                                 headers={"Content-Type": "application/json"})
+        assert answer.json()["name"] == "a�"
+
+
+async def test_keeping_on_an_old_base_is_a_conflict(server):
+    async with server.http() as http:
+        url = f"/projects/{server.project}/versions"
+        assert (await http.post(url, json={"base_version": 1, "source": PLATE})).json() == {"n": 2}
+        for base in (1, 3):
+            answer = await http.post(url, json={"base_version": base, "source": "other", "job_id": None})
+            assert answer.status_code == 409
+            assert answer.json() == {"error": "The project is already at version 2.", "latest": 2}
+        answer = await http.post(f"/projects/{uuid.uuid4()}/versions", json={"base_version": 1, "source": "x"})
+        assert (answer.status_code, answer.json()) == (404, {"error": "No such project."})
+    assert server.store.get_version(server.project)["source"] == PLATE
+
+
+async def test_a_kept_version_names_only_a_job_of_this_project_and_laptop(server):
+    other_laptop, other_project = server.add_laptop("other"), server.store.create_project("arm", "subsystem")
+    mine, elsewhere, theirs = (str(uuid.uuid4()) for _ in range(3))
+    server.store.add_job(mine, server.project, server.laptop_id())
+    server.store.add_job(elsewhere, other_project, server.laptop_id())
+    server.store.add_job(theirs, server.project, server.laptop_id(other_laptop))
+    async with server.http() as http:
+        url = f"/projects/{server.project}/versions"
+        for job in (elsewhere, theirs, str(uuid.uuid4()), "nonsense"):
+            answer = await http.post(url, json={"base_version": 1, "source": PLATE, "job_id": job})
+            assert (answer.status_code, answer.json()) == (
+                400, {"error": "That job is not from this project and laptop."})
+        assert (await http.post(url, json={"base_version": 1, "source": PLATE, "job_id": mine})).json() == {"n": 2}
+    kept = server.store.get_version(server.project)
+    assert (kept["job_id"], kept["laptop_id"]) == (mine, server.laptop_id())
+
+
+async def test_too_much_data_is_refused(server):
+    url = f"/projects/{server.project}/versions"
+
+    async def in_pieces():
+        for _ in range(30):
+            yield b" " * 100_000
+
+    async with server.http() as http:
+        answer = await http.post(url, json={"base_version": 1, "source": "x" * 200_001})
+        assert (answer.status_code, answer.json()) == (
+            400, {"error": "The design is too long. Use at most 200,000 characters."})
+        for content in (b" " * 2_100_000, in_pieces()):   # with and without a length in the header
+            answer = await http.post(url, content=content, headers={"Content-Type": "application/json"})
+            assert (answer.status_code, answer.json()) == (413, {"error": "That is too much data for one request."})
+        # Each of these characters is sent as 6 bytes, which still fits.
+        answer = await http.post(url, content=json.dumps({"base_version": 1, "source": "ü" * 200_000}),
+                                 headers={"Content-Type": "application/json"})
+        assert answer.json() == {"n": 2}
+
+
+async def test_an_error_in_the_server_is_a_plain_sentence(server, monkeypatch):
+    def broken(*_):
+        raise sqlite3.OperationalError("secret detail")
+
+    monkeypatch.setattr(server.store, "list_projects", broken)
+    async with server.http() as http:
+        answer = await http.get("/projects")
+        assert (answer.status_code, answer.json()) == (500, {"error": "Something went wrong on the server."})
+        assert (await http.get("/health")).status_code == 200
+
+
+# ---- the WebSocket ----
+
+async def test_a_job_from_message_to_kept_version(server):
+    async with server.ws() as desk, server.http() as http:
+        await desk.send(server.ask())
+        job = await job_of(desk)
+        assert (await desk.got.end(job)).state == "done"
+        assert desk.got.states(job) == ["queued", "running", "done"]
+        assert desk.got.text(job).startswith("I'll make the plate.")
+        [proposal] = desk.got.proposals(job)
+        assert proposal == JobProposal(job_id=job, project_id=server.project, base_version=1, source=PLATE,
+                                       report=report_for(PLATE))
+        async with server.ws() as again:   # until it is kept, a returning laptop sees the offer again
+            await again.got.until(lambda m: m == proposal)
+        kept = await http.post(f"/projects/{server.project}/versions",
+                               json={"base_version": 1, "source": proposal.source, "job_id": job})
+        assert kept.json() == {"n": 2}
+    async with server.ws() as again:
+        await again.send(JobStop(job_id=job))
+        assert await again.error() == "That job is not running."
+        assert len(again.got) == 1   # nothing was sent again
+
+
+async def test_a_bad_message_gets_an_error_and_the_connection_stays(server):
+    async with server.ws() as desk:
+        for bad, error in [("{nope", "That is not valid JSON."), ('{"type": "job.explode"}', "Bad message."),
+                           ('{"type": "job.stop", "job_id": "x"}', "Bad message: job_id."),
+                           (b"\x00\x01", "Bad message."),
+                           (json.dumps({"type": "x" * 17_000_000}), "Bad message."),
+                           (server.ask(project=str(uuid.uuid4())), "No such project."),
+                           (server.ask(" "), "Write a message first.")]:
+            desk.got.clear()
+            await desk.send(bad)
+            assert await desk.error() == error
+        await desk.send(server.ask())
+        assert (await desk.got.end(await job_of(desk))).state == "done"
+
+
+async def test_an_error_in_the_server_keeps_the_connection(server, monkeypatch):
+    def broken(*_):
+        raise sqlite3.OperationalError("secret detail")
+
+    async with server.ws() as desk:
+        monkeypatch.setattr(server.store, "get_version", broken)
+        await desk.send(server.ask())
+        assert await desk.error() == "Something went wrong on the server."
+        monkeypatch.undo()
+        await desk.send(server.ask())
+        assert (await desk.got.end(await job_of(desk))).state == "done"
+
+
+async def test_a_message_over_32_mb_closes_the_connection(server):
+    async with server.ws() as desk:
+        with contextlib.suppress(ConnectionClosed):
+            await desk.send("x" * (32 * 2**20 + 1))
+        assert await desk.closed() == 1009
+
+
+async def test_a_project_takes_one_job_at_a_time(server):
+    server.mode("hang")
+    async with server.ws() as desk:
+        await desk.send(server.ask())
+        await job_of(desk)
+        await desk.send(server.ask())
+        assert await desk.error() == "This project already has a job running."
+
+
+async def test_laptop_cannot_stop_another_laptops_job(server):
+    server.mode("hang")
+    server.add_laptop("other")
+    async with server.ws() as desk, server.ws("other") as other:
+        await desk.send(server.ask())
+        job = await job_of(desk)
+        await desk.got.said(job, "Programs:")
+        await other.send(JobStop(job_id=job))
+        assert await other.error() == "That job is not running."
+        assert running(server.launches[0])
+        await desk.send(JobStop(job_id=job))
+        assert (await desk.got.end(job)).state == "stopped"
+        assert not running(server.launches[0])
+
+
+async def test_a_laptop_that_drops_out_and_returns_finishes_its_job(server):
+    async with server.ws() as desk:
+        desk.answer = lambda call: None
+        await desk.send(server.ask())
+        job = await job_of(desk)
+        call = await desk.call()
+        desk.ws.transport.abort()   # the Wi-Fi is gone
+        await desk.closed()
+    async with server.ws() as back:
+        assert (await back.got.end(job)).state == "done"
+        assert await back.call() == call
+        assert len(back.got.proposals(job)) == 1
+        assert back.got.text(job).startswith("I'll make the plate.\n\nThe plate is")
+    assert len(server.launches) == 1
+
+
+async def test_a_second_connection_replaces_the_first(server):
+    async with server.ws() as first:
+        first.answer = lambda call: None
+        await first.send(server.ask())
+        job = await job_of(first)
+        await first.call()
+        async with server.ws() as second:
+            await first.closed()
+            assert (await second.got.end(job)).state == "done"
+
+
+async def test_a_half_open_connection_is_noticed(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "PING_S", 0.2)
+    async with serving(tmp_path) as server, server.ws() as desk:
+        desk.answer = lambda call: None
+        await desk.send(server.ask())
+        job = await job_of(desk)
+        await desk.call()
+        desk.ws.transport.pause_reading()   # it answers no pings, but nothing closes the connection
+        hub = server.app.state.hub
+        await hub._laptop(server.laptop_id()).connection._gone.wait()
+        desk.ws.transport.abort()
+        async with server.ws() as back:
+            assert (await back.got.end(job)).state == "done"
+
+
+def test_pings_and_message_limit_of_the_real_server():
+    assert (app_module.PING_S, app_module.MAX_WS_MESSAGE, app_module.KEY_CHECK_S) == (20, 32 * 2**20, 30)
+
+
+async def test_a_removed_laptop_is_disconnected_and_its_job_stopped_without_a_message(server, monkeypatch):
+    monkeypatch.setattr(app_module, "KEY_CHECK_S", 0.1)
+    server.mode("hang")
+    async with server.ws() as desk:
+        await desk.send(server.ask())
+        job = await job_of(desk)
+        await desk.got.said(job, "Programs:")
+        Store(server.settings.db_path).remove_laptop("desk")   # like the command in another process
+        assert await desk.closed() == 1008
+    await server.launches[0].wait()
+    with pytest.raises(InvalidStatus):
+        async with server.ws():
+            pass
+
+
+async def test_a_removed_laptops_next_message_is_not_obeyed(server):
+    server.add_laptop("other")
+    async with server.ws() as desk:
+        await desk.send("{nope")
+        await desk.error()            # it is connected
+        server.store.remove_laptop("desk")
+        await desk.send(server.ask())
+        assert await desk.closed() == 1008
+        assert server.launches == []
+        assert len(desk.got) == 1
+
+
+# ---- the two listeners ----
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+async def test_mcp_port_is_loopback_only(tmp_path, host):
+    """::1 stands for the Tailscale address: the MCP port must not follow the public one."""
+    async with serving(tmp_path, host) as server:
+        async with server.http() as http:
+            assert (await http.get("/health")).json() == {"ok": True}
+        assert listening() == {(host, server.settings.public_port), ("127.0.0.1", server.settings.mcp_port)}
+        async with httpx2.AsyncClient() as client:
+            answer = await client.post(f"http://127.0.0.1:{server.settings.mcp_port}/mcp",
+                                       headers={"Authorization": f"Bearer {server.keys['desk']}"})
+            assert answer.status_code == 401   # a laptop's key is not a job's token
+
+
+@pytest.mark.parametrize("taken", ["public_port", "mcp_port"])
+async def test_if_one_port_is_taken_neither_stays_open(tmp_path, taken):
+    settings = Settings(tmp_path / "data", "127.0.0.1", free_port(), free_port())
+    ports = {"public_port": settings.public_port, "mcp_port": settings.mcp_port}
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", ports.pop(taken)))
+        busy.listen()
+        with pytest.raises(ConfigError, match=f"^Could not open port {getattr(settings, taken)} on 127.0.0.1: "):
+            await serve(create_app(settings, {}, Launches()), settings, asyncio.Event())
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", ports.popitem()[1]))
+
+
+class Command:
+    """`serve_fake.py` as a program of its own, for signals and logs."""
+
+    def __init__(self, tmp_path):
+        self.settings = Settings(tmp_path / "data", "127.0.0.1", free_port(), free_port())
+        self.env = {**os.environ, "FTCCAD_DATA_DIR": str(tmp_path / "data"),
+                    "FTCCAD_PUBLIC_PORT": str(self.settings.public_port),
+                    "FTCCAD_MCP_PORT": str(self.settings.mcp_port)}
+        self.store = Store(self.settings.db_path)
+        self.key = self.store.add_laptop("desk")
+        self.project = self.store.create_project("claw", "subsystem")
+
+    @contextlib.asynccontextmanager
+    async def run(self, mode):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, SERVE_FAKE, mode, env=self.env, stderr=asyncio.subprocess.PIPE)
+        try:
+            log = await process.stderr.readuntil(b"The server is running")
+            process.log = asyncio.create_task(process.stderr.read())
+            yield process
+        finally:
+            if process.returncode is None:
+                process.terminate()
+            await process.wait()
+        self.log = (log + await process.log).decode()
+
+    @contextlib.asynccontextmanager
+    async def ws(self):
+        async with connect(f"ws://127.0.0.1:{self.settings.public_port}/ws",
+                           additional_headers={"Authorization": f"Bearer {self.key}"}) as ws:
+            yield App(ws)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+async def test_a_signal_stops_the_programs_then_the_server_and_the_next_start_tells_the_laptop(tmp_path, sig):
+    command = Command(tmp_path)
+    async with command.run("hang") as process, command.ws() as desk:
+        await desk.send(JobStart(project_id=command.project, base_version=1, message="my secret wish",
+                                 model="opus", effort="high"))
+        job = await job_of(desk)
+        pids = [int(p) for p in (await desk.got.said(job, "Programs:")).split()[-2:]]
+        began = time.monotonic()
+        process.send_signal(sig)
+        assert await process.wait() == 0
+        assert time.monotonic() - began < 10
+        assert await desk.closed() == 1012   # "the server is restarting"
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+        assert desk.got.states(job) == ["queued", "running"]
+    assert f"job {job}: running" in command.log
+    for secret in (command.key, "secret wish", "build123d", "Working.", "Traceback"):
+        assert secret not in command.log
+    with sqlite3.connect(command.store.path) as db:
+        assert db.execute("SELECT source FROM drafts WHERE job_id=?", (job,)).fetchone() == (PLATE,)
+    db.close()
+    async with command.run("plate"), command.ws() as desk:
+        end = await desk.got.end(job)
+        assert (end.state, end.reason) == ("failed", "The server was restarted.")

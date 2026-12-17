@@ -1,8 +1,11 @@
+import logging
+import socket
+import sys
 from pathlib import Path
 
 import pytest
 
-from ftccad_server.admin import main
+from ftccad_server.admin import LogFormat, main
 from ftccad_server.store import Store
 
 
@@ -91,3 +94,32 @@ def test_a_locked_database_is_not_called_a_folder_problem(env, tmp_path, capsys,
     monkeypatch.setattr(admin.Store, "add_laptop", locked)
     code, out, err = run(["add-laptop", "other"], env, capsys)
     assert code == 1 and "locked" in err and "folder" not in err and "Traceback" not in err
+
+
+def test_serve_needs_the_public_address(env, capsys):
+    code, out, err = run(["serve"], env, capsys)
+    assert code == 1 and "FTCCAD_PUBLIC_HOST" in err and "Traceback" not in err
+
+
+def test_serve_with_a_taken_port_is_a_plain_message(env, capsys):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = str(taken.getsockname()[1])
+        code, out, err = run(["serve"], {**env, "FTCCAD_PUBLIC_HOST": "127.0.0.1", "FTCCAD_PUBLIC_PORT": port},
+                             capsys)
+    assert code == 1 and err.startswith(f"Could not open port {port} on 127.0.0.1: ")
+    assert len(err.splitlines()) == 1
+
+
+def test_logged_errors_name_the_place_but_not_the_text():
+    def broken():
+        raise ExceptionGroup("secret group", [ValueError("secret one"), KeyError("secret two")])
+
+    try:
+        broken()
+    except ExceptionGroup:
+        text = LogFormat("%(message)s").format(logging.LogRecord("x", 40, "f", 1, "It broke", None, sys.exc_info()))
+    assert "secret" not in text
+    assert text.startswith("It broke\nExceptionGroup at ") and "ValueError" in text and "KeyError" in text
+    assert "test_admin.py:" in text

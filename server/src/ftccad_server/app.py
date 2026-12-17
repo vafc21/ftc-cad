@@ -1,0 +1,281 @@
+"""The server's API for the app: HTTP routes and the WebSocket, and the two ports it runs on.
+
+Every request needs a laptop's key. The public port is for the laptops; the MCP port is only for
+the AI programs on this computer.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import socket
+from collections.abc import Mapping
+from dataclasses import asdict
+from typing import Annotated
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from .adapters import Adapter
+from .config import ConfigError, Settings
+from .hub import Hub
+from .jobs import BROKEN, Jobs, Refused
+from .launch import Launcher
+from .protocol import (
+    BadMessage, ErrorMsg, JobStart, JobStop, ServerMessage, Text, ToolResult, dump, parse_client,
+)
+from .store import NotFound, Store, VersionConflict
+from .tools import MAX_SOURCE, ToolServer
+
+log = logging.getLogger(__name__)
+
+MAX_BODY = 2_000_000             # bytes in an HTTP request
+MAX_WS_MESSAGE = 32 * 2**20      # bytes; four pictures fit easily
+PING_S = 20                      # between pings, and how long an answer may take
+KEY_CHECK_S = 30                 # how soon a removed laptop is noticed if it says nothing
+SHUTDOWN_S = 3                   # for open requests to finish when the server stops
+
+PLAIN = {404: "There is nothing at this address.", 405: "This address can't do that."}
+
+
+def _error(status: int, text: str, **more) -> JSONResponse:
+    return JSONResponse({"error": text, **more}, status)
+
+
+class _Gate:
+    """In front of every route: without a valid key there is no answer, not even a 404. It also
+    stops a request that sends too much."""
+
+    def __init__(self, app: ASGIApp, store: Store):
+        self._app, self._store = app, store
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self._app(scope, receive, send)
+            return
+        header = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
+        scheme, _, key = header.partition(" ")
+        laptop_id = self._store.laptop_for_key(key) if scheme.lower() == "bearer" else None
+        if laptop_id is None:   # for a WebSocket this is an HTTP answer too: it never opens
+            await _error(401, "This laptop's key is not valid.")(scope, receive, send)
+            return
+        scope.setdefault("state", {}).update(laptop_id=laptop_id, key=key)
+        await self._app(scope, _limited(receive) if scope["type"] == "http" else receive, send)
+
+
+def _limited(receive: Receive) -> Receive:
+    left = MAX_BODY
+
+    async def limited() -> Message:
+        nonlocal left
+        message = await receive()
+        left -= len(message.get("body", b""))
+        if left < 0:
+            raise HTTPException(413, "That is too much data for one request.")
+        return message
+
+    return limited
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+
+class NewProject(_Body):
+    name: Text
+    kind: Annotated[str, Field(pattern="^(subsystem|robot)$")]
+
+
+class NewVersion(_Body):
+    base_version: int = Field(ge=1)
+    source: Text
+    job_id: Text | None = None
+
+
+def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher) -> FastAPI:
+    """The public app. `serve` runs it together with the MCP app in `app.state.tools`."""
+    store = Store(settings.db_path)
+    hub = Hub(settings.laptop_wait_s)
+    tools = ToolServer(hub)
+    jobs = Jobs(store, hub, tools, adapters, launch,
+                max_jobs=settings.max_jobs, laptop_wait_s=settings.laptop_wait_s)
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.store, app.state.hub, app.state.tools, app.state.jobs = store, hub, tools, jobs
+    app.add_middleware(_Gate, store=store)
+    _add_error_answers(app)
+    _add_routes(app, store, hub, jobs)
+    return app
+
+
+def _add_error_answers(app: FastAPI) -> None:
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, error: StarletteHTTPException) -> JSONResponse:
+        return _error(error.status_code, PLAIN.get(error.status_code, error.detail))
+
+    @app.exception_handler(RequestValidationError)
+    async def not_valid(request: Request, error: RequestValidationError) -> JSONResponse:
+        first = error.errors()[0]
+        if first["type"] == "json_invalid":
+            return _error(400, "That is not valid JSON.")
+        where = ".".join(str(part) for part in first["loc"][1:])   # [0] is "body" or "query"
+        return _error(400, f"The request is not valid: {where}." if where else "The request is not valid.")
+
+    @app.exception_handler(NotFound)
+    async def not_found(request: Request, error: NotFound) -> JSONResponse:
+        return _error(404, str(error))
+
+    @app.exception_handler(Exception)
+    async def broken(request: Request, error: Exception) -> JSONResponse:
+        return _error(500, BROKEN)   # uvicorn logs it
+
+
+def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs) -> None:
+    def project_with(project_id: str, n: int | None = None) -> dict:
+        version = store.get_version(project_id, n)
+        project = next(p for p in store.list_projects() if p["id"] == project_id)
+        return {**project, "version": {name: version[name] for name in ("n", "source", "created_at")}}
+
+    @app.get("/health")
+    async def health():
+        return {"ok": True}
+
+    @app.get("/models")
+    async def models():
+        return [asdict(model) for model in jobs.models]
+
+    @app.get("/projects")
+    async def projects():
+        return store.list_projects()
+
+    @app.post("/projects")
+    async def new_project(body: NewProject):
+        try:
+            return project_with(store.create_project(body.name, body.kind))
+        except ValueError as error:   # a blank name
+            raise HTTPException(400, str(error)) from None
+
+    @app.get("/projects/{project_id}")
+    async def project(project_id: str, version: Annotated[int | None, Query(ge=1, lt=2**63)] = None):
+        return project_with(project_id, version)
+
+    @app.post("/projects/{project_id}/versions")
+    async def keep_version(project_id: str, body: NewVersion, request: Request):
+        laptop_id = request.state.laptop_id
+        if len(body.source) > MAX_SOURCE:
+            raise HTTPException(400, f"The design is too long. Use at most {MAX_SOURCE:,} characters.")
+        if body.job_id is not None:
+            job = store.get_job(body.job_id)
+            if job is None or (job["project_id"], job["laptop_id"]) != (project_id, laptop_id):
+                raise HTTPException(400, "That job is not from this project and laptop.")
+        try:
+            n = store.keep_version(project_id, body.base_version, body.source, laptop_id, body.job_id)
+        except VersionConflict as conflict:
+            return _error(409, str(conflict), latest=conflict.latest)
+        if body.job_id is not None:
+            hub.forget(laptop_id, body.job_id)   # or the laptop would be offered it again
+        return {"n": n}
+
+    @app.websocket("/ws")
+    async def ws(websocket: WebSocket):
+        laptop_id = websocket.state.laptop_id
+
+        async def send(message: ServerMessage) -> None:
+            await websocket.send_text(dump(message))
+
+        await websocket.accept()
+        connection = await hub.connect(laptop_id, send, websocket.close)
+        try:
+            await listen(websocket, laptop_id)
+        finally:
+            await hub.disconnect(connection)
+
+    async def listen(websocket: WebSocket, laptop_id: str) -> None:
+        """Obeys the laptop's messages until it disconnects or is removed."""
+        while True:
+            try:
+                async with asyncio.timeout(KEY_CHECK_S):
+                    event = await websocket.receive()
+            except TimeoutError:
+                event = None
+            if event is not None and event["type"] == "websocket.disconnect":
+                return
+            if store.laptop_for_key(websocket.state.key) is None:
+                log.info("laptop %s was removed", laptop_id)
+                jobs.stop_laptop(laptop_id)
+                await websocket.close(1008)
+                return
+            if event is not None:
+                error = await obey(laptop_id, event.get("text"))
+                if error is not None:
+                    await hub.send(laptop_id, ErrorMsg(message=error))
+
+    async def obey(laptop_id: str, text: str | None) -> str | None:
+        """Does what a message asks. Returns what to tell the laptop if that did not work."""
+        try:
+            match parse_client(text) if text is not None else None:
+                case JobStart() as start:
+                    await jobs.start(laptop_id, start)
+                case JobStop(job_id=job_id):
+                    if not await jobs.stop(laptop_id, job_id):
+                        return "That job is not running."
+                case ToolResult() as result:
+                    hub.resolve(laptop_id, result)   # too late is normal, after a stop for example
+                case None:
+                    return "Bad message."   # bytes
+        except (BadMessage, Refused) as error:
+            return str(error)
+        except Exception:
+            log.exception("a message from laptop %s could not be handled", laptop_id)
+            return BROKEN
+        return None
+
+
+# ---- the two ports ----
+
+class _Listener(uvicorn.Server):
+    @contextlib.contextmanager
+    def capture_signals(self):
+        yield   # two listeners would fight over the signals; `serve` has its own way to stop
+
+
+def _open(host: str, port: int) -> socket.socket:
+    """Open from here on: whoever connects waits until the listener is ready."""
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.listen(100)
+    except OSError as error:
+        sock.close()
+        raise ConfigError(f"Could not open port {port} on {host}: {error.strerror}.") from None
+    return sock
+
+
+async def serve(app: FastAPI, settings: Settings, stop: asyncio.Event) -> None:
+    """Runs the public app and the MCP app until `stop` is set. Raises ConfigError if a port is taken."""
+    public_socket = _open(settings.public_host, settings.public_port)
+    try:
+        mcp_socket = _open("127.0.0.1", settings.mcp_port)
+    except ConfigError:
+        public_socket.close()
+        raise
+    common = {"log_config": None, "access_log": False, "timeout_graceful_shutdown": SHUTDOWN_S}
+    public = _Listener(uvicorn.Config(app, lifespan="off", ws_max_size=MAX_WS_MESSAGE,
+                                      ws_ping_interval=PING_S, ws_ping_timeout=PING_S, **common))
+    mcp = _Listener(uvicorn.Config(app.state.tools.asgi_app(), lifespan="on", **common))
+    await app.state.jobs.recover()
+    running = [asyncio.create_task(public.serve([public_socket])), asyncio.create_task(mcp.serve([mcp_socket]))]
+    log.info("The server is running on %s, port %d.", settings.public_host, settings.public_port)
+    stopped = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait([stopped, *running], return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stopped.cancel()
+        await app.state.jobs.close()   # first: an AI program keeps a connection to the MCP port open
+        public.should_exit = mcp.should_exit = True
+        await asyncio.gather(*running)

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "ftccad-server"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = ["pydantic>=2.7,<3", "mcp==2.3.0"]
+dependencies = ["pydantic>=2.7,<3", "mcp==2.3.0", "fastapi>=0.168,<1", "uvicorn>=0.58,<1", "websockets>=17,<18"]
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio>=0.24", "pytest-timeout>=2.3"]
