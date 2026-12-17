@@ -51,6 +51,8 @@ afterEach(() => {
 
 const keep = page.getByRole("button", { name: "Keep" });
 const undo = page.getByRole("button", { name: "Undo" });
+const getLatest = page.getByRole("button", { name: "Get latest" });
+const exportButton = page.getByRole("button", { name: "Export STEP" });
 const projectButton = page.getByRole("heading", { level: 1 }).getByRole("button");
 const menu = page.getByRole("dialog", { name: "Projects" });
 
@@ -123,9 +125,14 @@ test("a 409 on Keep tells of the other laptop and keeps the proposal open", asyn
   await expect.element(size("claw new")).toBeVisible();
   await expect.element(keep).toBeEnabled();
   await expect.element(projectButton).toHaveTextContent("Claw version 1, changed"); // what the view shows
-  await expect.element(page.getByText("Undo shows version 2 from the other laptop.")).toBeVisible();
+  expect(getLatest.query()).toBeNull(); // first the change
   await undo.click();
+  await expect.element(size("claw 1")).toBeVisible();
+  await expect.element(page.getByText("Version 2 is available.")).toBeVisible();
+  await expect.element(exportButton).toBeEnabled();
+  await getLatest.click();
   await expect.element(size("claw from elsewhere")).toBeVisible();
+  expect(getLatest.query()).toBeNull();
   await expect.element(projectButton).toHaveTextContent("Claw version 2");
 });
 
@@ -145,6 +152,18 @@ test("another project shows nothing of the first one", async () => {
   await menu.getByRole("button", { name: "Claw" }).click();
   await expect.element(page.getByText("I made it wider.")).toBeVisible();
   await expect.element(page.getByText(/claw trouble/)).toBeVisible();
+});
+
+test("a project whose design fails shows nothing of the project before it", async () => {
+  await opened();
+  runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }));
+  await projectButton.click();
+  await menu.getByRole("button", { name: "Arm" }).click();
+  const alert = page.getByRole("alert");
+  await expect.element(alert).toHaveTextContent("The hole is too big.");
+  await expect.element(alert).not.toHaveTextContent("You still see");
+  expect(size("claw 1").query()).toBeNull();
+  await expect.element(exportButton).toBeDisabled();
 });
 
 test("a new project opens with the start design", async () => {

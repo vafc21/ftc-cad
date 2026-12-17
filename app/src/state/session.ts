@@ -33,11 +33,18 @@ export interface Proposal {
   isUnsure?: boolean;
 }
 
+interface Version {
+  n: number;
+  source: string;
+}
+
 export interface SessionState {
   project: { id: string; name: string };
-  /** The newest kept version. `null` until it was looked up. */
+  /** The kept version that is open. `null` until the project was opened. */
   version: number | null;
   source: string | null;
+  /** A newer version, from another laptop. Only the user loads it. */
+  newer?: Version;
   /** Jobs before the newest one, oldest first. */
   earlier: Job[];
   job?: Job;
@@ -57,8 +64,12 @@ export type Sessions = Readonly<Record<string, SessionState>>;
 
 export type SessionEvent =
   | { type: "message"; message: JobStateMessage | JobText | JobProposal }
-  /** The newest version was looked up. */
-  | { type: "opened"; project: { id: string; name: string }; version: { n: number; source: string } }
+  /**
+   * The newest version was asked for. "opened": to show it. "lookedUp": while another version may be
+   * open, so a newer one is only offered.
+   */
+  | { type: "opened" | "lookedUp"; project: { id: string; name: string }; version: Version }
+  | { type: "gotLatest"; projectId: string }
   | { type: "typed"; projectId: string; text: string }
   | { type: "sent"; projectId: string }
   /** The server did not take the message that is on its way, or did not answer it. */
@@ -76,7 +87,7 @@ export const isFinal = (state: JobState) => state === "done" || state === "faile
 /** A message is on its way or a job has not ended yet. */
 export const isBusy = ({ job, isSending }: SessionState) => isSending || (!!job && !isFinal(job.state));
 
-/** The design on screen: the offered change, or else the newest version. */
+/** The design on screen: the offered change, or else the open version. */
 export const shownSource = ({ proposal, source }: SessionState) => proposal?.source ?? source;
 
 export function failureText(reason: string | undefined): string {
@@ -101,10 +112,14 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
       const owner = Object.values(sessions).find(({ job }) => job?.id === message.job_id);
       return owner ? change(owner.project.id, (s) => withText(s, message)) : sessions;
     }
-    case "opened": {
+    case "opened":
+    case "lookedUp": {
       const { id, name } = event.project;
-      return change(id, (s) => withVersion({ ...s, project: { id, name } }, event.version));
+      const next = event.type === "opened" ? withVersion : withOffer;
+      return change(id, (s) => next({ ...s, project: { id, name } }, event.version));
     }
+    case "gotLatest":
+      return change(event.projectId, (s) => (s.newer ? withVersion(s, s.newer) : s));
     case "typed":
       return change(event.projectId, (s) => ({ ...s, draft: event.text, notice: undefined }));
     case "sent":
@@ -193,12 +208,23 @@ function withText(session: SessionState, { text, reset }: JobText): SessionState
   return withJob(session, { text: reset ? text : job.text + text });
 }
 
-/** A slow answer never replaces a newer version. */
-function withVersion(session: SessionState, { n, source }: { n: number; source: string }): SessionState {
-  const { proposal, version } = session;
-  // Keep had worked, and only its answer got lost.
-  if (proposal && n > proposal.baseVersion && source === proposal.source) return kept(session, n);
-  return version !== null && n < version ? session : { ...session, version: n, source };
+/** Keep had worked, and only its answer got lost. */
+const wasKept = ({ proposal }: SessionState, { n, source }: Version) =>
+  !!proposal && n > proposal.baseVersion && source === proposal.source;
+
+/** Opens this version. A slow answer never replaces a newer one. */
+function withVersion(session: SessionState, version: Version): SessionState {
+  if (wasKept(session, version)) return kept(session, version.n);
+  const { n, source } = version;
+  if (session.version !== null && n < session.version) return session;
+  const { newer } = session;
+  return { ...session, version: n, source, newer: newer && newer.n > n ? newer : undefined };
+}
+
+/** Offers this version if it is newer than the open one. */
+function withOffer(session: SessionState, version: Version): SessionState {
+  if (session.version === null || wasKept(session, version)) return withVersion(session, version);
+  return version.n > (session.newer?.n ?? session.version) ? { ...session, newer: version } : session;
 }
 
 function kept(session: SessionState, n: number): SessionState {

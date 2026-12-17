@@ -197,8 +197,12 @@ test("a project that was open before opens without the server", async () => {
   await started();
   await workspace.open(ARM);
   server.isUp = false;
-  expect(await workspace.open(CLAW)).toBeNull();
+  expect(await workspace.open(CLAW)).toBeNull(); // the app does not know yet that the server is off
   expect(session().source).toBe("claw 1");
+  server.drop();
+  server.holdBack = new Promise(() => {}); // and nobody answers
+  void workspace.open(ARM);
+  expect(session().source).toBe("arm 2"); // at once
 });
 
 test("of two projects that are opened quickly, the last one counts", async () => {
@@ -235,12 +239,62 @@ test("if the answer to a new project gets lost, the list shows whether it was ma
   expect(workspace.getState().openId).toBe(CLAW);
 });
 
-test("after a reconnect a newer version from another laptop is shown", async () => {
+test("after a reconnect a newer version is offered, and only the button loads it", async () => {
   await started();
+  workspace.type("wider");
   server.projects[0].versions.push("claw 2");
   server.drop();
   await seconds(1);
-  expect(session()).toMatchObject({ version: 2, source: "claw 2" });
+  expect(session()).toMatchObject({ version: 1, source: "claw 1", newer: { n: 2 } });
+  expect(whyNotSend(workspace.getState())).toBe("Get the latest version first.");
+  workspace.send();
+  expect(server.received).toEqual([]);
+
+  server.isUp = false; // it is here already
+  server.drop();
+  workspace.getLatest();
+  expect(session()).toMatchObject({ version: 2, source: "claw 2", draft: "wider" });
+  expect(session().newer).toBeUndefined();
+  server.isUp = true;
+  await seconds(2);
+  workspace.send();
+  expect(server.receivedOf("job.start")).toMatchObject([{ base_version: 2 }]);
+});
+
+test("a project that is opened again loads its newest version at once", async () => {
+  await started();
+  await workspace.open(ARM);
+  server.projects[0].versions.push("claw 2");
+  const seen: unknown[] = [];
+  workspace.subscribe(() => {
+    if (workspace.getState().openId === CLAW) seen.push(session().source);
+  });
+  await workspace.open(CLAW);
+  expect(new Set(seen)).toEqual(new Set(["claw 2"])); // never the old one first
+  expect(session().newer).toBeUndefined();
+});
+
+test("a project with an open change or a running job keeps its version when it is opened again", async () => {
+  await started();
+  server.send(state("running"));
+  await workspace.open(ARM);
+  server.projects[0].versions.push("from the other laptop");
+  await workspace.open(CLAW);
+  await seconds(0);
+  expect(session()).toMatchObject({ version: 1, source: "claw 1", newer: { n: 2 } });
+  server.send(proposal("claw new"), state("done"));
+  await workspace.open(ARM);
+  await workspace.open(CLAW);
+  await seconds(0);
+  expect(session()).toMatchObject({ version: 1, proposal: { source: "claw new" }, newer: { n: 2 } });
+});
+
+test("picking the project that is open already only offers a newer version", async () => {
+  await started();
+  server.projects[0].versions.push("claw 2");
+  await workspace.open(CLAW);
+  await seconds(0);
+  expect(session()).toMatchObject({ version: 1, newer: { n: 2 } });
 });
 
 // ---- models ----
@@ -492,7 +546,7 @@ test("if the dismissal got lost, the server is told again when it sends the job 
   expect(server.receivedOf("job.dismiss")).toHaveLength(2);
 });
 
-test("a 409 keeps the change open, and Undo then shows the other laptop's version", async () => {
+test("a 409 keeps the change open, and after Undo the other laptop's version is offered", async () => {
   await proposed();
   server.projects[0].versions.push("from the other laptop");
   await workspace.keep();
@@ -502,9 +556,12 @@ test("a 409 keeps the change open, and Undo then shows the other laptop's versio
   await workspace.keep();
   expect(session().notice).toBe(CONFLICT);
   expect(server.projects[0].versions).toEqual(["claw 1", "from the other laptop"]);
+  expect(whyNotSend(workspace.getState())).toBe("Keep or undo the change first.");
   await workspace.undo();
-  expect(session()).toMatchObject({ version: 2, source: "from the other laptop" });
+  expect(session()).toMatchObject({ version: 1, source: "claw 1", newer: { n: 2 } });
   expect(session().notice).toBeUndefined();
+  workspace.getLatest();
+  expect(session()).toMatchObject({ version: 2, source: "from the other laptop" });
 });
 
 test("a Keep whose answer got lost counts as kept at the next try", async () => {

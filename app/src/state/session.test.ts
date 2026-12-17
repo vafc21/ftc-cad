@@ -18,9 +18,15 @@ const JOB_2 = "5a7c2d63-9b1f-4e3c-8d8b-4f6e2caf3b71";
 
 const report: Report = { sizes: {}, total_size: [60, 40, 6], parts: [], holes: [], poses: [], connections: 0 };
 
+const project = (id: string) => ({ id, name: id === A ? "Claw" : "Arm" });
 const opened = (projectId: string, n: number, source: string): SessionEvent => ({
   type: "opened",
-  project: { id: projectId, name: projectId === A ? "Claw" : "Arm" },
+  project: project(projectId),
+  version: { n, source },
+});
+const lookedUp = (n: number, source: string): SessionEvent => ({
+  type: "lookedUp",
+  project: project(A),
   version: { n, source },
 });
 const message = (message: ServerMessage): SessionEvent => ({ type: "message", message }) as SessionEvent;
@@ -137,6 +143,7 @@ test("what comes twice changes nothing", () => {
     expect(run([events[count - 1]], once)).toEqual(once);
   }
   const all = run([...sent, ...events]);
+  expect(run([state("running")], all)).toEqual(all); // an ended job does not start again
   // In the order of the server's messages after a reconnect.
   expect(run([state("done"), text("all of it", true), proposal()], all)).toEqual(all);
 });
@@ -177,12 +184,30 @@ test("the next job puts the one before into the past, and its messages don't cou
   expect(run([state("failed", { reason: "late" }), text("late"), proposal()], next)).toEqual(next);
 });
 
-test("a version from another laptop does not touch an open change, and Undo then shows it", () => {
-  const after = run([...proposed, opened(A, 2, "from the other laptop")]);
-  expect(after[A]).toMatchObject({ version: 2, proposal: { source: "new", baseVersion: 1 } });
+test("a newer version is offered, and only the user loads it", () => {
+  const after = run([opened(A, 1, "old"), lookedUp(2, "from the other laptop")]);
+  expect(after[A]).toMatchObject({ version: 1, source: "old", newer: { n: 2, source: "from the other laptop" } });
+  expect(shownSource(after[A])).toBe("old");
+  expect(run([lookedUp(1, "old")], after)).toEqual(after); // an older answer that came late
+  expect(run([lookedUp(3, "three")], after)[A].newer).toEqual({ n: 3, source: "three" });
+  const latest = run([{ type: "gotLatest", projectId: A }], after)[A];
+  expect(latest).toMatchObject({ version: 2, source: "from the other laptop" });
+  expect(latest.newer).toBeUndefined();
+  expect(run([opened(A, 2, "from the other laptop")], after)[A]).toEqual(latest); // opened again
+});
+
+test("looking up the version that is open offers nothing", () => {
+  expect(run([opened(A, 2, "two"), lookedUp(2, "two")])[A].newer).toBeUndefined();
+  expect(run([lookedUp(2, "two")])[A]).toMatchObject({ version: 2, source: "two" }); // nothing was open
+});
+
+test("a newer version does not touch an open change, and after Undo the version before stays", () => {
+  const after = run([...proposed, lookedUp(2, "from the other laptop")]);
+  expect(after[A]).toMatchObject({ version: 1, proposal: { source: "new", baseVersion: 1 } });
   expect(shownSource(after[A])).toBe("new");
   const session = run([{ type: "undone", projectId: A }], after)[A];
-  expect(shownSource(session)).toBe("from the other laptop");
+  expect(shownSource(session)).toBe("old");
+  expect(session.newer?.n).toBe(2);
 });
 
 test("if the newest version is the open change, it was kept and only the answer got lost", () => {
@@ -192,16 +217,21 @@ test("if the newest version is the open change, it was kept and only the answer 
     { type: "notKept", projectId: A, notice: "No answer.", isUnsure: true },
   ]);
   expect(keeping[A]).toMatchObject({ notice: "No answer.", proposal: { source: "new", isKeeping: false } });
-  const session = run([opened(A, 2, "new")], keeping)[A];
-  expect(session).toMatchObject({ version: 2, source: "new", job: { settled: "kept", keptAs: 2 } });
-  expect(session.proposal).toBeUndefined();
-  expect(session.notice).toBeUndefined();
+  for (const answer of [opened(A, 2, "new"), lookedUp(2, "new")]) {
+    const session = run([answer], keeping)[A];
+    expect(session).toMatchObject({ version: 2, source: "new", job: { settled: "kept", keptAs: 2 } });
+    expect(session.proposal).toBeUndefined();
+    expect(session.newer).toBeUndefined();
+    expect(session.notice).toBeUndefined();
+  }
 });
 
 test("an older answer never replaces a newer version", () => {
   expect(run([opened(A, 3, "three"), opened(A, 2, "two")])[A]).toMatchObject({ version: 3, source: "three" });
   const kept = run([...proposed, opened(A, 5, "five"), { type: "kept", projectId: A, n: 2 }])[A];
   expect(kept).toMatchObject({ version: 5, source: "five" });
+  const offered = run([...proposed, lookedUp(5, "five"), { type: "kept", projectId: A, n: 2 }])[A];
+  expect(offered).toMatchObject({ version: 2, source: "new", newer: { n: 5 } });
 });
 
 test("a message stays in the box until the server has taken it", () => {

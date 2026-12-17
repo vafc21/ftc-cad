@@ -72,6 +72,7 @@ export function whyNotSend(state: WorkspaceState): string | null {
     return "Your message in another project is still on its way.";
   }
   if (session.proposal) return "Keep or undo the change first.";
+  if (session.newer) return "Get the latest version first."; // Keep would be refused
   if (state.models.length === 0) return "The list of models has not arrived yet.";
   if (state.model === null) return "Pick a model.";
   return null;
@@ -209,7 +210,7 @@ export class Workspace {
       if (this.#client !== client) return;
       const { model, openId } = this.#state;
       this.#set({ models, projects, model: models.some(({ id }) => id === model) ? model : null });
-      if (openId !== null) await this.#lookUp(openId);
+      if (openId !== null) await this.#lookUp(openId, "lookedUp");
       else if (this.#lastProject !== null) await this.#openLast(this.#lastProject);
       this.#set({ isOpening: false });
     } catch (error) {
@@ -222,7 +223,7 @@ export class Workspace {
 
   async #openLast(id: string): Promise<void> {
     try {
-      await this.#lookUp(id);
+      await this.#lookUp(id, "opened");
     } catch (error) {
       if ((error as ServerError).status !== 404) throw error;
       this.#lastProject = null;
@@ -235,14 +236,19 @@ export class Workspace {
 
   async open(id: string): Promise<string | null> {
     const opened = ++this.#opened;
-    const isKnown = (this.#state.sessions[id]?.version ?? null) !== null;
-    if (isKnown) this.#show(id);
-    try {
-      await this.#lookUp(id);
-    } catch (error) {
-      return isKnown ? null : (error as Error).message;
+    const { openId, sessions, connection } = this.#state;
+    const known = (sessions[id]?.version ?? null) !== null ? sessions[id] : null;
+    if (known && (id === openId || known.proposal || isBusy(known) || connection !== "on")) {
+      this.#show(id);
+      this.#lookUp(id, "lookedUp").catch(() => {}); // the next connection asks again
+      return null;
     }
-    if (!isKnown && this.#opened === opened) this.#show(id);
+    try {
+      await this.#lookUp(id, "opened");
+    } catch (error) {
+      if (!known) return (error as Error).message;
+    }
+    if (this.#opened === opened) this.#show(id);
     return null;
   }
 
@@ -271,12 +277,12 @@ export class Workspace {
     if (projects && this.#client === client) this.#set({ projects });
   }
 
-  /** Rejects with a ServerError. */
-  async #lookUp(id: string): Promise<void> {
+  /** Asks for the newest version, see `SessionEvent`. Rejects with a ServerError. */
+  async #lookUp(id: string, type: "opened" | "lookedUp"): Promise<void> {
     const client = this.#client;
     if (!client) throw new ServerError(0, UNREACHABLE);
     const project = await client.project(id);
-    if (this.#client === client) this.#dispatch({ type: "opened", project, version: project.version });
+    if (this.#client === client) this.#dispatch({ type, project, version: project.version });
   }
 
   #show(id: string): void {
@@ -310,6 +316,12 @@ export class Workspace {
     });
   }
 
+  /** Opens the newer version that is offered. */
+  getLatest(): void {
+    const session = openSession(this.#state);
+    if (session && !session.proposal) this.#dispatch({ type: "gotLatest", projectId: session.project.id });
+  }
+
   stopJob(): void {
     const session = openSession(this.#state);
     const job = session?.job;
@@ -337,7 +349,7 @@ export class Workspace {
       if (status !== 409) return failed(message);
       // Either another laptop was faster, or an earlier Keep had worked and only its answer got lost.
       // Then this ends with the change as the newest version, and `notKept` does nothing.
-      await this.#lookUp(projectId).then(
+      await this.#lookUp(projectId, "lookedUp").then(
         () => failed(CONFLICT),
         () => failed(KEEP_AGAIN, true),
       );
@@ -351,7 +363,7 @@ export class Workspace {
     if (session.proposal.isUnsure) {
       this.#dispatch({ type: "keeping", projectId });
       try {
-        await this.#lookUp(projectId);
+        await this.#lookUp(projectId, "lookedUp");
       } catch {
         return this.#dispatch({ type: "notKept", projectId, notice: MAYBE_KEPT, isUnsure: true });
       }

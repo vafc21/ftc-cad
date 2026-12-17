@@ -106,7 +106,7 @@ function stateText({ state, isStopping, settled, keptAs }: Job): string {
 }
 
 function Composer({ session, state, workspace }: { session: SessionState } & Omit<Props, "onOpenSettings">) {
-  const { draft, isSending, job, notice, proposal, version } = session;
+  const { draft, isSending, job, notice, proposal, newer } = session;
   const isOn = state.connection === "on";
   const blocked = whyNotSend(state);
   const isRunning = !!job && !isFinal(job.state);
@@ -127,10 +127,7 @@ function Composer({ session, state, workspace }: { session: SessionState } & Omi
       )}
       {proposal && (
         <div className="decision">
-          <p>
-            You see the change. It isn't saved yet.
-            {version !== null && version > proposal.baseVersion && ` Undo shows version ${version} from the other laptop.`}
-          </p>
+          <p>You see the change. It isn't saved yet.</p>
           <button
             type="button"
             className="primary"
@@ -145,6 +142,14 @@ function Composer({ session, state, workspace }: { session: SessionState } & Omi
             onClick={() => void workspace.undo()}
           >
             Undo
+          </button>
+        </div>
+      )}
+      {newer && !proposal && (
+        <div className="decision">
+          <p role="status">Version {newer.n} is available.</p>
+          <button type="button" onClick={() => workspace.getLatest()}>
+            Get latest
           </button>
         </div>
       )}

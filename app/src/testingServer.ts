@@ -121,6 +121,12 @@ export class FakeServer {
     for (const message of messages) this.sendRaw({ type: "Text", data: JSON.stringify(message) });
   }
 
+  /** Speaks on the first connection, even if it was closed since. */
+  oldestSocket(): (message: unknown) => void {
+    const [socket] = this.#sockets;
+    return (message) => this.#deliver(socket, message);
+  }
+
   /** As the plugin passes it on. */
   sendRaw(message: unknown): void {
     for (const socket of this.#sockets.filter(({ isOpen }) => isOpen)) this.#deliver(socket, message);

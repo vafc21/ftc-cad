@@ -225,6 +225,9 @@ test("a tool result and a dismissal wait for the next connection, and go out onc
   expect(server.received).toEqual([result, dismiss]);
   client.send(result); // the server asked again before it had read the answer
   expect(server.received).toHaveLength(2);
+  server.drop();
+  await seconds(1);
+  expect(server.received).toHaveLength(2); // they don't wait any more
 });
 
 test("on a new connection a result can go out again, because the first one may be lost", async () => {
@@ -254,6 +257,18 @@ test("a job.start that can't be written is not sent again", async () => {
   client.send(start);
   await seconds(60);
   expect(server.received).toEqual([]);
+});
+
+test("what an older connection still says does not count", async () => {
+  await connected();
+  const speak = server.oldestSocket();
+  for (let i = 0; i < 2; i++) await seconds(25); // nothing came, so there is a new connection
+  await seconds(1);
+  expect(client.status).toBe("on");
+  speak({ type: "Text", data: JSON.stringify(running) });
+  speak({ type: "Close", data: { code: 1008, reason: "" } });
+  expect(messages).toEqual([]);
+  expect(client.status).toBe("on");
 });
 
 test("close ends everything, and connect starts it again", async () => {
