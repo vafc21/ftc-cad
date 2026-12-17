@@ -4,7 +4,14 @@ import { type Job, type SessionState, type Step, failureText, isFinal } from "..
 import { FailedIcon } from "./FailedIcon";
 
 /** What was asked and answered. What the user acts on is in the block below it. */
-export function Chat({ session: { earlier, job, isSending, proposal } }: { session: SessionState }) {
+export function Chat({
+  session: { earlier, job, isSending, proposal, undone },
+  onBringBack,
+}: {
+  session: SessionState;
+  onBringBack: () => void;
+}) {
+  const canBringBack = !!job && undone?.jobId === job.id && !isSending;
   const chat = useFollow(job?.id);
   return (
     <div className="chat" role="log" aria-label="Chat" tabIndex={0} ref={chat}>
@@ -17,12 +24,19 @@ export function Chat({ session: { earlier, job, isSending, proposal } }: { sessi
         <ChatJob key={job.id} job={job} isOver />
       ))}
       {/* Its end is in the block as long as something can be done about it. */}
-      {job && <ChatJob key={job.id} job={job} isOver={isSending || (!proposal && job.state !== "failed")} />}
+      {job && (
+        <ChatJob
+          key={job.id}
+          job={job}
+          isOver={isSending || (!proposal && job.state !== "failed")}
+          onBringBack={canBringBack ? onBringBack : undefined}
+        />
+      )}
     </div>
   );
 }
 
-function ChatJob({ job, isOver }: { job: Job; isOver: boolean }) {
+function ChatJob({ job, isOver, onBringBack }: { job: Job; isOver: boolean; onBringBack?: () => void }) {
   const { message, text, state, steps, reason } = job;
   const hasEnded = isFinal(state);
   const worked = hasEnded ? workedText(job) : null;
@@ -38,7 +52,16 @@ function ChatJob({ job, isOver }: { job: Job; isOver: boolean }) {
       )}
       {text && <p className="answer">{text}</p>}
       {!hasEnded && <Steps steps={steps} isWorking={state === "running"} />}
-      {hasEnded && isOver && state !== "failed" && <p className="quiet">{endText(job)}</p>}
+      {hasEnded && isOver && state !== "failed" && (
+        <p className="quiet end">
+          {endText(job)}
+          {onBringBack && (
+            <button type="button" onClick={onBringBack}>
+              Bring it back
+            </button>
+          )}
+        </p>
+      )}
       {hasEnded && isOver && state === "failed" && (
         <div className="failure">
           <FailedIcon />
@@ -83,8 +106,11 @@ function workedText({ isWhole, startedAt, endedAt, steps }: Job): string | null 
   return [time ? `Worked ${time}` : "Worked", steps.length > 0 && count(steps.length, "step")].filter(Boolean).join(", ");
 }
 
-function endText({ state, settled, keptAs }: Job): string {
+function endText({ state, settled, keptAs, undoneTo, madeOn }: Job): string {
   if (settled === "kept") return `Kept as version ${keptAs}`;
+  if (settled === "undone" && undoneTo !== undefined) {
+    return undoneTo === madeOn ? `Undone. Back to version ${undoneTo}.` : `Undone. Now on version ${undoneTo}.`;
+  }
   if (settled === "undone") return "Undone";
   return state === "stopped" ? "Stopped" : "Done";
 }

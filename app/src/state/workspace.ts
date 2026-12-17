@@ -48,7 +48,6 @@ export interface NotSaved {
   question?: string;
 }
 
-export const CONFLICT = "This project changed on another laptop. Your change was not saved over it.";
 const BAD_KEY = "The server doesn't know this laptop's key. Change it in Settings.";
 const KEEP_AGAIN = "The server didn't answer. Your change is still here: press Keep again.";
 const MAYBE_KEPT = "The server may have kept this change already. Try again when it can be reached.";
@@ -416,7 +415,7 @@ export class Workspace {
     const { job, proposal } = this.#state.sessions[id] ?? {};
     if (job && proposal?.isUnsure) {
       // If it was kept, then as the version after its base, and others may have come after it.
-      const n = proposal.baseVersion + 1;
+      const n = (proposal.keptOn ?? proposal.baseVersion) + 1;
       const next = newest.n > n ? (await ask(n)).version : newest;
       const isOurs = next.n === n && next.source === proposal.source;
       const about = { projectId: id, jobId: job.id };
@@ -426,6 +425,8 @@ export class Workspace {
   }
 
   #show(id: string): void {
+    const { openId } = this.#state;
+    if (openId !== null && openId !== id) this.#dispatch({ type: "left", projectId: openId });
     this.#set({ openId: id });
     this.#watchReading();
     if (this.#lastProject === id) return;
@@ -470,7 +471,18 @@ export class Workspace {
     this.#client!.send({ type: "job.stop", job_id: job.id });
   }
 
-  async keep(): Promise<void> {
+  keep(): Promise<void> {
+    const proposal = openSession(this.#state)?.proposal;
+    return proposal && !proposal.conflict ? this.#keep(proposal.baseVersion) : Promise.resolve();
+  }
+
+  /** After a conflict: on top of the other laptop's version, which stays saved. */
+  keepMine(): Promise<void> {
+    const conflict = openSession(this.#state)?.proposal?.conflict;
+    return conflict ? this.#keep(conflict.n) : Promise.resolve();
+  }
+
+  async #keep(on: number): Promise<void> {
     const session = openSession(this.#state);
     if (!session?.proposal || !session.job || session.proposal.isKeeping || !isFinal(session.job.state)) return;
     const { proposal, job } = session;
@@ -478,32 +490,52 @@ export class Workspace {
     const about = { projectId, jobId: job.id };
     const failed = (notice: string, isUnsure?: boolean) =>
       this.#dispatch({ type: "notKept", ...about, notice, isUnsure });
-    this.#dispatch({ type: "keeping", ...about });
+    this.#dispatch({ type: "keeping", ...about, on });
     try {
       if (!this.#client) throw new ServerError(0, UNREACHABLE);
-      const { source, baseVersion, isOfOldKey } = proposal;
-      const version = { base_version: baseVersion, source, job_id: isOfOldKey ? undefined : job.id };
+      const { source, isOfOldKey, isBroughtBack } = proposal;
+      const version = { base_version: on, source, job_id: isOfOldKey || isBroughtBack ? undefined : job.id };
       this.#dispatch({ type: "kept", ...about, n: await this.#client.keep(projectId, version) });
     } catch (error) {
       const { status, message } = error as ServerError;
       if (status === 0) return failed(KEEP_AGAIN, true);
       if (status !== 409) return failed(message);
       // Either another laptop was faster, or an earlier Keep had worked and only its answer got lost.
-      // Then the change is settled by the lookup, and `notKept` does nothing.
+      // Then the change is settled by the lookup, and `conflict` does nothing.
       await this.#lookUp(projectId, "lookedUp").then(
-        () => failed(CONFLICT),
+        () => this.#dispatch({ type: "conflict", ...about }),
         () => failed(KEEP_AGAIN, true),
       );
     }
   }
 
-  async undo(): Promise<void> {
+  undo(): Promise<void> {
+    return this.#throwAway(false);
+  }
+
+  /** After a conflict: the other laptop's version instead of this change. */
+  useTheirs(): Promise<void> {
+    return openSession(this.#state)?.proposal?.conflict ? this.#throwAway(true) : Promise.resolve();
+  }
+
+  /** After a conflict: their version, with the message of this change in the box to send again. */
+  async askAgain(): Promise<void> {
+    const session = openSession(this.#state);
+    if (!session?.proposal?.conflict) return;
+    const message = session.job?.message;
+    await this.#throwAway(true);
+    const now = openSession(this.#state); // the user may have opened another project meanwhile
+    if (message !== undefined && now?.project.id === session.project.id && !now.proposal) this.type(message);
+  }
+
+  /** `andLatest`: and opens the newer version that is offered. */
+  async #throwAway(andLatest: boolean): Promise<void> {
     const session = openSession(this.#state);
     if (!session?.proposal || !session.job || session.proposal.isKeeping || !isFinal(session.job.state)) return;
     const projectId = session.project.id;
     const about = { projectId, jobId: session.job.id };
     if (session.proposal.isUnsure) {
-      this.#dispatch({ type: "keeping", ...about });
+      this.#dispatch({ type: "keeping", ...about, on: session.proposal.keptOn ?? session.proposal.baseVersion });
       try {
         await this.#lookUp(projectId, "lookedUp");
       } catch {
@@ -512,8 +544,15 @@ export class Workspace {
       const { job, proposal } = this.#state.sessions[projectId] ?? {};
       if (!proposal || job?.id !== about.jobId) return; // it was kept, and a kept version stays
     }
-    this.#dispatch({ type: "undone", ...about });
-    this.#client?.send({ type: "job.dismiss", job_id: about.jobId });
+    const wasForgotten = session.proposal.isBroughtBack;
+    this.#dispatch({ type: "undone", ...about, andLatest });
+    if (!wasForgotten) this.#client?.send({ type: "job.dismiss", job_id: about.jobId });
+  }
+
+  /** The change that was undone last, as it was before. */
+  bringBack(): void {
+    const session = openSession(this.#state);
+    if (session?.undone) this.#dispatch({ type: "broughtBack", projectId: session.project.id, jobId: session.undone.jobId });
   }
 
   // ---- messages from the server ----

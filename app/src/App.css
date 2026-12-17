@@ -582,6 +582,21 @@ input:disabled {
   min-height: 32px;
 }
 
+.chat .end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.decide.wrap {
+  flex-wrap: wrap;
+}
+
+.decide.wrap button {
+  flex: auto;
+}
+
 .failure {
   display: flex;
   gap: 8px;

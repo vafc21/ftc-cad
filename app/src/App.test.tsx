@@ -126,19 +126,15 @@ test("a 409 on Keep tells of the other laptop and keeps the proposal open", asyn
   await keep.click();
   await expect
     .element(page.getByRole("alert"))
-    .toHaveTextContent("This project changed on another laptop. Your change was not saved over it.");
+    .toHaveTextContent("Another laptop saved version 2 while this ran. This change was made on version 1.");
   await expect.element(size("claw new")).toBeVisible();
-  await expect.element(keep).toBeEnabled();
   await expect.element(projectButton).toHaveTextContent("Claw version 1, changed"); // what the view shows
   expect(getLatest.query()).toBeNull(); // first the change
-  await undo.click();
-  await expect.element(size("claw 1")).toBeVisible();
-  await expect.element(page.getByText("Version 2 is available.")).toBeVisible();
-  await expect.element(exportButton).toBeEnabled();
-  await getLatest.click();
+  await page.getByRole("button", { name: "Use theirs" }).click();
   await expect.element(size("claw from elsewhere")).toBeVisible();
   expect(getLatest.query()).toBeNull();
   await expect.element(projectButton).toHaveTextContent("Claw version 2");
+  await expect.element(exportButton).toBeEnabled();
 });
 
 test("another project shows nothing of the first one", async () => {
@@ -330,7 +326,7 @@ test.for(["light", "dark"] as const)("all texts can be read in the %s theme", as
   check(20);
   await userEvent.keyboard("{Escape}");
   runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }));
-  await undo.click();
+  await page.getByRole("button", { name: "Use theirs" }).click();
   await expect.element(page.getByText("Line 6")).toBeVisible();
   server.send({ ...running, job_id: JOB_2 }, { ...running, job_id: JOB_2, state: "failed", reason: "Limit" });
   await expect.element(page.getByText("Failed.", { exact: true })).toBeVisible();

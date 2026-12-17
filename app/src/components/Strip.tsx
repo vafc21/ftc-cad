@@ -1,8 +1,9 @@
-import { useMemo } from "react";
+import { useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { whatChanged } from "../lib/changes";
 import { minutes } from "../lib/format";
 import type { JobState } from "../lib/protocol";
-import { type Job, type SessionState, baseReport, failureText, isFinal } from "../state/session";
+import { type Job, type Proposal, type SessionState, baseReport, failureText, isFinal } from "../state/session";
 import type { Workspace } from "../state/workspace";
 import type { View } from "./Design";
 import { FailedIcon } from "./FailedIcon";
@@ -69,7 +70,10 @@ export function Strip({ session, isOn, workspace, seen, onDecided }: Props) {
       </div>
       {isReady && <Facts session={session} />}
       {notice && <Failure>{notice}</Failure>}
-      {isReady && (
+      {isReady && proposal.conflict && (
+        <Conflict key={proposal.conflict.n} proposal={proposal} workspace={workspace} onDecided={onDecided} />
+      )}
+      {isReady && !proposal.conflict && (
         <div className="decide">
           <button
             type="button"
@@ -114,6 +118,63 @@ export function Strip({ session, isOn, workspace, seen, onDecided }: Props) {
         </div>
       )}
     </div>
+  );
+}
+
+/** Another laptop saved a version while the job ran on an older one. Each way out is one press. */
+function Conflict({ proposal, workspace, onDecided }: { proposal: Proposal; workspace: Workspace; onDecided: () => void }) {
+  const [isAsking, setIsAsking] = useState(false);
+  const anyway = useRef<HTMLButtonElement>(null);
+  const mine = useRef<HTMLButtonElement>(null);
+  /** The pressed button goes away. */
+  const ask = (is: boolean) => {
+    flushSync(() => setIsAsking(is));
+    (is ? mine : anyway).current?.focus();
+  };
+  const { n } = proposal.conflict!;
+  const isBusy = proposal.isKeeping;
+  const then = (done: Promise<void>) => void done.then(onDecided);
+  return (
+    <>
+      <Failure>
+        Another laptop saved version {n} while this ran. This change was made on version {proposal.baseVersion}.
+      </Failure>
+      {isAsking ? (
+        <>
+          <p>Version {n} stays saved, but yours becomes the newest and leaves out its changes.</p>
+          <div className="decide">
+            <button
+              type="button"
+              className="primary"
+              ref={mine}
+              disabled={isBusy}
+              onClick={() => then(workspace.keepMine())}
+            >
+              Keep mine
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => ask(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="decide wrap">
+          <button type="button" className="primary" disabled={isBusy} onClick={() => then(workspace.askAgain())}>
+            Ask again on version {n}
+          </button>
+          <button type="button" ref={anyway} disabled={isBusy} onClick={() => ask(true)}>
+            Keep mine anyway
+          </button>
+          <button type="button" disabled={isBusy} onClick={() => then(workspace.useTheirs())}>
+            Use theirs
+          </button>
+        </div>
+      )}
+    </>
   );
 }
 

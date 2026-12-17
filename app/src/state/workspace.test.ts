@@ -4,7 +4,7 @@ import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Choices, Settings } from "../lib/settings";
 import { ARM, CLAW, FakeServer, JOB, JOB_2, MODELS, REPORT as report, json, plansNow, savedSettings } from "../testingServer";
 import { shownSource } from "./session";
-import { CONFLICT, Workspace, openSession, whyNotSend } from "./workspace";
+import { Workspace, openSession, whyNotSend } from "./workspace";
 
 const CALL = "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36";
 const ODD = 'Say "hi"\nto the café 🤖 </script>';
@@ -702,22 +702,119 @@ test("if the dismissal got lost, the server is told again when it sends the job 
   expect(server.receivedOf("job.dismiss")).toHaveLength(2);
 });
 
-test("a 409 keeps the change open, and after Undo the other laptop's version is offered", async () => {
+/** Another laptop saved version 2 while the job ran on version 1, and Keep was refused. */
+async function inConflict() {
   await proposed();
   server.projects[0].versions.push("from the other laptop");
   await workspace.keep();
-  expect(session()).toMatchObject({ notice: CONFLICT, proposal: { source: "claw new", isKeeping: false } });
-  expect(CONFLICT).toBe("This project changed on another laptop. Your change was not saved over it.");
-  expect(shownSource(session())).toBe("claw new");
-  await workspace.keep();
-  expect(session().notice).toBe(CONFLICT);
-  expect(server.projects[0].versions).toEqual(["claw 1", "from the other laptop"]);
-  expect(whyNotSend(workspace.getState())).toBe("Keep or undo the change first.");
-  await workspace.undo();
-  expect(session()).toMatchObject({ version: 1, source: "claw 1", newer: { n: 2 } });
+}
+
+test("a 409 says which version another laptop saved, and Keep is not offered again", async () => {
+  await inConflict();
+  expect(session()).toMatchObject({
+    version: 1,
+    newer: { n: 2 },
+    proposal: { source: "claw new", baseVersion: 1, isKeeping: false, conflict: { n: 2 } },
+  });
   expect(session().notice).toBeUndefined();
-  workspace.getLatest();
-  expect(session()).toMatchObject({ version: 2, source: "from the other laptop" });
+  expect(shownSource(session())).toBe("claw new");
+  expect(whyNotSend(workspace.getState())).toBe("Keep or undo the change first.");
+  await workspace.keep(); // nothing to do there now
+  expect(server.projects[0].versions).toEqual(["claw 1", "from the other laptop"]);
+});
+
+test("Ask again throws the change away, opens their version and puts the message back", async () => {
+  await inConflict();
+  await workspace.askAgain();
+  expect(session()).toMatchObject({ version: 2, source: "from the other laptop", draft: "make it" });
+  expect(session().proposal).toBeUndefined();
+  expect(session().job).toMatchObject({ settled: "undone", undoneTo: 2 });
+  expect(server.receivedOf("job.dismiss")).toEqual([dismissed(JOB)]);
+  expect(whyNotSend(workspace.getState())).toBeNull();
+});
+
+test("Use theirs throws the change away and opens their version", async () => {
+  await inConflict();
+  workspace.type("something else");
+  await workspace.useTheirs();
+  expect(session()).toMatchObject({ version: 2, source: "from the other laptop", draft: "something else" });
+  expect(session().proposal).toBeUndefined();
+  expect(server.receivedOf("job.dismiss")).toEqual([dismissed(JOB)]);
+});
+
+test("Keep mine keeps the change on top of their version, which stays", async () => {
+  await inConflict();
+  await workspace.keepMine();
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ base_version: 2, source: "claw new", job_id: JOB });
+  expect(server.projects[0].versions).toEqual(["claw 1", "from the other laptop", "claw new"]);
+  expect(session()).toMatchObject({ version: 3, source: "claw new", job: { settled: "kept", keptAs: 3 } });
+  expect(session().newer).toBeUndefined();
+});
+
+test("a second 409 gives the same choice with the newer version", async () => {
+  await inConflict();
+  server.projects[0].versions.push("a third laptop");
+  await workspace.keepMine();
+  expect(session()).toMatchObject({ newer: { n: 3 }, proposal: { conflict: { n: 3 }, isKeeping: false } });
+  await workspace.keepMine();
+  expect(server.projects[0].versions).toEqual(["claw 1", "from the other laptop", "a third laptop", "claw new"]);
+  expect(session()).toMatchObject({ version: 4, job: { keptAs: 4 } });
+});
+
+test("a Keep mine whose answer got lost is found as the version after theirs", async () => {
+  await inConflict();
+  server.intercept = (request) => (request.startsWith("POST") ? "lost" : null);
+  await workspace.keepMine();
+  expect(session().proposal).toMatchObject({ isUnsure: true, keptOn: 2 });
+  server.intercept = () => null;
+  await workspace.useTheirs(); // finds out first, and a kept version stays
+  expect(session()).toMatchObject({ version: 3, source: "claw new", job: { settled: "kept", keptAs: 3 } });
+});
+
+// ---- an undone change can be brought back ----
+
+test("an undone change can be brought back until the next message", async () => {
+  await proposed();
+  await workspace.undo();
+  expect(session()).toMatchObject({ version: 1, job: { settled: "undone", undoneTo: 1 }, undone: { jobId: JOB } });
+  workspace.bringBack();
+  expect(session()).toMatchObject({ proposal: { source: "claw new", isBroughtBack: true } });
+  expect(session().job?.settled).toBeUndefined();
+  expect(shownSource(session())).toBe("claw new");
+  // The server forgot the job when it was undone.
+  await workspace.keep();
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ base_version: 1, source: "claw new" });
+  expect(session()).toMatchObject({ version: 2, source: "claw new", job: { settled: "kept", keptAs: 2 } });
+  expect(server.receivedOf("job.dismiss")).toEqual([dismissed(JOB)]);
+});
+
+test("a brought back change that another laptop got ahead of gives the choice", async () => {
+  await proposed();
+  await workspace.undo();
+  server.projects[0].versions.push("from the other laptop");
+  workspace.bringBack();
+  await workspace.keep();
+  expect(session().proposal).toMatchObject({ conflict: { n: 2 } });
+});
+
+test("an undone change is forgotten at the next message and in another project", async () => {
+  await proposed();
+  await workspace.undo();
+  workspace.type("next");
+  workspace.send();
+  expect(session().undone).toBeUndefined();
+  workspace.bringBack();
+  expect(session().proposal).toBeUndefined();
+
+  workspace.stop();
+  server.projects[0].versions = ["claw 1"];
+  workspace = new Workspace({ runDesign, takePictures });
+  await proposed();
+  await workspace.undo();
+  server.projects.push({ id: ARM, name: "Arm", versions: ["arm 1"] });
+  await workspace.open(ARM);
+  await workspace.open(CLAW);
+  expect(session().undone).toBeUndefined();
 });
 
 test("a Keep whose answer got lost counts as kept at the next try", async () => {

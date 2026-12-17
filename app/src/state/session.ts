@@ -43,6 +43,10 @@ export interface Job {
   settled?: "kept" | "undone" | "read";
   /** The number of the version that its change became. */
   keptAs?: number;
+  /** The version that was open once its change was undone. */
+  undoneTo?: number;
+  /** The version that its change was made on. */
+  madeOn?: number;
 }
 
 /** A change that waits for Keep or Undo. */
@@ -55,6 +59,12 @@ export interface Proposal {
   isUnsure?: boolean;
   /** It came under an older key of this laptop. The server takes it, but not with its job's id. */
   isOfOldKey?: boolean;
+  /** It was undone, so the server forgot its job. Kept the same way as under an older key. */
+  isBroughtBack?: boolean;
+  /** Keep was refused: another laptop had saved version `n` meanwhile. */
+  conflict?: { n: number };
+  /** The version that the last Keep was based on, if not `baseVersion`. */
+  keptOn?: number;
 }
 
 interface Sent {
@@ -95,6 +105,8 @@ export interface SessionState {
   doubtful?: Sent;
   /** Why the last step did not work, for the user. */
   notice?: string;
+  /** The change of the job that was undone last, until the next message or another project. */
+  undone?: { jobId: string; proposal: Proposal };
 }
 
 /** By project id. */
@@ -123,13 +135,19 @@ export type SessionEvent =
   | { type: "disconnected" }
   /** The server does not tell this laptop any more what it told it under its old key. */
   | { type: "newKey" }
-  | { type: "keeping"; projectId: string; jobId: string }
+  | { type: "keeping"; projectId: string; jobId: string; on: number }
   | { type: "kept"; projectId: string; jobId: string; n: number }
   /** `isUnsure`: the server may have kept it. Without it, an earlier doubt stays. */
   | { type: "notKept"; projectId: string; jobId: string; notice: string; isUnsure?: boolean }
   /** The version after the base was looked at, and it is another one. */
   | { type: "surelyNotKept"; projectId: string; jobId: string }
-  | { type: "undone"; projectId: string; jobId: string }
+  /** Keep was refused, because another laptop saved the version that is offered now. */
+  | { type: "conflict"; projectId: string; jobId: string }
+  /** `andLatest`: and the version that is offered is opened. */
+  | { type: "undone"; projectId: string; jobId: string; andLatest?: boolean }
+  | { type: "broughtBack"; projectId: string; jobId: string }
+  /** Another project was opened. */
+  | { type: "left"; projectId: string }
   | { type: "read"; projectId: string };
 
 export const isFinal = (state: JobState) => state === "done" || state === "failed" || state === "stopped";
@@ -143,6 +161,9 @@ export const shownSource = ({ proposal, source }: SessionState) => proposal?.sou
 /** What the offered change can be compared with: the report of the version that it is based on. */
 export const baseReport = ({ proposal, version, report }: SessionState): Report | null =>
   (proposal?.baseVersion === version && report) || null;
+
+/** Kept for a server that did not say which version is newer. */
+export const CONFLICT = "This project changed on another laptop. Your change was not saved over it.";
 
 export function failureText(reason: string | undefined): string {
   const text = reason?.trim() || "The job failed";
@@ -186,7 +207,7 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
       return change(event.projectId, (s) => {
         const { model, effort } = event;
         const sent = { message: s.draft, model, effort, wasAway: false };
-        return { ...s, isSending: true, sent, doubtful: s.sent, notice: undefined };
+        return { ...s, isSending: true, sent, doubtful: s.sent, notice: undefined, undone: undefined };
       });
     case "refused":
     case "refusedForJob":
@@ -216,19 +237,30 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
     case "keeping":
     case "notKept":
     case "surelyNotKept":
+    case "conflict":
     case "kept":
     case "undone":
       return change(event.projectId, (s) => {
         if (!s.proposal || s.job?.id !== event.jobId) return s;
         if (event.type === "kept") return kept(s, event.n);
-        if (event.type === "undone") {
-          return withJob({ ...s, proposal: undefined, notice: undefined }, { settled: "undone" });
+        if (event.type === "undone") return undone(s, event.andLatest);
+        if (event.type === "keeping") return withProposal(s, { isKeeping: true, keptOn: event.on });
+        if (event.type === "conflict") {
+          if (!s.newer) return withProposal(s, { isKeeping: false }, CONFLICT);
+          return withProposal(s, { isKeeping: false, conflict: { n: s.newer.n } });
         }
-        if (event.type === "keeping") return withProposal(s, { isKeeping: true });
         if (event.type === "surelyNotKept") return withProposal(s, { isUnsure: false }, s.notice);
         const isUnsure = event.isUnsure || s.proposal.isUnsure;
         return withProposal(s, { isKeeping: false, isUnsure }, event.notice);
       });
+    case "broughtBack":
+      return change(event.projectId, (s) => {
+        if (!s.undone || s.undone.jobId !== event.jobId || s.job?.id !== event.jobId || isBusy(s)) return s;
+        const proposal = { ...s.undone.proposal, isBroughtBack: true, isKeeping: false, conflict: undefined };
+        return withJob({ ...s, proposal, undone: undefined, notice: undefined }, { settled: undefined, undoneTo: undefined });
+      });
+    case "left":
+      return change(event.projectId, (s) => (s.undone ? { ...s, undone: undefined } : s));
     case "read":
       return change(event.projectId, (s) => withJob(s, { settled: "read" }));
   }
@@ -315,6 +347,7 @@ function withNewJob(session: SessionState, id: string, hasEnded: boolean): Sessi
     earlier: job ? [...earlier, job] : earlier,
     job: { id, isWhole: !!own, wasAway: false, ...own, state: "queued", text: "", steps: [], isStopping: false },
     proposal: undefined,
+    undone: undefined,
     ...(isOlder
       ? { doubtful: undefined }
       : { draft: draft === sent?.message ? "" : draft, isSending: false, sent: undefined, notice: undefined }),
@@ -345,6 +378,13 @@ function withVersion(session: SessionState, version: Version): SessionState {
 function withOffer(session: SessionState, version: Version): SessionState {
   if (session.version === null || wasKept(session, version)) return withVersion(session, version);
   return version.n > (session.newer?.n ?? session.version) ? { ...session, newer: version } : session;
+}
+
+function undone(session: SessionState, andLatest = false): SessionState {
+  const { proposal, job } = session;
+  const thrown = { ...session, proposal: undefined, notice: undefined, undone: { jobId: job!.id, proposal: proposal! } };
+  const open = andLatest && thrown.newer ? withVersion(thrown, thrown.newer) : thrown;
+  return withJob(open, { settled: "undone", undoneTo: open.version ?? undefined, madeOn: proposal!.baseVersion });
 }
 
 function kept(session: SessionState, n: number): SessionState {

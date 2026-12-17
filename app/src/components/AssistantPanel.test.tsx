@@ -353,17 +353,87 @@ test("many changes are cut short", async () => {
   expect(document.querySelectorAll(".facts > dt")).toHaveLength(4);
 });
 
-test("a Keep that did not work says so above the buttons", async () => {
+/** Keep was refused, because another laptop saved version 2 while the job ran on version 1. */
+async function conflicted() {
   await opened();
+  await send("make it thicker");
   server.send(state("running"), proposed(reports.plate), state("done"));
   server.projects[0].versions.push("from elsewhere");
   await keep.click();
+  await expect.element(page.getByText(CONFLICT_2)).toBeVisible();
+}
+const CONFLICT_2 = "Another laptop saved version 2 while this ran. This change was made on version 1.";
+const askAgain = page.getByRole("button", { name: "Ask again on version 2" });
+const keepAnyway = page.getByRole("button", { name: "Keep mine anyway" });
+const useTheirs = page.getByRole("button", { name: "Use theirs" });
+
+test("after another laptop saved a version, Keep is gone and three ways out are offered", async () => {
+  await conflicted();
   const alert = page.getByRole("alert");
-  await expect.element(alert).toHaveTextContent("This project changed on another laptop. Your change was not saved over it.");
-  expect(alert.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(keep.element().getBoundingClientRect().top);
+  await expect.element(alert).toHaveTextContent(CONFLICT_2);
+  expect(page.getByRole("button", { name: "Keep", exact: true }).query()).toBeNull();
+  expect(undo.query()).toBeNull();
+  expect(primaries()).toEqual(["Ask again on version 2"]);
+  await expect.element(keepAnyway).toBeVisible();
+  await expect.element(useTheirs).toBeVisible();
+  await expect.element(page.getByText("Change ready.", { exact: false })).toBeVisible();
+});
+
+test("Ask again opens their version and puts the message back in the box", async () => {
+  await conflicted();
+  await askAgain.click();
+  await expect.element(message).toHaveValue("make it thicker");
+  await expect.element(message).toHaveFocus();
+  await expect.element(chat.getByText("Undone. Now on version 2.")).toBeVisible();
+  expect(openSession(workspace.getState())).toMatchObject({ version: 2, source: "from elsewhere" });
+  expect(primaries()).toEqual(["Send"]);
+  await expect.element(sendButton).toBeEnabled();
+});
+
+test("Keep mine anyway asks first, and then keeps on top of their version", async () => {
+  await conflicted();
+  await keepAnyway.click();
+  const warning = "Version 2 stays saved, but yours becomes the newest and leaves out its changes.";
+  await expect.element(page.getByText(warning)).toBeVisible();
+  expect(primaries()).toEqual(["Keep mine"]);
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect.element(page.getByText(warning)).not.toBeInTheDocument();
+  await expect.element(keepAnyway).toHaveFocus();
+  expect(server.projects[0].versions).toHaveLength(2);
+  await keepAnyway.click();
+  await page.getByRole("button", { name: "Keep mine" }).click();
+  await expect.element(chat.getByText("Kept as version 3")).toBeVisible();
+  expect(server.projects[0].versions).toEqual(["claw 1", "from elsewhere", "claw new"]);
+  await expect.element(message).toHaveFocus();
+});
+
+test("a second refusal gives the same choice with the newer version", async () => {
+  await conflicted();
+  server.projects[0].versions.push("from a third laptop");
+  await keepAnyway.click();
+  await page.getByRole("button", { name: "Keep mine" }).click();
+  const again = "Another laptop saved version 3 while this ran. This change was made on version 1.";
+  await expect.element(page.getByText(again)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Ask again on version 3" })).toBeVisible();
+  await expect.element(keepAnyway).toBeVisible(); // not the question of the version before
+});
+
+test("Use theirs opens their version and throws the change away", async () => {
+  await conflicted();
+  await useTheirs.click();
+  await expect.element(chat.getByText("Undone. Now on version 2.")).toBeVisible();
+  expect(openSession(workspace.getState())).toMatchObject({ version: 2, source: "from elsewhere", draft: "" });
+  expect(server.projects[0].versions).toHaveLength(2);
+  await expect.element(message).toHaveFocus();
+});
+
+test("a newer version is offered after Undo, but not while a job runs", async () => {
+  await opened();
+  server.send(state("running"), proposed(reports.plate), state("done"));
+  server.projects[0].versions.push("from elsewhere");
+  await workspace.open(CLAW); // looks for a newer one
   await undo.click();
   await expect.element(page.getByText("Version 2 is available.")).toBeVisible();
-  expect(page.getByRole("alert").query()).toBeNull();
   const next = { ...state("running"), job_id: JOB_2 } as ServerMessage;
   server.send(next);
   await expect.element(page.getByText("Version 2 is available.")).not.toBeInTheDocument();
@@ -386,12 +456,29 @@ test("it says if it could not be checked whether there is a newer version", asyn
   await expect.element(note).not.toBeInTheDocument();
 });
 
-test("a change that is undone says so", async () => {
+test("a change that is undone says so, and can be brought back until the next message", async () => {
   await opened();
   server.send(state("running"), proposalFor("claw new"), state("done"));
   await undo.click();
-  await expect.element(chat.getByText("Undone")).toBeVisible();
+  await expect.element(chat.getByText("Undone. Back to version 1.")).toBeVisible();
   expect(server.projects[0].versions).toHaveLength(1);
+  const bringBack = chat.getByRole("button", { name: "Bring it back" });
+  expect(bringBack.element().classList.contains("primary")).toBe(false);
+  await bringBack.click();
+  await expect.element(page.getByText("Change ready.", { exact: false })).toBeVisible();
+  expect(bringBack.query()).toBeNull();
+  await expect.element(message).toHaveFocus();
+  await keep.click();
+  await expect.element(chat.getByText("Kept as version 2")).toBeVisible();
+  expect(server.projects[0].versions).toEqual(["claw 1", "claw new"]);
+
+  server.send({ ...state("running"), job_id: JOB_2 } as ServerMessage, { ...proposalFor("claw newer"), job_id: JOB_2, base_version: 2 });
+  server.send({ ...state("done"), job_id: JOB_2 } as ServerMessage);
+  await undo.click();
+  await expect.element(chat.getByText("Undone. Back to version 2.")).toBeVisible();
+  await send("another try");
+  await expect.element(chat.getByText("Undone. Back to version 2.")).toBeVisible();
+  expect(chat.getByRole("button", { name: "Bring it back" }).query()).toBeNull();
 });
 
 test("earlier messages and answers stay while the app runs", async () => {

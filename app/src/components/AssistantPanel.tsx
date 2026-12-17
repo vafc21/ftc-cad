@@ -1,4 +1,5 @@
 import { type KeyboardEvent, useRef } from "react";
+import { flushSync } from "react-dom";
 import { NO_TAILSCALE } from "../lib/serverClient";
 import { type SessionState, isFinal } from "../state/session";
 import { type Workspace, type WorkspaceState, openSession, whyNotSend } from "../state/workspace";
@@ -23,7 +24,16 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings }
   return (
     <aside className="assistant" aria-labelledby="assistant">
       <h2 id="assistant">Assistant</h2>
-      {session && <Chat key={session.project.id} session={session} />}
+      {session && (
+        <Chat
+          key={session.project.id}
+          session={session}
+          onBringBack={() => {
+            flushSync(() => workspace.bringBack());
+            document.querySelector<HTMLElement>(".dock textarea")?.focus(); // the button is gone
+          }}
+        />
+      )}
       {connection !== "on" && (
         <Connection connection={connection} keyProblem={state.keyProblem} onOpenSettings={onOpenSettings} />
       )}

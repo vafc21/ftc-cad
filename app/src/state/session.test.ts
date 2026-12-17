@@ -64,7 +64,7 @@ test("a job shows its message, its text and its state, and then offers its chang
 });
 
 test("Keep makes the change the newest version", () => {
-  const session = run([...proposed, { type: "keeping", projectId: A, jobId: JOB }, { type: "kept", projectId: A, jobId: JOB, n: 2 }])[A];
+  const session = run([...proposed, { type: "keeping", projectId: A, jobId: JOB, on: 1 }, { type: "kept", projectId: A, jobId: JOB, n: 2 }])[A];
   expect(session).toMatchObject({ version: 2, source: "new", job: { settled: "kept", keptAs: 2 } });
   expect(session.proposal).toBeUndefined();
   expect(shownSource(session)).toBe("new");
@@ -216,7 +216,7 @@ test("a newer version does not touch an open change, and after Undo the version 
 test("if the newest version is the open change, it was kept and only the answer got lost", () => {
   const keeping = run([
     ...proposed,
-    { type: "keeping", projectId: A, jobId: JOB },
+    { type: "keeping", projectId: A, jobId: JOB, on: 1 },
     { type: "notKept", projectId: A, jobId: JOB, notice: "No answer.", isUnsure: true },
   ]);
   expect(keeping[A]).toMatchObject({ notice: "No answer.", proposal: { source: "new", isKeeping: false } });

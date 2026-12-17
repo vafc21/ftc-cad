@@ -99,6 +99,11 @@ async function run(seed: number): Promise<string[]> {
     keep: () => { const s = session(); if (s?.proposal && s.job) keptByUser.add(s.job.id); void workspace.keep(); },
     undo: () => { const s = session(); if (s?.proposal && s.job) undone.add(s.job.id); void workspace.undo(); },
     latest: () => workspace.getLatest(),
+    // After a conflict, and an undone change that comes back.
+    keepMine: () => { const s = session(); if (s?.proposal?.conflict && s.job) keptByUser.add(s.job.id); void workspace.keepMine(); },
+    useTheirs: () => { const s = session(); if (s?.proposal?.conflict && s.job) undone.add(s.job.id); void workspace.useTheirs(); },
+    askAgain: () => { const s = session(); if (s?.proposal?.conflict && s.job) undone.add(s.job.id); void workspace.askAgain(); },
+    bringBack: () => workspace.bringBack(),
     claw: () => void workspace.open(CLAW),
     arm: () => void workspace.open(ARM),
     step: () => {
