@@ -1,0 +1,349 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { FakeServer, MODELS, json } from "../testingServer";
+import type { JobStart, ServerMessage, ToolResult } from "./protocol";
+import { ServerClient, ServerError } from "./serverClient";
+
+const PROJECT = "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85";
+const JOB = "4f6b1c52-8a0e-4d2b-9c7a-3e5d1b9f2a60";
+const CALL = "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36";
+const ODD = 'Say "hi"\nto the café 🤖 </script>';
+
+const start: JobStart = {
+  type: "job.start",
+  project_id: PROJECT,
+  base_version: 1,
+  message: ODD,
+  model: "opus",
+  effort: "high",
+};
+const result: ToolResult = {
+  type: "tool.result",
+  call_id: CALL,
+  ok: false,
+  error: { kind: "build", message: ODD, line: 2 },
+};
+const running: ServerMessage = { type: "job.state", job_id: JOB, project_id: PROJECT, state: "running" };
+
+let server: FakeServer;
+let client: ServerClient;
+let messages: ServerMessage[];
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal("window", globalThis);
+  server = new FakeServer();
+  server.install();
+  client = new ServerClient({ url: server.address, key: server.key });
+  messages = [];
+  client.on((message) => messages.push(message));
+});
+
+afterEach(() => {
+  client.close();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+const seconds = (count: number) => vi.advanceTimersByTimeAsync(count * 1000);
+async function connected() {
+  client.connect();
+  await seconds(0);
+  expect(client.status).toBe("on");
+}
+
+test("it connects with the key and passes messages on, without those that it can't read", async () => {
+  expect(client.status).toBe("off");
+  await connected();
+  server.send(running, { type: "job.news" } as any, { ...running, state: 5 } as any, {
+    type: "job.text",
+    job_id: JOB,
+    text: ODD,
+  });
+  server.sendRaw({ type: "Binary", data: [1] });
+  expect(messages).toEqual([running, { type: "job.text", job_id: JOB, text: ODD }]);
+});
+
+test("messages that come before the connection has its number are not lost", async () => {
+  const opening = Promise.withResolvers<void>();
+  server.connecting = opening.promise;
+  client.connect();
+  await seconds(0);
+  server.send(running);
+  opening.resolve();
+  await seconds(0);
+  expect(client.status).toBe("on");
+  expect(messages).toEqual([running]);
+});
+
+test("it waits 1, 2, 4, 8 and then 15 seconds between its tries", async () => {
+  server.isUp = false;
+  client.connect();
+  await seconds(0);
+  expect(server.attempts).toBe(1);
+  let count = 1;
+  for (const wait of [1, 2, 4, 8, 15, 15, 15]) {
+    await seconds(wait - 0.01);
+    expect(server.attempts, `before ${wait} s`).toBe(count);
+    await seconds(0.01);
+    expect(server.attempts, `after ${wait} s`).toBe(++count);
+  }
+  expect(client.status).toBe("off");
+});
+
+test("after a connection that worked it starts again with 1 second", async () => {
+  server.isUp = false;
+  client.connect();
+  await seconds(1 + 2 + 4);
+  server.isUp = true;
+  await seconds(8);
+  expect(client.status).toBe("on");
+  await seconds(30);
+  server.drop();
+  expect(client.status).toBe("off");
+  await seconds(1);
+  expect(client.status).toBe("on");
+});
+
+test("a server that takes connections and drops them at once is not asked every second", async () => {
+  client.connect();
+  await seconds(0);
+  for (const wait of [1, 2, 4, 8, 15, 15]) {
+    server.drop();
+    await seconds(wait - 0.01);
+    expect(client.status, `before ${wait} s`).toBe("off");
+    await seconds(0.01);
+    expect(client.status, `after ${wait} s`).toBe("on");
+  }
+});
+
+test.for([
+  ["the server stops (1012)", () => server.close(1012)],
+  ["another connection takes over (1000)", () => server.close(1000)],
+  ["the line breaks", () => server.drop()],
+] as const)("it connects again when %s", async ([, end]) => {
+  await connected();
+  end();
+  expect(client.status).toBe("off");
+  await seconds(1);
+  expect(client.status).toBe("on");
+  expect(server.openSockets).toBe(1);
+});
+
+test("bad_key stops reconnecting", async () => {
+  server.key = "another-key";
+  client.connect();
+  await seconds(0);
+  expect(client.status).toBe("bad_key");
+  await seconds(120);
+  expect(server.attempts).toBe(1);
+  expect(client.status).toBe("bad_key");
+});
+
+test("a laptop that was removed stops reconnecting (1008)", async () => {
+  await connected();
+  server.close(1008);
+  expect(client.status).toBe("bad_key");
+  await seconds(120);
+  expect(server.attempts).toBe(1);
+});
+
+test("a 401 on any request counts as a bad key too, and ends the connection", async () => {
+  await connected();
+  server.key = "another-key";
+  await expect(client.models()).rejects.toMatchObject({ status: 401 });
+  expect(client.status).toBe("bad_key");
+  expect(server.isConnected).toBe(false);
+  await seconds(120);
+  expect(server.attempts).toBe(1);
+});
+
+test("a busy server (503) does not look like a bad key", async () => {
+  await connected();
+  server.intercept = () => json(503, { error: "The server is busy. Try again in a moment." });
+  await expect(client.models()).rejects.toMatchObject({
+    status: 503,
+    message: "The server is busy. Try again in a moment.",
+  });
+  expect(client.status).toBe("on");
+});
+
+test("50 seconds without anything, pings included, count as a dead connection", async () => {
+  await connected();
+  for (let i = 0; i < 5; i++) {
+    await seconds(20);
+    server.ping();
+  }
+  expect(server.attempts).toBe(1);
+  await seconds(49);
+  expect(client.status).toBe("on");
+  await seconds(1);
+  expect(client.status).toBe("off");
+  expect(server.openSockets).toBe(0); // the old one is closed, not left behind
+  await seconds(1);
+  expect(client.status).toBe("on");
+  expect(server.attempts).toBe(2);
+});
+
+test("a try that nobody answers is given up after 20 seconds, and closed if it still works later", async () => {
+  const opening = Promise.withResolvers<void>();
+  server.connecting = opening.promise;
+  client.connect();
+  await seconds(20);
+  server.connecting = Promise.resolve();
+  await seconds(1);
+  expect(client.status).toBe("on");
+  expect(server.openSockets).toBe(2);
+  opening.resolve();
+  await seconds(0);
+  expect(server.openSockets).toBe(1);
+  server.send(running);
+  expect(messages).toEqual([running]);
+});
+
+test("what is sent arrives unchanged", async () => {
+  await connected();
+  client.send(start);
+  client.send(result);
+  expect(server.received).toEqual([start, result]);
+});
+
+test("a job.start without a connection is refused at once, and never sent later", async () => {
+  client.send(start);
+  expect(messages).toEqual([{ type: "error", message: expect.stringMatching(/can't be reached.*not sent/) }]);
+  await connected();
+  await seconds(60);
+  expect(server.received).toEqual([]);
+});
+
+test("a tool result and a dismissal wait for the next connection, and go out once", async () => {
+  const dismiss = { type: "job.dismiss", job_id: JOB } as const;
+  client.send(result);
+  client.send(result);
+  client.send(dismiss);
+  expect(messages).toEqual([]);
+  await connected();
+  expect(server.received).toEqual([result, dismiss]);
+  client.send(result); // the server asked again before it had read the answer
+  expect(server.received).toHaveLength(2);
+});
+
+test("on a new connection a result can go out again, because the first one may be lost", async () => {
+  await connected();
+  client.send(result);
+  server.drop();
+  await seconds(1);
+  expect(server.received).toEqual([result]);
+  client.send(result);
+  expect(server.received).toEqual([result, result]);
+});
+
+test("a result that can't be written waits for the next connection", async () => {
+  await connected();
+  server.failsToWrite = true;
+  client.send(result);
+  await seconds(0);
+  expect(client.status).toBe("off");
+  expect(server.received).toEqual([]);
+  await seconds(1);
+  expect(server.received).toEqual([result]);
+});
+
+test("a job.start that can't be written is not sent again", async () => {
+  await connected();
+  server.failsToWrite = true;
+  client.send(start);
+  await seconds(60);
+  expect(server.received).toEqual([]);
+});
+
+test("close ends everything, and connect starts it again", async () => {
+  await connected();
+  client.close();
+  expect(server.isConnected).toBe(false);
+  await seconds(120);
+  expect(server.attempts).toBe(1);
+  await connected();
+  expect(server.attempts).toBe(2);
+});
+
+test("close while it waits or connects leaves nothing open", async () => {
+  client.connect();
+  client.close();
+  await seconds(120);
+  expect(server.attempts).toBe(1);
+  expect(server.isConnected).toBe(false);
+});
+
+test("whoever watches the status hears of every failed try", async () => {
+  const statuses: string[] = [];
+  client.onStatus((status) => statuses.push(status));
+  server.isUp = false;
+  client.connect();
+  await seconds(0);
+  server.isUp = true;
+  await seconds(1);
+  expect(statuses).toEqual(["off", "on"]);
+});
+
+test("the routes", async () => {
+  expect(await client.models()).toEqual(MODELS);
+  const created = await client.createProject(ODD);
+  expect(created).toMatchObject({ name: ODD, latest: 1, version: { n: 1, source: "start design" } });
+  expect(await client.keep(created.id, { base_version: 1, source: ODD, job_id: JOB })).toBe(2);
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ base_version: 1, source: ODD, job_id: JOB });
+  expect(await client.project(created.id)).toMatchObject({ latest: 2, version: { n: 2, source: ODD } });
+  expect(await client.projects()).toMatchObject([{ id: created.id, name: ODD, latest: 2 }]);
+  expect(server.requests).toEqual([
+    "GET /models",
+    "POST /projects",
+    `POST /projects/${created.id}/versions`,
+    `GET /projects/${created.id}`,
+    "GET /projects",
+  ]);
+});
+
+test("a request has the key in its header only, follows no redirect and uses no proxy", async () => {
+  await client.models();
+  const { url, headers, maxRedirections, proxy } = server.lastRequest!;
+  expect(headers.authorization).toBe("Bearer right-key");
+  expect(url).toBe("http://127.0.0.1:8787/models");
+  expect(maxRedirections).toBe(0);
+  expect(proxy).toEqual({ https: expect.any(String) });
+});
+
+test("a project id can't lead to another address", async () => {
+  await expect(client.project("../models")).rejects.toMatchObject({ status: 404 });
+  expect(server.requests).toEqual(["GET /projects/..%2Fmodels"]);
+});
+
+test("a version conflict can be told from other refusals", async () => {
+  const { id } = await client.createProject("Claw");
+  server.projects[0].versions.push("from another laptop");
+  const keeping = client.keep(id, { base_version: 1, source: "mine", job_id: JOB });
+  await expect(keeping).rejects.toMatchObject({ status: 409 });
+  expect(server.projects[0].versions).toEqual(["start design", "from another laptop"]);
+});
+
+test.for([
+  ["no server", "unreachable", 0, "The server can't be reached."],
+  ["an answer that got lost", "lost", 0, "The server can't be reached."],
+  ["a redirect", { status: 302, body: "" }, 302, "The server had a problem. Try again."],
+  ["an error page", { status: 502, body: "<html>Bad gateway at /srv/app.py" }, 502, "The server had a problem. Try again."],
+  ["nonsense", { status: 200, body: "{" }, 200, "The server's answer makes no sense to this app."],
+  ["another shape", json(200, [{ id: 5 }]), 200, "The server's answer makes no sense to this app."],
+] as const)("%s is told in plain words", async ([, answer, status, message]) => {
+  server.intercept = () => answer;
+  const error = await client.models().catch((error) => error);
+  expect(error).toBeInstanceOf(ServerError);
+  expect(error).toMatchObject({ status, message });
+});
+
+test("a request that nobody answers ends after 20 seconds", async () => {
+  server.intercept = () => "silent";
+  const failed = vi.fn();
+  client.models().catch(failed);
+  await seconds(19);
+  expect(failed).not.toHaveBeenCalled();
+  await seconds(2);
+  expect(failed).toHaveBeenCalledWith(expect.objectContaining({ status: 0 }));
+});
