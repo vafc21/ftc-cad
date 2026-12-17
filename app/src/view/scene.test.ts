@@ -106,9 +106,17 @@ test.for([
 ])("a small file can't ask for endless lines: $faces faces in $parts parts", { timeout: 60_000 }, async (shape) => {
   const glb = randomTriangles(await plateGlb(), shape); // 999,000 triangles with 3 million lines
   expect(glb.byteLength).toBeLessThan(300_000);
-  const start = performance.now();
   expect(() => readModel(glb)).toThrow(expect.objectContaining(TOO_BIG));
-  expect(performance.now() - start).toBeLessThan(2000);
+});
+
+test("the search for lines stops at the limit, not at the end of the part", () => {
+  const part = new THREE.BoxGeometry(1, 1, 1, 100, 100, 100).toNonIndexed(); // 120,000 triangles
+  const { position } = part.attributes;
+  for (let i = 0; i < position.count; i++) position.setX(i, i); // now none of them touch
+  part.setIndex(Array.from({ length: position.count }, (_, i) => i));
+  const reads = [vi.spyOn(part.index!, "getX"), vi.spyOn(position, "getX")];
+  expect(() => findEdges(part, 3000)).toThrow(expect.objectContaining(TOO_BIG));
+  for (const read of reads) expect(read.mock.calls.length).toBeLessThan(10_000); // for 1,001 triangles
 });
 
 test.for(["plate", "nested", "loose-line", "loose-points", "loose-mixed"])(

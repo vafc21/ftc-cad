@@ -6,6 +6,7 @@ const SHARP = Math.cos(THREE.MathUtils.degToRad(25));
 /** Corners of triangles are the same if they are equal in steps of 0.0001 mm. */
 const STEPS_PER_MM = 10_000;
 const MATCHED = -1;
+const UNKNOWN = -1;
 
 /**
  * The lines of a part, as x, y and z of both ends: where two triangles meet at a sharp corner, and
@@ -20,13 +21,18 @@ export function findEdges({ index, attributes: { position } }: THREE.BufferGeome
 
   // One number for each place, because the faces of a part have their own copies of shared corners.
   const places = new Map<string, number>();
-  const placeOf = Float64Array.from({ length: position.count }, (_, i) => {
-    const [x, y, z] = [position.getX(i), position.getY(i), position.getZ(i)].map((mm) => Math.round(mm * STEPS_PER_MM));
-    const key = `${x},${y},${z}`;
-    const place = places.get(key) ?? places.size;
-    places.set(key, place);
-    return place;
-  });
+  const known = new Float64Array(position.count).fill(UNKNOWN);
+  const placeOf = (corner: number): number => {
+    if (known[corner] === UNKNOWN) {
+      const [x, y, z] = [position.getX(corner), position.getY(corner), position.getZ(corner)].map((mm) =>
+        Math.round(mm * STEPS_PER_MM),
+      );
+      const key = `${x},${y},${z}`;
+      known[corner] = places.get(key) ?? places.size;
+      places.set(key, known[corner]);
+    }
+    return known[corner];
+  };
 
   const normals = new Float64Array(index!.count);
   const [a, b, c, normal] = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
@@ -41,7 +47,7 @@ export function findEdges({ index, attributes: { position } }: THREE.BufferGeome
   let open = 0;
   for (let triangle = 0; triangle < index!.count; triangle += 3) {
     const corners = [index!.getX(triangle), index!.getX(triangle + 1), index!.getX(triangle + 2)];
-    const at = corners.map((corner) => placeOf[corner]);
+    const at = corners.map(placeOf);
     if (at[0] === at[1] || at[1] === at[2] || at[2] === at[0]) continue; // it has no area
     a.fromBufferAttribute(position, corners[0]);
     b.fromBufferAttribute(position, corners[1]);
@@ -49,8 +55,8 @@ export function findEdges({ index, attributes: { position } }: THREE.BufferGeome
     THREE.Triangle.getNormal(a, b, c, normal).toArray(normals, triangle);
     for (let i = 0; i < 3; i++) {
       const next = (i + 1) % 3;
-      const edge = at[i] * places.size + at[next];
-      const back = at[next] * places.size + at[i];
+      const edge = at[i] * position.count + at[next];
+      const back = at[next] * position.count + at[i];
       const other = edges.get(back) ?? MATCHED;
       if (other !== MATCHED) {
         if (turn(triangle, other - (other % 3)) <= SHARP) addLine(corners[i], corners[next]);
