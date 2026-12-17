@@ -1,4 +1,4 @@
-"""Projects, versions and laptop keys, in one SQLite file."""
+"""Projects, versions, jobs and laptop keys, in one SQLite file."""
 from __future__ import annotations
 
 import hashlib
@@ -57,6 +57,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT NOT NULL,
     PRIMARY KEY (project_id, model)
 );
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    laptop_id TEXT NOT NULL REFERENCES laptops(id),
+    state TEXT NOT NULL,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -80,6 +88,13 @@ def _now() -> str:
 
 def _hash(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
+
+
+_JOB = "id, project_id, laptop_id, state, reason"
+
+
+def _job(row: tuple) -> dict:
+    return dict(zip(_JOB.split(", "), row))
 
 
 class Store:
@@ -248,3 +263,42 @@ class Store:
                 "ON CONFLICT(project_id, model) DO UPDATE SET session_id=excluded.session_id",
                 (project_id, model, session_id),
             )
+
+    def clear_session(self, project_id: str, model: str) -> None:
+        with self._tx() as db:
+            db.execute("DELETE FROM sessions WHERE project_id=? AND model=?", (project_id, model))
+
+    # jobs
+
+    def add_job(self, job_id: str, project_id: str, laptop_id: str) -> None:
+        with self._tx() as db:
+            self._need_project(db, project_id)
+            db.execute(
+                "INSERT INTO jobs (id, project_id, laptop_id, state, created_at) VALUES (?,?,?,'queued',?)",
+                (job_id, project_id, laptop_id, _now()),
+            )
+
+    def set_job_state(self, job_id: str, state: str, reason: str | None = None) -> None:
+        with self._tx() as db:
+            db.execute("UPDATE jobs SET state=?, reason=? WHERE id=?", (state, reason, job_id))
+
+    def get_job(self, job_id: str) -> dict | None:
+        with self._tx(write=False) as db:
+            row = db.execute(f"SELECT {_JOB} FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return _job(row) if row else None
+
+    def fail_running_jobs(self, reason: str) -> list[dict]:
+        """For the start of the server: fails every unfinished job. Returns each laptop's newest job
+        of a project if it ended this way, now or at an earlier start, since the laptop may not
+        have connected in between to hear about it."""
+        with self._tx() as db:
+            db.execute(
+                "UPDATE jobs SET state='failed', reason=? WHERE state NOT IN ('done','failed','stopped')",
+                (reason,),
+            )
+            rows = db.execute(
+                f"SELECT {_JOB} FROM jobs WHERE state='failed' AND reason=? AND rowid IN "
+                "(SELECT MAX(rowid) FROM jobs GROUP BY project_id, laptop_id) ORDER BY rowid",
+                (reason,),
+            ).fetchall()
+        return [_job(row) for row in rows]

@@ -286,3 +286,64 @@ def test_project_names_are_stored_stripped_and_cannot_be_blank(store):
         with pytest.raises(ValueError, match="name"):
             store.create_project(blank, "subsystem")
     assert len(store.list_projects()) == 1
+
+
+def test_a_cleared_session_is_gone_and_the_others_stay(store):
+    project = store.create_project("a", "subsystem")
+    store.set_session(project, "opus", "s1")
+    store.set_session(project, "gpt", "g1")
+    store.clear_session(project, "opus")
+    assert store.get_session(project, "opus") is None
+    assert store.get_session(project, "gpt") == "g1"
+    store.clear_session(project, "opus")   # nothing there: fine
+
+
+@pytest.fixture
+def desk(store):
+    return store.laptop_for_key(store.add_laptop("desk"))
+
+
+def new_job(store, project, laptop, state=None, reason=None):
+    job = str(uuid.uuid4())
+    store.add_job(job, project, laptop)
+    if state is not None:
+        store.set_job_state(job, state, reason)
+    return job
+
+
+def test_a_job_is_queued_and_changes_state(store, desk):
+    project = store.create_project("a", "subsystem")
+    job = new_job(store, project, desk)
+    assert store.get_job(job) == {
+        "id": job, "project_id": project, "laptop_id": desk, "state": "queued", "reason": None}
+    store.set_job_state(job, "failed", "The limit is reached.")
+    assert store.get_job(job)["state"] == "failed"
+    assert store.get_job(job)["reason"] == "The limit is reached."
+    assert store.get_job(str(uuid.uuid4())) is None
+
+
+def test_jobs_left_unfinished_are_failed_and_returned(store, desk, db_path):
+    projects = [store.create_project(name, "subsystem") for name in "abcdef"]
+    left = [new_job(store, projects[0], desk), new_job(store, projects[1], desk, "running"),
+            new_job(store, projects[2], desk, "waiting_laptop")]
+    ended = [new_job(store, projects[3], desk, "done"), new_job(store, projects[4], desk, "stopped"),
+             new_job(store, projects[5], desk, "failed", "Another reason.")]
+    cut_off = Store(db_path).fail_running_jobs("The server was restarted.")
+    assert [job["id"] for job in cut_off] == left
+    assert all(job["state"] == "failed" and job["reason"] == "The server was restarted." for job in cut_off)
+    assert store.get_job(left[0]) == cut_off[0]
+    assert [store.get_job(job)["state"] for job in ended] == ["done", "stopped", "failed"]
+    assert store.get_job(ended[2])["reason"] == "Another reason."
+
+
+def test_a_cut_off_job_is_returned_again_until_a_newer_one_replaces_it(store, desk):
+    """The server may restart twice before the laptop connects and hears about it."""
+    project = store.create_project("a", "subsystem")
+    old = new_job(store, project, desk, "running")
+    assert [job["id"] for job in store.fail_running_jobs("Restarted.")] == [old]
+    assert [job["id"] for job in store.fail_running_jobs("Restarted.")] == [old]
+    other = store.laptop_for_key(store.add_laptop("other"))
+    new_job(store, project, other, "done")   # another laptop's job says nothing to this one
+    assert [job["id"] for job in store.fail_running_jobs("Restarted.")] == [old]
+    new_job(store, project, desk, "done")
+    assert store.fail_running_jobs("Restarted.") == []
