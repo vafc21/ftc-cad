@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{
     ACCESS_MODE, ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
-    SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_W,
+    SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_W,
 };
 use windows::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
@@ -217,28 +217,46 @@ fn remove_access(path: &Path, sid: &Sid) -> Result<()> {
     Ok(())
 }
 
-/// Lets all app packages read and run the engine. This also changes the files already there,
-/// which takes a while, but only the first time.
+/// Lets all app packages read and run the engine. Every file is changed, which takes a moment,
+/// but only the first time.
 ///
-/// First the folder gets an entry that only its contents inherit. When they all have it, the
-/// folder gets an entry for itself. So that second entry means that the work was finished, and
-/// the next start repairs one that was cut off.
+/// The folder itself comes last. So its entries mean that the work was finished, and the next
+/// start repairs one that was cut off. They are two separate entries, for the folder and for
+/// new files in it, because a single one for both could also come from somewhere else and say
+/// nothing about the files that are there.
 fn share_engine(folder: &Path) -> Result<()> {
-    let folder = HSTRING::from(folder);
+    let name = HSTRING::from(folder);
     let all_packages = Sid::all_app_packages()?;
-    let list = AccessList::of(&folder)?;
-    let entries = list.entries(&all_packages, READ_AND_RUN)?;
+    let entries = AccessList::of(&name)?.entries(&all_packages, READ_AND_RUN)?;
     if entries.contains(&NO_INHERITANCE) && entries.iter().any(reaches_contents) {
         return Ok(());
     }
-    let contents = SUB_CONTAINERS_AND_OBJECTS_INHERIT | INHERIT_ONLY;
-    let list = list.with(&all_packages, READ_AND_RUN, SET_ACCESS, contents)?;
-    let (kind, what) = (SE_FILE_OBJECT, DACL_SECURITY_INFORMATION);
-    // SAFETY: the pointer in `list` is valid for as long as `list`.
-    unsafe { SetNamedSecurityInfoW(&folder, kind, what, None, None, Some(list.acl), None).ok()? };
-    AccessList::of(&folder)?
+    share_contents(folder, &all_packages)?;
+    let new_files = SUB_CONTAINERS_AND_OBJECTS_INHERIT | INHERIT_ONLY;
+    AccessList::of(&name)?
+        .with(&all_packages, READ_AND_RUN, SET_ACCESS, new_files)?
         .with(&all_packages, READ_AND_RUN, GRANT_ACCESS, NO_INHERITANCE)?
-        .set_on(&folder)
+        .set_on(&name)
+}
+
+/// Looks at every file. Windows can pass a folder's entry on to the contents by itself, but that
+/// left them closed when the folder already had an entry, so it would not repair anything.
+fn share_contents(folder: &Path, sid: &Sid) -> Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let mut flags = NO_INHERITANCE;
+        if entry.file_type()?.is_dir() {
+            share_contents(&entry.path(), sid)?;
+            flags = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+        }
+        let name = HSTRING::from(entry.path().as_path());
+        let list = AccessList::of(&name)?;
+        if !list.entries(sid, READ_AND_RUN)?.iter().any(is_for_itself) {
+            list.with(sid, READ_AND_RUN, GRANT_ACCESS, flags)?
+                .set_on(&name)?;
+        }
+    }
+    Ok(())
 }
 
 /// Gives this project's profile its job folder. Only the folder itself is changed and new files
@@ -247,13 +265,17 @@ fn open_job_dir(folder: &Path, profile: &Sid) -> Result<()> {
     let folder = HSTRING::from(folder);
     let list = AccessList::of(&folder)?;
     let entries = list.entries(profile, FULL)?;
-    let here = entries.iter().any(|flags| !flags.contains(INHERIT_ONLY));
-    if here && entries.iter().any(reaches_contents) {
+    if entries.iter().any(is_for_itself) && entries.iter().any(reaches_contents) {
         return Ok(());
     }
     let here_and_contents = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
     list.with(profile, FULL, GRANT_ACCESS, here_and_contents)?
         .set_on(&folder)
+}
+
+/// Whether an entry with these flags counts for the file or folder that has it.
+fn is_for_itself(flags: &ACE_FLAGS) -> bool {
+    !flags.contains(INHERIT_ONLY)
 }
 
 /// Whether new files and folders inside inherit an entry with these flags.
@@ -710,27 +732,29 @@ mod tests {
     #[test]
     fn a_half_set_engine_folder_is_repaired() {
         let all_packages = Sid::all_app_packages().unwrap();
-        let contents = SUB_CONTAINERS_AND_OBJECTS_INHERIT | INHERIT_ONLY;
-        // The folder has one of these entries, but the change never got to what is inside.
-        for flags in [SUB_CONTAINERS_AND_OBJECTS_INHERIT, contents] {
+        let is_open = |path: &Path| {
+            let entries = entries(path, &all_packages, READ_AND_RUN);
+            entries.iter().any(is_for_itself)
+        };
+        // One folder has an entry that its contents should have too, but do not.
+        for half_set in ["", "Lib"] {
             let folder = tempfile::TempDir::new().unwrap();
-            let (inside, file) = (folder.path().join("Lib"), folder.path().join("Lib/os.py"));
+            let (inside, file) = (folder.path().join("Lib"), folder.path().join(r"Lib\os.py"));
             fs::create_dir(&inside).unwrap();
             fs::write(&file, "").unwrap();
-            let name = HSTRING::from(folder.path());
+            let name = HSTRING::from(folder.path().join(half_set).as_path());
+            let both = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
             let list = AccessList::of(&name).unwrap();
-            list.with(&all_packages, READ_AND_RUN, GRANT_ACCESS, flags)
-                .unwrap()
-                .set_on(&name)
-                .unwrap();
-            assert!(entries(&inside, &all_packages, READ_AND_RUN).is_empty());
+            let list = list.with(&all_packages, READ_AND_RUN, GRANT_ACCESS, both);
+            list.unwrap().set_on(&name).unwrap();
+            assert!(is_open(&folder.path().join(half_set)) && !is_open(&file));
 
             share_engine(folder.path()).unwrap();
             for path in [folder.path(), &inside, &file] {
-                let usable = entries(path, &all_packages, READ_AND_RUN)
-                    .iter()
-                    .any(|flags| !flags.contains(INHERIT_ONLY));
-                assert!(usable, "{path:?} stays closed");
+                assert!(
+                    is_open(path),
+                    "half-set {half_set:?}: {path:?} stays closed"
+                );
             }
         }
     }
