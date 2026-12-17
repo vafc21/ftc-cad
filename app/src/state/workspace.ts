@@ -1,0 +1,417 @@
+/**
+ * Connects the sessions with the server, the engine and the settings. The screen reads the state
+ * with `useSyncExternalStore` and calls the methods; it does not wait for anything itself.
+ */
+import { runDesign } from "../lib/engine";
+import type { Effort, ServerMessage, ToolCall, ToolResult } from "../lib/protocol";
+import {
+  type Model,
+  type Project,
+  type ProjectInfo,
+  ServerClient,
+  ServerError,
+  type Status,
+  UNREACHABLE,
+} from "../lib/serverClient";
+import { type Settings, loadSettings, saveChoices, saveServer } from "../lib/settings";
+import { type ToolDeps, handleToolCall } from "../lib/toolCalls";
+import { takePictures } from "../view/pictures";
+import { type SessionEvent, type SessionState, type Sessions, isBusy, isFinal, reduce } from "./session";
+
+export interface WorkspaceState {
+  /** The address that was saved. `undefined` until the settings are loaded. */
+  url?: string | null;
+  hasKey: boolean;
+  /** Whether the key is still there after a restart of the app. */
+  keepsKey: boolean;
+  /** "none": there is no address or no key yet. "connecting": the first try is not over. */
+  connection: "none" | "connecting" | Status;
+  models: Model[];
+  projects: ProjectInfo[];
+  /** `null` while the example is shown. */
+  openId: string | null;
+  sessions: Sessions;
+  model: string | null;
+  effort: Effort;
+}
+
+export const CONFLICT = "This project changed on another laptop. Your change was not saved over it.";
+const BAD_KEY = "The server doesn't know this laptop's key. Change it in Settings.";
+const KEEP_AGAIN = "The server didn't answer. Your change is still here: press Keep again.";
+const MAYBE_KEPT = "The server may have kept this change already. Try again when it can be reached.";
+const MAYBE_MADE = `${UNREACHABLE} The project may have been made, so look at the list before you try again.`;
+const SEND_AGAIN = "The server didn't answer your message. Send it again.";
+const APP_PROBLEM = "Something went wrong in the app. Try again.";
+
+/** For the answer to a message. */
+const ANSWER_MS = 30_000;
+/** After a reconnect the server first sends all that it has. If a message got there, its job is among it. */
+const REPLAY_MS = 10_000;
+/** After a reconnect `done` comes before the change, so an answer without one is not read at once. */
+const READ_MS = 10_000;
+const RETRY_MS = 5_000;
+/** Answers to tool calls that are kept, in case the server asks again. Pictures have up to 1 MB. */
+const MAX_ANSWERS = 8;
+
+const isEffort = (value: string | null): value is Effort => ["medium", "high", "max"].includes(value!);
+
+export const openSession = ({ openId, sessions }: WorkspaceState): SessionState | null =>
+  (openId !== null && sessions[openId]) || null;
+
+/** In words for the user. `null` if a message can be sent. */
+export function whyNotSend(state: WorkspaceState): string | null {
+  const session = openSession(state);
+  if (state.connection === "bad_key") return BAD_KEY;
+  if (state.connection !== "on") return UNREACHABLE;
+  if (!session || session.version === null) return "Open a project first.";
+  if (isBusy(session)) return "You can send the next message when this one is done.";
+  if (Object.values(state.sessions).some(({ isSending }) => isSending)) {
+    return "Your message in another project is still on its way.";
+  }
+  if (session.proposal) return "Keep or undo the change first.";
+  if (state.model === null) return "Pick a model.";
+  return null;
+}
+
+export class Workspace {
+  #state: WorkspaceState = {
+    hasKey: false,
+    keepsKey: true,
+    connection: "none",
+    models: [],
+    projects: [],
+    openId: null,
+    sessions: {},
+    model: null,
+    effort: "high",
+  };
+  #listeners = new Set<() => void>();
+  #client: ServerClient | null = null;
+  #lastProject: string | null = null;
+  /** Counts what was opened, so that a slow answer does not open an older choice. */
+  #opened = 0;
+  #tools: ToolDeps;
+  #answers = new Map<string, Promise<ToolResult>>();
+  /** The finished job on screen that will count as read soon. */
+  #reading: string | null = null;
+  #timers: { answer?: Timer; read?: Timer; retry?: Timer } = {};
+
+  constructor(tools: Pick<ToolDeps, "runDesign" | "takePictures"> = { runDesign, takePictures }) {
+    this.#tools = { ...tools, lastRuns: new Map() };
+  }
+
+  getState = (): WorkspaceState => this.#state;
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.#listeners.add(listener);
+    return () => void this.#listeners.delete(listener);
+  };
+
+  start(): void {
+    const start = {};
+    this.#currentStart = start;
+    loadSettings().then(
+      (settings) => {
+        if (this.#currentStart === start) this.#use(settings);
+      },
+      (error) => {
+        console.error(error);
+        this.#set({ url: null });
+      },
+    );
+  }
+  #currentStart: object | null = null;
+
+  stop(): void {
+    this.#currentStart = null;
+    this.#disconnect();
+    this.#set({ connection: "none" });
+  }
+
+  // ---- settings; a returned text says what is wrong ----
+
+  async saveServer(address: string, key: string): Promise<string | null> {
+    const oldUrl = this.#state.url;
+    let settings: Settings;
+    try {
+      settings = await saveServer(address, key);
+    } catch (error) {
+      return typeof error === "string" ? error : APP_PROBLEM;
+    }
+    // To another server, or with another key, this laptop's jobs are not known.
+    if (settings.url !== oldUrl || key) this.#set({ sessions: {}, openId: null, models: [], projects: [] });
+    this.#use(settings);
+    return null;
+  }
+
+  choose(choice: { model?: string | null; effort?: Effort }): void {
+    this.#set(choice);
+    this.#saveChoices();
+  }
+
+  #use({ url, key, keepsKey, lastProject, model, effort }: Settings): void {
+    this.#disconnect();
+    this.#lastProject = lastProject;
+    this.#set({ url, hasKey: key !== null, keepsKey, model, effort: isEffort(effort) ? effort : "high" });
+    if (url === null || key === null) return this.#set({ connection: "none" });
+    const client = new ServerClient({ url, key });
+    this.#client = client;
+    client.on((message) => this.#receive(client, message));
+    client.onStatus((status) => this.#connectionIs(status));
+    this.#set({ connection: "connecting" });
+    client.connect();
+  }
+
+  #saveChoices(): void {
+    const { model, effort } = this.#state;
+    saveChoices({ lastProject: this.#lastProject, model, effort }).catch(console.error);
+  }
+
+  // ---- connection ----
+
+  #disconnect(): void {
+    this.#client?.close();
+    this.#client = null;
+    for (const timer of Object.values(this.#timers)) clearTimeout(timer);
+    this.#reading = null;
+  }
+
+  #connectionIs(status: Status): void {
+    this.#set({ connection: status });
+    clearTimeout(this.#timers.retry);
+    if (status === "on") {
+      this.#giveUpOnMessageAfter(REPLAY_MS);
+      void this.#refresh();
+      return;
+    }
+    this.#dispatch({ type: "disconnected" });
+    if (status === "bad_key") this.#dispatch({ type: "unanswered", notice: BAD_KEY });
+  }
+
+  /** Asks for all that may have changed while there was no connection. */
+  async #refresh(): Promise<void> {
+    const client = this.#client!;
+    try {
+      const [models, projects] = await Promise.all([client.models(), client.projects()]);
+      if (this.#client !== client) return;
+      const { model, openId } = this.#state;
+      this.#set({ models, projects, model: models.some(({ id }) => id === model) ? model : null });
+      if (openId !== null) await this.#lookUp(openId);
+      else if (this.#lastProject !== null) await this.#openLast(this.#lastProject);
+    } catch (error) {
+      if (this.#client !== client || client.status !== "on") return; // the next connection does it
+      console.warn("The server did not tell everything:", (error as Error).message);
+      this.#timers.retry = setTimeout(() => void this.#refresh(), RETRY_MS);
+    }
+  }
+
+  async #openLast(id: string): Promise<void> {
+    const opened = this.#opened;
+    try {
+      await this.#lookUp(id);
+    } catch (error) {
+      if ((error as ServerError).status !== 404) throw error;
+      this.#lastProject = null;
+      return;
+    }
+    if (this.#opened === opened) this.#show(id);
+  }
+
+  // ---- projects; a returned text says what is wrong ----
+
+  async open(id: string): Promise<string | null> {
+    const opened = ++this.#opened;
+    const isKnown = (this.#state.sessions[id]?.version ?? null) !== null;
+    if (isKnown) this.#show(id);
+    try {
+      await this.#lookUp(id);
+    } catch (error) {
+      return isKnown ? null : (error as Error).message;
+    }
+    if (!isKnown && this.#opened === opened) this.#show(id);
+    return null;
+  }
+
+  async create(name: string): Promise<string | null> {
+    const opened = ++this.#opened;
+    const client = this.#client;
+    if (!client) return UNREACHABLE;
+    let project: Project;
+    try {
+      project = await client.createProject(name);
+    } catch (error) {
+      const { status, message } = error as ServerError;
+      void this.refreshProjects();
+      return status === 0 ? MAYBE_MADE : message;
+    }
+    if (this.#client !== client) return null;
+    this.#set({ projects: [...this.#state.projects.filter(({ id }) => id !== project.id), project] });
+    this.#dispatch({ type: "opened", project, version: project.version });
+    if (this.#opened === opened) this.#show(project.id);
+    return null;
+  }
+
+  async refreshProjects(): Promise<void> {
+    const client = this.#client;
+    const projects = await client?.projects().catch(() => null);
+    if (projects && this.#client === client) this.#set({ projects });
+  }
+
+  /** Rejects with a ServerError. */
+  async #lookUp(id: string): Promise<void> {
+    const client = this.#client;
+    if (!client) throw new ServerError(0, UNREACHABLE);
+    const project = await client.project(id);
+    if (this.#client === client) this.#dispatch({ type: "opened", project, version: project.version });
+  }
+
+  #show(id: string): void {
+    this.#set({ openId: id });
+    this.#watchReading();
+    if (this.#lastProject === id) return;
+    this.#lastProject = id;
+    this.#saveChoices();
+  }
+
+  // ---- what the user does with the open project ----
+
+  type(text: string): void {
+    const session = openSession(this.#state);
+    if (session && !session.isSending) this.#dispatch({ type: "typed", projectId: session.project.id, text });
+  }
+
+  send(): void {
+    const session = openSession(this.#state);
+    const { model, effort } = this.#state;
+    if (!session?.draft.trim() || whyNotSend(this.#state) !== null) return;
+    this.#dispatch({ type: "sent", projectId: session.project.id });
+    this.#giveUpOnMessageAfter(ANSWER_MS);
+    this.#client!.send({
+      type: "job.start",
+      project_id: session.project.id,
+      base_version: session.version!,
+      message: session.draft,
+      model: model!,
+      effort,
+    });
+  }
+
+  stopJob(): void {
+    const session = openSession(this.#state);
+    const job = session?.job;
+    if (!job || isFinal(job.state) || job.isStopping || this.#state.connection !== "on") return;
+    this.#dispatch({ type: "stopping", projectId: session.project.id });
+    this.#client!.send({ type: "job.stop", job_id: job.id });
+  }
+
+  async keep(): Promise<void> {
+    const session = openSession(this.#state);
+    if (!session?.proposal || !session.job || session.proposal.isKeeping || !isFinal(session.job.state)) return;
+    const { proposal, job } = session;
+    const projectId = session.project.id;
+    const failed = (notice: string, isUnsure = false) =>
+      this.#dispatch({ type: "notKept", projectId, notice, isUnsure });
+    this.#dispatch({ type: "keeping", projectId });
+    try {
+      if (!this.#client) throw new ServerError(0, UNREACHABLE);
+      const { source, baseVersion } = proposal;
+      const version = { base_version: baseVersion, source, job_id: job.id };
+      this.#dispatch({ type: "kept", projectId, n: await this.#client.keep(projectId, version) });
+    } catch (error) {
+      const { status, message } = error as ServerError;
+      if (status === 0) return failed(KEEP_AGAIN, true);
+      if (status !== 409) return failed(message);
+      // Either another laptop was faster, or an earlier Keep had worked and only its answer got lost.
+      // Then this ends with the change as the newest version, and `notKept` does nothing.
+      await this.#lookUp(projectId).then(
+        () => failed(CONFLICT),
+        () => failed(KEEP_AGAIN, true),
+      );
+    }
+  }
+
+  async undo(): Promise<void> {
+    const session = openSession(this.#state);
+    if (!session?.proposal || !session.job || session.proposal.isKeeping) return;
+    const projectId = session.project.id;
+    if (session.proposal.isUnsure) {
+      this.#dispatch({ type: "keeping", projectId });
+      try {
+        await this.#lookUp(projectId);
+      } catch {
+        return this.#dispatch({ type: "notKept", projectId, notice: MAYBE_KEPT, isUnsure: true });
+      }
+      if (!this.#state.sessions[projectId]?.proposal) return; // it was kept, and a kept version stays
+    }
+    this.#dispatch({ type: "undone", projectId });
+    this.#client?.send({ type: "job.dismiss", job_id: session.job.id });
+  }
+
+  // ---- messages from the server ----
+
+  #receive(client: ServerClient, message: ServerMessage): void {
+    if (message.type === "tool.call") return this.#answer(client, message);
+    if (message.type === "error") {
+      // It does not say what it is about. Only one message is on its way at a time, see `whyNotSend`.
+      // Otherwise it is about a Stop that came too late, and the end of that job comes as usual.
+      const isRefusal = Object.values(this.#state.sessions).some(({ isSending }) => isSending);
+      return this.#dispatch(isRefusal ? { type: "refused", notice: message.message } : { type: "disconnected" });
+    }
+    this.#dispatch({ type: "message", message });
+    if (message.type === "job.state" && isFinal(message.state)) {
+      const { job, earlier } = this.#state.sessions[message.project_id];
+      const isSettled = [...earlier, job].some((known) => known?.id === message.job_id && known.settled);
+      // The server still has it, so it did not hear of that.
+      if (isSettled) client.send({ type: "job.dismiss", job_id: message.job_id });
+    }
+    this.#watchReading();
+  }
+
+  /** The same call can come again after a reconnect, also while it still runs. */
+  #answer(client: ServerClient, call: ToolCall): void {
+    let answer = this.#answers.get(call.call_id);
+    if (!answer) {
+      answer = handleToolCall(call, this.#tools);
+      this.#answers.set(call.call_id, answer);
+      if (this.#answers.size > MAX_ANSWERS) this.#answers.delete(this.#answers.keys().next().value!);
+    }
+    void answer.then((result) => client.send(result));
+  }
+
+  #giveUpOnMessageAfter(ms: number): void {
+    clearTimeout(this.#timers.answer);
+    this.#timers.answer = setTimeout(() => this.#dispatch({ type: "unanswered", notice: SEND_AGAIN }), ms);
+  }
+
+  /** The end of a job without a change counts as read once it was on screen. Then the server forgets it. */
+  #watchReading(): void {
+    const session = openSession(this.#state);
+    const job = session?.job;
+    const isUnread = job && isFinal(job.state) && !job.settled && !session.proposal;
+    if (isUnread && this.#reading === job.id) return;
+    clearTimeout(this.#timers.read);
+    this.#reading = isUnread ? job.id : null;
+    if (!isUnread) return;
+    const client = this.#client;
+    const read = () => {
+      this.#reading = null;
+      this.#dispatch({ type: "read", projectId: session.project.id });
+      client?.send({ type: "job.dismiss", job_id: job.id });
+    };
+    if (job.state === "done") this.#timers.read = setTimeout(read, READ_MS);
+    else read();
+  }
+
+  // ---- state ----
+
+  #dispatch(event: SessionEvent): void {
+    this.#set({ sessions: reduce(this.#state.sessions, event) });
+  }
+
+  #set(change: Partial<WorkspaceState>): void {
+    this.#state = { ...this.#state, ...change };
+    for (const listener of [...this.#listeners]) listener();
+  }
+}
+
+type Timer = ReturnType<typeof setTimeout>;

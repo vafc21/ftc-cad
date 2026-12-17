@@ -1,0 +1,24 @@
+/** What the app remembers. src-tauri/src/settings.rs checks and stores it. */
+import { invoke } from "@tauri-apps/api/core";
+
+export interface Choices {
+  lastProject: string | null;
+  model: string | null;
+  effort: string | null;
+}
+
+export interface Settings extends Choices {
+  url: string | null;
+  key: string | null;
+  /** Whether the key is still there after a restart of the app. */
+  keepsKey: boolean;
+}
+
+export const loadSettings = (): Promise<Settings> => invoke("load_settings");
+
+/** Without a key, the saved one stays. Rejects with a sentence for the user. */
+export const saveServer = (address: string, key: string): Promise<Settings> =>
+  invoke("save_server", { address, key: key || null });
+
+export const saveChoices = ({ lastProject, model, effort }: Choices): Promise<void> =>
+  invoke("save_choices", { choices: { lastProject, model, effort } });

@@ -189,7 +189,7 @@ test("if the newest version is the open change, it was kept and only the answer 
   const keeping = run([
     ...proposed,
     { type: "keeping", projectId: A },
-    { type: "notKept", projectId: A, notice: "No answer." },
+    { type: "notKept", projectId: A, notice: "No answer.", isUnsure: true },
   ]);
   expect(keeping[A]).toMatchObject({ notice: "No answer.", proposal: { source: "new", isKeeping: false } });
   const session = run([opened(A, 2, "new")], keeping)[A];

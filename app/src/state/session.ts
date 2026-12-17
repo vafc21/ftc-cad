@@ -29,6 +29,8 @@ export interface Proposal {
   report: Report;
   baseVersion: number;
   isKeeping: boolean;
+  /** Keep was tried and got no answer, so the server may have kept it. */
+  isUnsure?: boolean;
 }
 
 export interface SessionState {
@@ -65,7 +67,7 @@ export type SessionEvent =
   | { type: "disconnected" }
   | { type: "keeping"; projectId: string }
   | { type: "kept"; projectId: string; n: number }
-  | { type: "notKept"; projectId: string; notice: string }
+  | { type: "notKept"; projectId: string; notice: string; isUnsure: boolean }
   | { type: "undone"; projectId: string }
   | { type: "read"; projectId: string };
 
@@ -116,9 +118,9 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
     case "disconnected": // the wish to stop may not have arrived
       return changeAll((s) => withJob(s, { isStopping: false }));
     case "keeping":
-      return change(event.projectId, (s) => withProposal(s, { isKeeping: true }, undefined));
+      return change(event.projectId, (s) => withProposal(s, { isKeeping: true }));
     case "notKept":
-      return change(event.projectId, (s) => withProposal(s, { isKeeping: false }, event.notice));
+      return change(event.projectId, (s) => withProposal(s, { isKeeping: false, isUnsure: event.isUnsure }, event.notice));
     case "kept":
       return change(event.projectId, (s) => kept(s, event.n));
     case "undone":
