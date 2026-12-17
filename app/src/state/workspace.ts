@@ -131,6 +131,8 @@ export class Workspace {
   /** The jobs whose end was told on this connection. */
   #ended = new Set<string>();
   #timers: { answer?: Timer; read?: Timer; retry?: Timer; opening?: Timer; usage?: Timer } = {};
+  /** An older server without usage is not asked again until the next connection. */
+  #hasNoUsage = false;
   /** The last job that ended, until the usage was read after it. `cli` is the program that ran it. */
   #lastEnd: { at: number; cli?: string } | null = null;
 
@@ -251,6 +253,7 @@ export class Workspace {
     if (status === "on") {
       this.#giveUpOnMessageAfter(REPLAY_MS);
       void this.#refresh();
+      this.#hasNoUsage = false; // it may have been updated
       void this.refreshUsage();
       return;
     }
@@ -301,12 +304,15 @@ export class Workspace {
   async #askUsage(waits: number[]): Promise<void> {
     clearTimeout(this.#timers.usage);
     const client = this.#client;
-    if (!client) return;
+    if (!client || this.#hasNoUsage) return;
     let plans: Plan[] | null = null;
     try {
       plans = await client.usage();
     } catch (error) {
-      if ((error as ServerError).status === 404) return; // an older server
+      if ((error as ServerError).status === 404) {
+        if (this.#client === client) this.#hasNoUsage = true;
+        return;
+      }
     }
     if (this.#client !== client) return;
     if (plans) {

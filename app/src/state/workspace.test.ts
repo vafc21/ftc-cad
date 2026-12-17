@@ -1280,4 +1280,13 @@ test("a usage that can't be read leaves the last one, and does not disturb anyth
   server.requests = [];
   await seconds(30);
   expect(usageRequests()).toBe(0);
+  // Nor when the list opens or a job ends (both call this), until the next connection.
+  await workspace.refreshUsage();
+  expect(usageRequests()).toBe(0);
+  server.drop();
+  await seconds(2);
+  expect(workspace.getState().connection).toBe("on");
+  expect(usageRequests()).toBe(1);
+  await workspace.refreshUsage();
+  expect(usageRequests()).toBe(1);
 });
