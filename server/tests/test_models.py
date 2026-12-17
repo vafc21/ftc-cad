@@ -65,6 +65,13 @@ def test_ranks_follow_the_scores_and_the_order_of_the_file_stays(read):
     assert [m.ranks["max"] and m.ranks["max"].rank for m in models] == [None, None, None, None, 1]
 
 
+def test_blanks_around_names_and_a_mark_at_the_start_do_not_matter(read):
+    """Some editors put a byte-order mark at the start of a file."""
+    text = json.dumps({"scores_from": SOURCE, "models": [{"cli": "claude", "id": " opus\t", "label": " Claude Opus\n"}]})
+    [model] = read(b"\xef\xbb\xbf" + text.encode())
+    assert (model.id, model.label) == ("opus", "Claude Opus")
+
+
 GOOD = {"scores_from": SOURCE, "models": [entry()]}
 
 
@@ -81,6 +88,9 @@ GOOD = {"scores_from": SOURCE, "models": [entry()]}
     ({**GOOD, "models": [entry(scores={"high": {"score": float("nan")}})]}, ""),
     ({**GOOD, "models": [entry(scores={"high": {"rank": 1, "score": 0.5}})]}, "models, 1, scores, high, rank"),
     ({**GOOD, "models": [entry(), entry("b"), entry()]}, "the id opus is there twice"),
+    ({**GOOD, "models": [entry(), entry("opus ")]}, "the id opus is there twice"),
+    ({**GOOD, "models": [entry(" ")]}, "models, 1, id"),
+    ({**GOOD, "models": [entry(label="\t")]}, "models, 1, label"),
 ])
 def test_a_broken_file_is_one_plain_line(read, content, where):
     with pytest.raises(ConfigError) as error:

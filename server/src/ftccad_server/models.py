@@ -8,14 +8,17 @@ from dataclasses import dataclass
 from datetime import date
 from functools import cache
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Annotated, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from .config import ConfigError
 from .protocol import Effort
 
 MODELS_FILE = Path(__file__).with_name("models.json")
+BOM = b"\xef\xbb\xbf"   # some editors put this at the start of a file
+
+_Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 @dataclass(frozen=True)
@@ -48,8 +51,8 @@ class _Score(_Part):
 
 class _Entry(_Part):
     cli: Literal["claude", "codex"]
-    id: str = Field(min_length=1)
-    label: str = Field(min_length=1)
+    id: _Name
+    label: _Name
     is_new: bool = False
     scores: dict[Effort, _Score | None] = {}
 
@@ -85,7 +88,7 @@ def load_models() -> tuple[Model, ...]:
 
 def read_models(path: Path) -> tuple[Model, ...]:
     try:
-        file = _File.model_validate_json(path.read_bytes())
+        file = _File.model_validate_json(path.read_bytes().removeprefix(BOM))
     except OSError as error:
         raise ConfigError(f"Could not read the model list {path}: {error.strerror}.") from None
     except ValidationError as error:

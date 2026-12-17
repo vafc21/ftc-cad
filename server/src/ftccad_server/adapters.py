@@ -186,8 +186,9 @@ class ClaudeAdapter:
         ]
 
     def usage_command(self) -> list[str]:
+        # Without the last option it saves the answer, with its private part, in a file of its own.
         return ["claude", "-p", "/usage", "--output-format", "json",
-                "--restricted", "--tools", "", "--strict-mcp-config"]
+                "--restricted", "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
 
     def env(self, job_token: str) -> dict[str, str]:
         return {**clean_env(), "CAD_JOB_TOKEN": job_token, "MCP_TOOL_TIMEOUT": MCP_TIMEOUT_MS,

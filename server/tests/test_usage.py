@@ -46,6 +46,20 @@ def test_the_expected_form_of_a_session():
         Limit("session", None, 12, "2026-12-17T21:00:00+00:00")]
 
 
+@pytest.mark.parametrize("now, resets, expected", [
+    ("2026-12-17T20:10", "8:10pm", "2026-12-18T01:10:00+00:00"),   # 5 hours, the length of a session
+    ("2026-12-17T20:10", "8:11pm", None),
+    ("2026-12-17T20:10", "3pm", None),                             # ten minutes ago; not tomorrow
+    ("2026-12-18T04:30", "1am", "2026-12-18T06:00:00+00:00"),
+    ("2027-11-07T05:40", "1:30am", None),                          # the clocks go back: 1:40am, for the first time
+    ("2027-11-07T06:40", "1:30am", None),                          # and for the second time
+])
+def test_a_session_resets_within_5_hours(now, resets, expected):
+    now = datetime.fromisoformat(now).replace(tzinfo=UTC)
+    assert claude(f"Current session: 12% used · resets {resets} (America/New_York)", now=now) == [
+        Limit("session", None, 12, expected)]
+
+
 @pytest.mark.parametrize("heading, window", [
     ("session", "session"), ("day", "day"), ("week", "week"), ("month (all models)", "month"),
     ("fortnight", "other"), ("5-hour block (all models)", "other"),
@@ -97,6 +111,16 @@ def test_a_limit_for_a_model_we_do_not_have_is_left_out():
     assert claude("Current week (Mystery): 80% used", "Current week (Opus): 5% used") == [Limit("week", "opus", 5, None)]
 
 
+@pytest.mark.parametrize("ids, found", [
+    (["Opus"], "Opus"), (["claude-opus-5-5"], "claude-opus-5-5"), (["opus[1m]"], "opus[1m]"),
+    (["claude-Opus-5-5", "fable"], "claude-Opus-5-5"), (["claude-opus-5-5", "opus"], "opus"),
+    (["octopus"], None), (["opus2"], None),
+    (["claude-opus-5-5", "opus[1m]"], None),   # it could be either
+])
+def test_the_name_of_a_model_is_found_in_its_id(ids, found):
+    assert [limit.model for limit in read_claude("Current week (Opus): 5% used", ids, NOW)] == ([found] if found else [])
+
+
 def test_nothing_after_the_private_heading_is_read():
     for heading in ("What's contributing to your usage?", "What’s contributing to your limits?"):
         assert claude(WEEK, "", heading, "Current week (Opus): 99% used") == [Limit("week", None, 30, None)]
@@ -113,11 +137,11 @@ def test_text_we_cannot_read_gives_nothing(text):
 # ---- reading Codex's answer ----
 
 def codex(**limits):
-    return read_codex({"rateLimits": limits})
+    return read_codex({"rateLimits": limits}, NOW)
 
 
 def test_the_recorded_answer_of_codex():
-    assert read_codex(CODEX[-1]["result"]) == [Limit(**limit) for limit in CODEX_LIMITS]
+    assert read_codex(CODEX[-1]["result"], NOW) == [Limit(**limit) for limit in CODEX_LIMITS]
 
 
 def test_both_windows_of_codex():
@@ -140,7 +164,8 @@ def test_percentages_codex_cannot_mean(used):
                  secondary={"usedPercent": 3, "windowDurationMins": 10080}) == [Limit("week", None, 3, None)]
 
 
-@pytest.mark.parametrize("resets", ["soon", True, float("nan"), 1e300, 10**400, {}, 1797892127000])
+@pytest.mark.parametrize("resets", [
+    "soon", True, float("nan"), 1e300, 10**400, {}, 1797892127000, 0, -5, int(NOW.timestamp())])   # or not in the future
 def test_reset_times_codex_cannot_mean(resets):
     assert codex(primary={"usedPercent": 1, "windowDurationMins": 300, "resetsAt": resets})[0].resets_at is None
 
@@ -150,7 +175,7 @@ def test_reset_times_codex_cannot_mean(resets):
     {"rateLimits": {"primary": 5}},
 ])
 def test_an_answer_of_codex_without_limits_gives_nothing(answer):
-    assert read_codex(answer) == []
+    assert read_codex(answer, NOW) == []
 
 
 # ---- asking ----
@@ -381,7 +406,7 @@ async def test_the_end_of_the_answer_may_come_after_the_end_of_the_program():
     process.stdout.feed_data(text[:50])
     asyncio.get_running_loop().call_later(0.1, process.stdout.feed_data, text[50:])
     asyncio.get_running_loop().call_later(0.1, process.stdout.feed_eof)
-    assert len(await usage_module._ask_claude(process, IDS)) == 2
+    assert len(await usage_module._ask_claude(process, usage_module._Program(ClaudeAdapter(), frozenset(IDS)))) == 2
 
 
 async def test_a_program_that_is_not_installed_is_not_known(rig, monkeypatch):
@@ -393,9 +418,9 @@ async def test_a_program_that_is_not_installed_is_not_known(rig, monkeypatch):
 
 @pytest.mark.parametrize("answer", [
     {**CLAUDE, "num_turns": 1}, {**CLAUDE, "num_turns": 1, "is_error": True, "result": "secret"},
-    {name: value for name, value in CLAUDE.items() if name != "num_turns"}, [CLAUDE],
+    {**CLAUDE, "num_turns": "0"},
 ])
-async def test_claude_is_never_asked_again_if_asking_may_use_the_plan(rig, monkeypatch, caplog, tmp_path, answer):
+async def test_claude_is_never_asked_again_if_asking_used_the_plan(rig, monkeypatch, caplog, tmp_path, answer):
     monkeypatch.setattr(usage_module, "MAX_AGE_S", 0)
     rig.says("claude", tmp_path / "claude", None)
     rig.usage.job_ended("claude")
@@ -413,6 +438,88 @@ async def test_claude_is_never_asked_again_if_asking_may_use_the_plan(rig, monke
     about_claude = [record for record in caplog.records if "laude" in record.getMessage()]
     assert len(about_claude) == 1 and "restart" in about_claude[0].getMessage()
     assert "secret" not in caplog.text
+
+
+async def starts_over_time(rig, monkeypatch, hours, cli="claude"):
+    """When checks start, in hours, if a request and a finished job come every 5 minutes."""
+    clock, starts = [1000.0], []
+    monkeypatch.setattr(usage_module, "monotonic", lambda: clock[0])
+    for step in range(hours * 12):
+        before = len(rig.launches)
+        rig.usage.answer()
+        rig.usage.job_ended(cli)
+        while any(p.task is not None for p in rig.usage._programs.values()):
+            await asyncio.sleep(0.005)
+        starts += [step / 12] * rig.asked()[before:].count(cli)
+        if len(starts) > 12:
+            break   # far too many already
+        clock[0] += 300
+    return starts
+
+
+UNPROVEN = {
+    "too slow": None,
+    "a line before it": "secret\n" + json.dumps({**CLAUDE, "num_turns": 1}),
+    "JSON lines": json.dumps({"type": "system"}) + "\n" + json.dumps({**CLAUDE, "num_turns": 1}),
+    "a list": json.dumps([{**CLAUDE, "num_turns": 1}]),
+    "plain text": "You have used 30% of secret.",
+    "nothing": "",
+    "no num_turns": json.dumps({name: value for name, value in CLAUDE.items() if name != "num_turns"}),
+    "num_turns null": json.dumps({**CLAUDE, "num_turns": None}),
+}
+
+
+@pytest.mark.parametrize("form", UNPROVEN)
+async def test_claude_is_asked_once_a_day_after_3_answers_that_do_not_prove_to_be_free(
+        rig, monkeypatch, caplog, tmp_path, form):
+    monkeypatch.setattr("ftccad_server.launch.POLITE_S", 0.1)
+    if UNPROVEN[form] is None:
+        monkeypatch.setattr(usage_module, "ASK_S", 0.5)
+        rig.mode("usage_hang", "claude")
+    else:
+        rig.says("claude", tmp_path / "claude", UNPROVEN[form])
+    rig.usage._programs["codex"].never = True   # not what this is about
+    starts = await starts_over_time(rig, monkeypatch, 60)
+    assert [round(start, 2) for start in starts] == [0, 0.08, 0.17, 24.17, 48.17]
+    assert caplog.text.count("once in 24 hours") == 1 and "secret" not in caplog.text
+
+
+async def test_an_answer_that_was_free_starts_the_count_again(rig, monkeypatch, tmp_path):
+    """Also one we can't read otherwise."""
+    clock = [1000.0]
+    monkeypatch.setattr(usage_module, "monotonic", lambda: clock[0])
+
+    async def ask(content):
+        rig.says("claude", tmp_path / "claude", content)
+        before = rig.asked().count("claude")
+        rig.usage.job_ended("claude")
+        await rig.settled()
+        return rig.asked().count("claude") - before
+
+    free = json.dumps({**CLAUDE, "is_error": True})
+    for content in ("", "", free, "", "", free, "", "", ""):
+        assert await ask(content) == 1
+    assert await ask(free) == 0
+    clock[0] += 24 * 3600
+    assert await ask(free) == 1
+    assert await ask(json.dumps(CLAUDE)) == 1   # at the normal pace again
+    assert rig.rows()["claude"]["limits"] == CLAUDE_LIMITS
+
+
+async def test_a_claude_that_does_not_start_uses_nothing_and_is_not_counted(rig, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.adapters["claude"], "usage_command", lambda: ["no-such-program-here"])
+        for _ in range(5):
+            rig.usage.job_ended("claude")
+            await rig.settled()
+    rig.usage.job_ended("claude")
+    assert (await rig.settled())["claude"]["limits"] == CLAUDE_LIMITS
+
+
+async def test_codex_is_asked_at_the_normal_pace_whatever_it_answers(rig, monkeypatch):
+    rig.mode("usage_crash", "codex")
+    rig.usage._programs["claude"].never = True
+    assert len(await starts_over_time(rig, monkeypatch, 1, "codex")) == 12
 
 
 @pytest.mark.parametrize("content", [
@@ -500,3 +607,66 @@ async def test_close_right_after_a_check_was_started(rig):
     rig.usage.answer()
     await rig.usage.close()
     assert not any(running(process) for process in rig.launches)
+
+
+class NeverStarts:
+    """A launcher that hangs. The real one on the Jetson goes through `sudo`."""
+
+    def __init__(self):
+        self.started, self.cancelled = 0, 0
+
+    async def __call__(self, job_id, cli, argv, env):
+        self.started += 1
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+
+
+async def test_a_start_that_hangs_counts_in_the_20_seconds(monkeypatch, caplog):
+    monkeypatch.setattr(usage_module, "ASK_S", 0.1)
+    launcher = NeverStarts()
+    usage = Usage(fake_adapters("plate", 1), load_models(), launcher)
+    usage.answer()
+    async with asyncio.timeout(3):
+        while any(p.task is not None for p in usage._programs.values()):
+            await asyncio.sleep(0.01)
+    assert (launcher.started, launcher.cancelled) == (2, 2)
+    assert caplog.text.count("it did not answer in time") == 2
+    await usage.close()
+
+
+async def test_close_ends_a_start_that_hangs(caplog):
+    launcher = NeverStarts()
+    usage = Usage(fake_adapters("plate", 1), load_models(), launcher)
+    usage.answer()
+    await asyncio.sleep(0.01)
+    began = time.monotonic()
+    await asyncio.wait_for(usage.close(), 3)
+    assert time.monotonic() - began < 1 and (launcher.started, launcher.cancelled) == (2, 2)
+    assert caplog.text == ""
+
+
+async def test_close_does_not_wait_for_a_program_that_cannot_be_stopped(rig, monkeypatch):
+    assert usage_module.CLOSE_S == 5
+    monkeypatch.setattr(usage_module, "CLOSE_S", 0.2)
+    rig.mode("usage_hang")
+    rig.usage.answer()
+    while len(rig.launches) < 2:
+        await asyncio.sleep(0.01)
+    stops = [process.stop for process in rig.launches]
+
+    async def hangs():
+        await asyncio.Event().wait()
+
+    for process in rig.launches:
+        process.stop = hangs
+    began = time.monotonic()
+    try:
+        await asyncio.wait_for(rig.usage.close(), 3)
+        assert time.monotonic() - began < 1
+    finally:
+        for process, stop in zip(rig.launches, stops):
+            process.stop = stop
+            await stop()

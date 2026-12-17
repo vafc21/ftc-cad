@@ -106,3 +106,14 @@ async def test_a_missing_program_is_an_os_error_and_leaves_no_folder(tmp_path, m
     with pytest.raises(OSError):
         await start("no-such-program-here")
     assert list(tmp_path.iterdir()) == []
+
+
+async def test_a_start_that_is_cancelled_leaves_no_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    starting = asyncio.create_task(start(*python("import time; time.sleep(1000)")))
+    while not list(tmp_path.iterdir()):
+        await asyncio.sleep(0)
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    assert list(tmp_path.iterdir()) == []

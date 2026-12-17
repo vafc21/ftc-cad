@@ -29,7 +29,8 @@ class Process(Protocol):
         ended by itself; a second call does nothing."""
 
 
-# job_id, cli, argv, env. Raises OSError if the program can't be started.
+# job_id, cli, argv, env. Raises OSError if the program can't be started. If it is cancelled, it
+# leaves nothing running.
 Launcher = Callable[[str, str, list[str], dict[str, str]], Awaitable[Process]]
 
 

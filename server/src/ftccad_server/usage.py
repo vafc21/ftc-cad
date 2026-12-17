@@ -26,7 +26,10 @@ from .models import Model
 log = logging.getLogger(__name__)
 
 MAX_AGE_S = 300        # after this the next request starts a new check
-ASK_S = 20             # for one answer; then the program is stopped
+ASK_S = 20             # for one answer, from the start of the program; then it is stopped
+CLOSE_S = 5            # for the checks to end when the server stops
+MAX_UNPROVEN = 3       # Claude's answers in a row that don't prove that asking was free; then:
+UNPROVEN_PAUSE_S = 24 * 3600   # at most one try in this time
 LAST_OUTPUT_S = 2      # after the program ended, for what is still in its pipe
 MAX_ANSWER = 2**20     # bytes that Claude may print; about 2,000 are normal
 LABELS = {"claude": "Claude", "codex": "GPT"}
@@ -36,8 +39,8 @@ class _NotKnown(Exception):
     """There is no answer we can read. The text is ours; nothing the program said is in it."""
 
 
-class _MayUsePlan(Exception):
-    """Claude did not say that answering was free, so it must not be asked again."""
+class _UsedPlan(Exception):
+    """Claude says that answering used the plan, so it must not be asked again."""
 
 
 @dataclass(frozen=True)
@@ -58,7 +61,8 @@ class _Program:
     tried: float | None = None       # when the last check ended, good or bad
     task: asyncio.Task | None = None
     again: bool = False              # a job ended during the check, which may have missed what it used
-    never: bool = False              # asking may use the plan
+    never: bool = False              # asking used the plan
+    unproven: int = 0                # Claude's checks in a row that did not prove that asking was free
 
     def row(self) -> dict:
         return {"cli": self.adapter.cli, "label": LABELS[self.adapter.cli], "checked_at": self.checked_at,
@@ -91,12 +95,20 @@ class Usage:
     async def close(self) -> None:
         """Ends the checks and their programs. No new ones start."""
         self._closing.set()
-        await asyncio.gather(*(p.task for p in self._programs.values() if p.task is not None))
+        tasks = [p.task for p in self._programs.values() if p.task is not None]
+        if tasks:
+            _, late = await asyncio.wait(tasks, timeout=CLOSE_S)
+            for task in late:   # a program that can't be stopped holds up nothing
+                task.cancel()
+            await asyncio.gather(*late, return_exceptions=True)
 
     # ---- one check at a time for each program ----
 
     def _may_ask(self, program: _Program) -> bool:
-        return not program.never and not self._closing.is_set()
+        if program.never or self._closing.is_set():
+            return False
+        return (program.unproven < MAX_UNPROVEN or program.tried is None
+                or monotonic() - program.tried >= UNPROVEN_PAUSE_S)
 
     def _start(self, program: _Program) -> None:
         if program.task is None and self._may_ask(program):
@@ -112,7 +124,7 @@ class Usage:
 
     async def _check(self, program: _Program) -> None:
         """Asks once. If that fails, what was known before stays."""
-        cli = program.adapter.cli
+        cli, unproven = program.adapter.cli, program.unproven
         try:
             limits = await self._ask(program)
             if not limits:
@@ -120,28 +132,44 @@ class Usage:
             program.limits = limits
             program.checked_at = _now().isoformat(timespec="seconds")
             program.answered = monotonic()
-        except _MayUsePlan:
+        except _UsedPlan:
             program.never = True
-            log.warning("%s may use the plan to answer how much of it is used; it is not asked again until a restart", cli)
+            log.warning("%s used the plan to answer how much of it is used; it is not asked again until a restart", cli)
         except _NotKnown as why:
             if not self._closing.is_set():
                 log.warning("the plan usage of %s is not known: %s", cli, why)
         except Exception as error:   # without its text and traceback: they can hold what the program printed
             log.error("the plan usage of %s is not known: %s", cli, type(error).__name__)
         program.tried = monotonic()
+        if unproven < MAX_UNPROVEN <= program.unproven and not self._closing.is_set():
+            log.warning("%s did not say %d times in a row that answering how much of the plan is used was free; "
+                        "it is asked at most once in 24 hours", cli, MAX_UNPROVEN)
 
     async def _ask(self, program: _Program) -> list[Limit]:
-        """Runs the program until it has answered. It is gone when this returns or raises."""
-        adapter = program.adapter
+        """Starts the program and asks it. It is gone when this returns or raises."""
+        process: Process | None = None
+
+        async def talk() -> list[Limit]:
+            nonlocal process
+            adapter, claude = program.adapter, program.adapter.cli == "claude"
+            if claude:
+                program.unproven += 1   # until its answer proves that asking was free
+            try:
+                process = await self._launch(str(uuid.uuid4()), adapter.cli, adapter.usage_command(), clean_env())
+            except OSError as error:
+                if claude:
+                    program.unproven -= 1   # it never ran
+                raise _NotKnown(f"it did not start ({type(error).__name__})") from None
+            errors = asyncio.ensure_future(_pass_over(process.stderr))
+            try:
+                return await (_ask_claude(process, program) if claude else _ask_codex(process))
+            finally:
+                errors.cancel()
+                await asyncio.gather(errors, return_exceptions=True)
+
+        asking, closing = tasks = [asyncio.ensure_future(work) for work in (talk(), self._closing.wait())]
         try:
-            process = await self._launch(str(uuid.uuid4()), adapter.cli, adapter.usage_command(), clean_env())
-        except OSError as error:
-            raise _NotKnown(f"it did not start ({type(error).__name__})") from None
-        talk = _ask_claude(process, program.models) if adapter.cli == "claude" else _ask_codex(process)
-        asking, closing, errors = tasks = [
-            asyncio.ensure_future(work) for work in (talk, self._closing.wait(), _pass_over(process.stderr))]
-        try:
-            await asyncio.wait([asking, closing], timeout=ASK_S, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(tasks, timeout=ASK_S, return_when=asyncio.FIRST_COMPLETED)
             if not asking.done():
                 raise _NotKnown("it did not answer in time")
             return asking.result()
@@ -149,7 +177,8 @@ class Usage:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await process.stop()
+            if process is not None:
+                await process.stop()
 
 
 def _now() -> datetime:
@@ -176,21 +205,26 @@ def _percent(value: object) -> float | None:
 _CURRENT = re.compile(r"Current ([^:()]+)(?: \(([^()]+)\))?: ([0-9]+(?:\.[0-9]+)?)% used(?: · (.+))?")
 _RESETS = re.compile(r"resets ([^()]+) \(([^()]+)\)")
 _PRIVATE = re.compile(r"What.s contributing")   # from here on it is about its owner's other work
-_LONGEST = timedelta(days=32)                   # no window is longer than a month
+_LONGEST = {"session": timedelta(hours=5)}      # a reset further ahead is not this one
+_LONGEST_OTHER = timedelta(days=32)             # no window is longer than a month
 
 
-async def _ask_claude(process: Process, models: Collection[str]) -> list[Limit]:
+async def _ask_claude(process: Process, program: _Program) -> list[Limit]:
     process.stdin.close()   # the question is on the command line
     try:
         answer = json.loads(await _all_output(process))
     except (ValueError, RecursionError):
         raise _NotKnown("the answer is not JSON") from None
-    if not isinstance(answer, dict) or answer.get("num_turns") != 0:
-        raise _MayUsePlan   # this version took "/usage" as a message, or does not say that it didn't
+    turns = answer.get("num_turns") if isinstance(answer, dict) else None
+    if turns is None:
+        raise _NotKnown("it does not say whether answering was free")
+    if turns != 0:
+        raise _UsedPlan   # this version took "/usage" as a message
+    program.unproven = 0
     text = answer.get("result")
     if answer.get("is_error") or not isinstance(text, str):
         raise _NotKnown("the answer is an error")
-    return read_claude(text, models, _now())
+    return read_claude(text, program.models, _now())
 
 
 async def _all_output(process: Process) -> bytes:
@@ -228,19 +262,31 @@ def read_claude(text: str, models: Collection[str], now: datetime) -> list[Limit
             continue
         window, model, used, rest = found.groups()
         used = _percent(float(used))
-        model = (model or "all models").lower()
-        if used is None or model not in ("all models", *models):
+        if model is None or model.lower() == "all models":
+            model = None
+        elif (model := _model_named(model, models)) is None:
             continue
-        times = (_next_moment(part, now) for part in (rest or "").split(" · "))
-        limits.append(Limit(window if window in ("session", "day", "week", "month") else "other",
-                            None if model == "all models" else model, used,
-                            next((time for time in times if time), None)))
+        if used is None:
+            continue
+        window = window if window in ("session", "day", "week", "month") else "other"
+        times = (_next_moment(part, now, _LONGEST.get(window, _LONGEST_OTHER)) for part in (rest or "").split(" · "))
+        limits.append(Limit(window, model, used, next((time for time in times if time), None)))
     return limits
 
 
-def _next_moment(text: str, now: datetime) -> str | None:
+def _model_named(name: str, models: Collection[str]) -> str | None:
+    """The id that is the name, else the only one that has it as a word: "Fable" is `claude-fable-5-2`."""
+    name = name.lower()
+    word = re.compile(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])")
+    for found in ([id for id in models if id.lower() == name], [id for id in models if word.search(id.lower())]):
+        if found:
+            return found[0] if len(found) == 1 else None
+    return None
+
+
+def _next_moment(text: str, now: datetime, longest: timedelta) -> str | None:
     """The next such moment after now, for "resets Dec 17 at 11pm (America/New_York)" or the same
-    without the day. A day that has just passed is not taken for the one next year."""
+    without the day, at most `longest` ahead: a time that has just passed is not the next one."""
     found = _RESETS.fullmatch(text)
     if found is None:
         return None
@@ -258,7 +304,7 @@ def _next_moment(text: str, now: datetime) -> str | None:
         for form in ("%Y %b %d at %I%p", "%Y %b %d at %I:%M%p"):
             with contextlib.suppress(ValueError):
                 moment = datetime.strptime(candidate, form).replace(tzinfo=zone)
-                if now < moment <= now + _LONGEST:
+                if now < moment <= now + longest:
                     return moment.astimezone(UTC).isoformat(timespec="seconds")
     return None
 
@@ -290,10 +336,10 @@ async def _ask_codex(process: Process) -> list[Limit]:
         await answer_to(1)
         send(method="initialized")
         send(id=2, method="account/rateLimits/read", params={"excludeResetCreditDetails": True})
-        return read_codex(await answer_to(2))
+        return read_codex(await answer_to(2), _now())
 
 
-def read_codex(answer: dict) -> list[Limit]:
+def read_codex(answer: dict, now: datetime) -> list[Limit]:
     """The limits in the result of `account/rateLimits/read`. What we can't read is left out."""
     limits = []
     both = answer.get("rateLimits")
@@ -304,14 +350,16 @@ def read_codex(answer: dict) -> list[Limit]:
             continue
         minutes = found.get("windowDurationMins")
         window = _WINDOWS.get(minutes, "other") if isinstance(minutes, int) else "other"
-        limits.append(Limit(window, None, used, _unix_time(found.get("resetsAt"))))
+        limits.append(Limit(window, None, used, _unix_time(found.get("resetsAt"), now)))
     return limits
 
 
-def _unix_time(seconds: object) -> str | None:
+def _unix_time(seconds: object, now: datetime) -> str | None:
+    """None also for a time that is not in the future: it is no reset to come."""
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         return None
     try:
-        return datetime.fromtimestamp(seconds, UTC).isoformat(timespec="seconds")
+        moment = datetime.fromtimestamp(seconds, UTC)
     except (ValueError, OverflowError, OSError):
         return None
+    return moment.isoformat(timespec="seconds") if moment > now else None

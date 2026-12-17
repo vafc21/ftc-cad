@@ -282,7 +282,8 @@ def test_codex_command_exact():
 
 def test_usage_commands_exact():
     assert ClaudeAdapter().usage_command() == [
-        "claude", "-p", "/usage", "--output-format", "json", "--restricted", "--tools", "", "--strict-mcp-config"]
+        "claude", "-p", "/usage", "--output-format", "json", "--restricted", "--tools", "", "--strict-mcp-config",
+        "--no-session-persistence"]   # or Claude saves its answer, with the private part, in a file
     assert CodexAdapter().usage_command() == [
         "codex", "app-server", "-c", "approval_policy=never", "-c", "web_search=disabled",
         "-c", "sandbox_mode=read-only", *(arg for f in DISABLED for arg in ("--disable", f))]
