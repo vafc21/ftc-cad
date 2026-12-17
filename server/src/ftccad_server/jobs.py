@@ -14,7 +14,7 @@ import logging
 import re
 import sqlite3
 import uuid
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from importlib.resources import files
@@ -23,10 +23,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from .adapters import (
-    Adapter, Failed, Finished, Session, Text, Trouble, classify, is_session_id, load_models, stdin_text,
+    Adapter, Failed, Finished, Session, Text, Trouble, classify, is_session_id, stdin_text,
 )
 from .hub import Hub, LaptopGone
-from .launch import Launcher, Process
+from .launch import Launcher, Process, lines
+from .models import load_models
 from .protocol import JobProposal, JobStart, JobState, JobStateMsg, JobText, Report, ServerMessage
 from .store import NotFound, Store
 from .tools import JobContext, ToolServer
@@ -36,7 +37,6 @@ log = logging.getLogger(__name__)
 MAX_MESSAGE = 20_000      # characters in the student's message
 MAX_REASON = 300          # characters of a reason on screen
 MAX_KEPT_TEXT = 100_000   # characters of a finished job's text that outlive a restart
-MAX_LINE = 4 * 2**20      # bytes in an output line; longer ones hold pictures and are skipped
 STDERR_TAIL = 8192        # bytes of stderr that are kept
 LAST_OUTPUT_S = 2         # after the program ended, for what is still in its pipes
 CLOSE_S = 5               # for all jobs to end when the server stops
@@ -151,10 +151,12 @@ class _Job:
 
 class Jobs:
     def __init__(self, store: Store, hub: Hub, tools: ToolServer, adapters: Mapping[str, Adapter],
-                 launch: Launcher, *, max_jobs: int, laptop_wait_s: float):
+                 launch: Launcher, *, max_jobs: int, laptop_wait_s: float,
+                 on_end: Callable[[str], None] = lambda cli: None):
         self._store, self._hub, self._tools = store, hub, tools
         self._adapters, self._launch = adapters, launch
         self._max_jobs, self._laptop_wait_s = max_jobs, laptop_wait_s
+        self._on_end = on_end   # gets the job's `cli` when it has ended; must not block
         self.models = [model for model in load_models() if model.cli in adapters]
         self._guide = files("ftccad_server").joinpath("design_guide.md").read_text("utf-8")
         self._jobs: dict[str, _Job] = {}         # queued and running, oldest first
@@ -308,6 +310,7 @@ class Jobs:
                 job.outbox.put_nowait(end.proposal)
             self._tell(job, end.state, end.reason)
             job.outbox.put_nowait(None)
+            self._on_end(job.adapter.cli)
             await sending
         finally:
             sending.cancel()
@@ -403,7 +406,7 @@ class Jobs:
         return said
 
     async def _read_output(self, job: _Job, stdout: asyncio.StreamReader, said: _Said) -> None:
-        async for line in _lines(stdout):
+        async for line in lines(stdout):
             for event in job.adapter.parse(line):
                 match event:
                     case Text(text):
@@ -487,19 +490,3 @@ async def _feed(stdin: asyncio.StreamWriter, message: bytes) -> None:
 async def _read_errors(stderr: asyncio.StreamReader, said: _Said) -> None:
     while chunk := await stderr.read(65536):
         said.errors = (said.errors + chunk)[-STDERR_TAIL:]
-
-
-async def _lines(stream: asyncio.StreamReader) -> AsyncIterator[str]:
-    """Whole lines. One longer than MAX_LINE is skipped, and not kept in memory."""
-    line = bytearray()
-    while chunk := await stream.read(65536):
-        *ends, rest = chunk.split(b"\n")
-        for end in ends:
-            line += end
-            if len(line) <= MAX_LINE:
-                yield line.decode("utf-8", "replace")
-            line = bytearray()
-        if len(line) <= MAX_LINE:
-            line += rest
-    if line and len(line) <= MAX_LINE:
-        yield line.decode("utf-8", "replace")

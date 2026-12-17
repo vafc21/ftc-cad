@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx2
@@ -18,6 +19,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 import ftccad_server.app as app_module
 import ftccad_server.jobs as jobs_module
+import ftccad_server.usage as usage_module
 from fake_cli import PLATE, fake_adapters
 from ftccad_server.app import create_app, serve
 from ftccad_server.config import ConfigError, Settings
@@ -149,7 +151,7 @@ async def server(tmp_path):
 # ---- keys ----
 
 ROUTES = {
-    ("GET", "/health"), ("GET", "/models"), ("GET", "/projects"), ("POST", "/projects"),
+    ("GET", "/health"), ("GET", "/models"), ("GET", "/usage"), ("GET", "/projects"), ("POST", "/projects"),
     ("GET", "/projects/{project_id}"), ("POST", "/projects/{project_id}/versions"), ("WS", "/ws"),
 }
 
@@ -187,12 +189,81 @@ async def test_health_models_and_no_docs(server):
         assert (await http.get("/health")).json() == {"ok": True}
         models = (await http.get("/models")).json()
         assert len(models) == 8
-        assert models[0] == {"cli": "claude", "id": "fable", "label": "Claude Fable 5.2"}
+        source = {"name": "BenchCAD", "url": "https://benchcad.com/leaderboard", "read_on": "2026-12-15"}
+        assert models[0] == {
+            "cli": "claude", "id": "fable", "label": "Claude Fable 5.2",
+            "ranks": {"medium": None, "high": {"rank": 2, "score": 0.609, "about": True},
+                      "max": {"rank": 1, "score": 0.835, "about": False}},
+            "is_new": False, "scores_from": source}
+        assert models[4] == {
+            "cli": "codex", "id": "gpt-6.3-astra", "label": "GPT-6.3 Astra",
+            "ranks": {"medium": None, "high": None, "max": None}, "is_new": True, "scores_from": source}
         for path in ("/docs", "/redoc", "/openapi.json", "/nope"):
             answer = await http.get(path)
             assert (answer.status_code, answer.json()) == (404, {"error": "There is nothing at this address."})
         answer = await http.delete("/projects")
         assert (answer.status_code, answer.json()) == (405, {"error": "This address can't do that."})
+
+
+async def usage_of(http, *clis):
+    """The rows of GET /usage, by program, as soon as these programs have answered."""
+    while True:
+        rows = {row["cli"]: row for row in (await http.get("/usage")).json()}
+        if all(rows[cli]["checked_at"] for cli in clis):
+            return rows
+        await asyncio.sleep(0.02)
+
+
+async def test_usage_comes_from_memory_and_is_fetched_behind_it(server, monkeypatch):
+    monkeypatch.setattr(usage_module, "_now", lambda: datetime(2026, 12, 17, 20, 10, tzinfo=UTC))
+    unknown = {"checked_at": None, "age_s": None, "limits": []}
+    async with server.http() as http:
+        assert server.launches == []
+        assert (await http.get("/usage")).json() == [
+            {"cli": "claude", "label": "Claude", **unknown}, {"cli": "codex", "label": "GPT", **unknown}]
+        rows = await usage_of(http, "claude", "codex")
+    assert [row.pop("age_s") in (0, 1, 2) for row in rows.values()] == [True, True]
+    assert list(rows.values()) == [
+        {"cli": "claude", "label": "Claude", "checked_at": "2026-12-17T20:10:00+00:00", "limits": [
+            {"window": "week", "model": None, "used_percent": 30, "resets_at": "2026-12-18T04:00:00+00:00"},
+            {"window": "week", "model": "fable", "used_percent": 16, "resets_at": "2026-12-18T04:00:00+00:00"}]},
+        {"cli": "codex", "label": "GPT", "checked_at": "2026-12-17T20:10:00+00:00", "limits": [
+            {"window": "week", "model": None, "used_percent": 56, "resets_at": "2026-12-21T22:28:47+00:00"}]}]
+    assert len(server.launches) == 2
+
+
+async def test_a_finished_job_starts_a_check_of_its_program(server):
+    async with server.ws() as desk:
+        await desk.send(server.ask(model="gpt-6-luna"))
+        job = await job_of(desk)
+        await desk.got.end(job)
+        while len(server.launches) < 2:
+            await asyncio.sleep(0.01)
+    assert server.launches[0].job_id == job
+    assert "app-server" in server.launches[1].argv
+
+
+async def test_a_check_that_hangs_delays_no_job_and_no_answer(tmp_path):
+    async with serving(tmp_path) as server:
+        for adapter in server.adapters.values():
+            adapter.usage_mode = "usage_hang"
+        async with server.http() as http, server.ws() as desk:
+            await http.get("/usage")
+            while len(server.launches) < 2:
+                await asyncio.sleep(0.01)
+            others = [server.store.create_project(name, "subsystem") for name in ("arm", "lift")]
+            for project in others:   # as many as may run at once
+                await desk.send(server.ask(project=project))
+            for project in others:
+                end = await desk.got.until(
+                    lambda m: getattr(m, "state", None) == "done" and m.project_id == project)
+                assert desk.got.states(end.job_id) == ["queued", "running", "done"]
+            assert [row["checked_at"] for row in (await http.get("/usage")).json()] == [None, None]
+        checks = server.launches[:2]
+        assert all(running(process) for process in checks)
+        began = time.monotonic()
+    assert time.monotonic() - began < 8
+    assert not any(running(process) for process in checks)
 
 
 async def test_projects_can_be_made_listed_and_read(server):
@@ -513,7 +584,7 @@ async def test_a_laptop_that_drops_out_and_returns_finishes_its_job(server):
         assert await back.call() == call
         assert len(back.got.proposals(job)) == 1
         assert back.got.text(job).startswith("I'll make the plate.\n\nThe plate is")
-    assert len(server.launches) == 1
+    assert [process.job_id for process in server.launches].count(job) == 1
 
 
 async def test_a_second_connection_replaces_the_first(server):

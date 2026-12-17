@@ -10,8 +10,9 @@ import os
 import re
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Literal, Protocol
+
+from .models import load_models
 
 MESSAGE_HEADER = "Message from the student:"
 EFFORTS = ("medium", "high", "max")
@@ -29,6 +30,7 @@ CODEX_DISABLED_FEATURES = (
     "skill_search", "skill_mcp_dependency_install", "hooks", "sleep_tool",
     "view_image", "workspace_dependencies", "in_app_local_automation",
 )
+_CODEX_DISABLE = [arg for feature in CODEX_DISABLED_FEATURES for arg in ("--disable", feature)]
 
 # Only these names are copied from the server's environment. Paid-key names and
 # things like ANTHROPIC_BASE_URL can therefore never reach a CLI.
@@ -66,18 +68,6 @@ class Trouble:
 
 
 Event = Text | Session | Failed | Finished | Trouble
-
-
-@dataclass
-class Model:
-    cli: str
-    id: str
-    label: str
-
-
-def load_models() -> list[Model]:
-    path = Path(__file__).with_name("models.json")
-    return [Model(**m) for m in json.loads(path.read_text(encoding="utf-8"))]
 
 
 def claude_mcp_config(port: int) -> dict:
@@ -151,10 +141,10 @@ def _check(cli: str, model: str, effort: str, session_id: str | None) -> None:
         raise ValueError(f"bad session id: {session_id!r}")
 
 
-def _base_env(job_token: str) -> dict[str, str]:
+def clean_env() -> dict[str, str]:
+    """All that a program gets to see of the server's environment."""
     env = {k: os.environ[k] for k in _ENV_ALLOW if k in os.environ}
     env.setdefault("LC_ALL", "C.UTF-8")
-    env["CAD_JOB_TOKEN"] = job_token
     return env
 
 
@@ -171,6 +161,8 @@ class Adapter(Protocol):
     def command(self, model: str, effort: str, session_id: str | None) -> list[str]: ...
     def env(self, job_token: str) -> dict[str, str]: ...
     def parse(self, line: str) -> list[Event]: ...
+    def usage_command(self) -> list[str]:
+        """For the question how much of the plan is used, see usage.py."""
 
 
 # ---- Claude -------------------------------------------------------------------------
@@ -193,11 +185,13 @@ class ClaudeAdapter:
             "--permission-prompts", "none",
         ]
 
+    def usage_command(self) -> list[str]:
+        return ["claude", "-p", "/usage", "--output-format", "json",
+                "--restricted", "--tools", "", "--strict-mcp-config"]
+
     def env(self, job_token: str) -> dict[str, str]:
-        env = _base_env(job_token)
-        env["MCP_TOOL_TIMEOUT"] = MCP_TIMEOUT_MS
-        env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] = MCP_TIMEOUT_MS
-        return env
+        return {**clean_env(), "CAD_JOB_TOKEN": job_token, "MCP_TOOL_TIMEOUT": MCP_TIMEOUT_MS,
+                "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": MCP_TIMEOUT_MS}
 
     def parse(self, line: str) -> list[Event]:
         obj = _load(line)
@@ -279,16 +273,20 @@ class CodexAdapter:
             "-c", "mcp_servers.cad.tool_timeout_sec=2000",
             "-c", 'mcp_servers.cad.default_tools_approval_mode="approve"',
             "-c", "mcp_servers.cad.required=true",
+            *_CODEX_DISABLE,
         ]
-        for f in CODEX_DISABLED_FEATURES:
-            opts += ["--disable", f]
         if session_id:
             return ["codex", "exec", "resume", session_id, *opts,
                     "-c", "sandbox_mode=read-only", "-"]
         return ["codex", "exec", "-s", "read-only", *opts, "-"]
 
+    def usage_command(self) -> list[str]:
+        """Our CAD tools are left out: no model runs that could use them."""
+        return ["codex", "app-server", "-c", "approval_policy=never", "-c", "web_search=disabled",
+                "-c", "sandbox_mode=read-only", *_CODEX_DISABLE]
+
     def env(self, job_token: str) -> dict[str, str]:
-        return _base_env(job_token)
+        return {**clean_env(), "CAD_JOB_TOKEN": job_token}
 
     def parse(self, line: str) -> list[Event]:
         obj = _load(line)

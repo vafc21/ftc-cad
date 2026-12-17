@@ -1,4 +1,4 @@
-"""Starts the AI programs, and ends them with everything they started."""
+"""Starts the AI programs, reads their lines, and ends them with everything they started."""
 from __future__ import annotations
 
 import asyncio
@@ -7,11 +7,12 @@ import shutil
 import signal
 import tempfile
 from asyncio.subprocess import PIPE, SubprocessStreamProtocol
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Protocol
 
 POLITE_S = 2.0   # how long a program may tidy up after SIGTERM
 FORCED_S = 1.0   # how long the system gets to clear away what was killed
+MAX_LINE = 4 * 2**20   # bytes in an output line; longer ones hold pictures and are skipped
 
 
 class Process(Protocol):
@@ -100,3 +101,18 @@ async def local_launcher(job_id: str, cli: str, argv: list[str], env: dict[str, 
         shutil.rmtree(folder, ignore_errors=True)
         raise
     return _LocalProcess(transport, pipes, folder)
+
+async def lines(stream: asyncio.StreamReader) -> AsyncIterator[str]:
+    """Whole lines. One longer than MAX_LINE is skipped, and not kept in memory."""
+    line = bytearray()
+    while chunk := await stream.read(65536):
+        *ends, rest = chunk.split(b"\n")
+        for end in ends:
+            line += end
+            if len(line) <= MAX_LINE:
+                yield line.decode("utf-8", "replace")
+            line = bytearray()
+        if len(line) <= MAX_LINE:
+            line += rest
+    if line and len(line) <= MAX_LINE:
+        yield line.decode("utf-8", "replace")

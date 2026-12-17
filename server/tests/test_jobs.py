@@ -156,7 +156,7 @@ def running(process) -> bool:
     """Whether the program, or anything it started, is still there."""
     try:
         os.killpg(process._group, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):   # macOS: PermissionError if it has ended, but only just
         return False
     return True
 
@@ -272,6 +272,20 @@ async def test_a_reached_limit_fails_with_the_programs_own_words_and_saves_the_d
     assert rig.desk.got.proposals(job) == [] and rig.desk.calls == []
     assert rig.draft(job) == PLATE
     assert rig.store.get_job(job)["reason"] == LIMIT_TEXT
+
+
+async def test_every_end_of_a_job_is_told_once_its_program_is_gone(rig):
+    rig.mode("limit")
+    ended = []
+    rig.jobs._on_end = lambda cli: ended.append((cli, running(rig.launches[-1])))
+    await rig.desk.got.end(await rig.start(model="gpt-6-luna"))
+    rig.change_mode("hang")
+    job = await rig.start()
+    await rig.desk.got.said(job, "Programs:")
+    assert ended == [("codex", False)]
+    await rig.jobs.stop(rig.desk.id, job)
+    assert (await rig.desk.got.end(job)).state == "stopped"
+    assert ended == [("codex", False), ("claude", False)]
 
 
 async def test_a_failure_without_a_change_saves_no_draft(rig):

@@ -15,7 +15,6 @@ from ftccad_server.adapters import (
     Trouble,
     claude_mcp_config,
     classify,
-    load_models,
     stdin_text,
 )
 
@@ -281,6 +280,14 @@ def test_codex_command_exact():
         "-c", "sandbox_mode=read-only", "-"]
 
 
+def test_usage_commands_exact():
+    assert ClaudeAdapter().usage_command() == [
+        "claude", "-p", "/usage", "--output-format", "json", "--restricted", "--tools", "", "--strict-mcp-config"]
+    assert CodexAdapter().usage_command() == [
+        "codex", "app-server", "-c", "approval_policy=never", "-c", "web_search=disabled",
+        "-c", "sandbox_mode=read-only", *(arg for f in DISABLED for arg in ("--disable", f))]
+
+
 def test_codex_turns_off_every_listed_feature():
     assert list(CODEX_DISABLED_FEATURES) == DISABLED
     cmd = CodexAdapter().command("gpt-6-luna", "max", None)
@@ -356,15 +363,6 @@ def test_claude_mcp_config():
         "type": "http", "url": "http://127.0.0.1:8788/mcp",
         "headers": {"Authorization": "Bearer ${CAD_JOB_TOKEN}"}, "timeout": 2000000}}}
     assert claude_mcp_config(9)["mcpServers"]["cad"]["url"] == "http://127.0.0.1:9/mcp"
-
-
-def test_load_models():
-    ms = load_models()
-    assert [(m.cli, m.id, m.label) for m in ms] == [
-        ("claude", "fable", "Claude Fable 5.2"), ("claude", "opus", "Claude Opus 5.5"),
-        ("claude", "sonnet", "Claude Sonnet 5.5"), ("claude", "haiku", "Claude Haiku 5.5"),
-        ("codex", "gpt-6.3-astra", "GPT-6.3 Astra"), ("codex", "gpt-6.2-sol", "GPT-6.2 Sol"),
-        ("codex", "gpt-6.1-terra", "GPT-6.1 Terra"), ("codex", "gpt-6-luna", "GPT-6 Luna")]
 
 
 def test_stdin_keeps_quotes_newlines_emoji():

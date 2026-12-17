@@ -3,6 +3,7 @@
 Run as a program it reads the message from stdin, calls the CAD tools over the server's real MCP
 endpoint and prints lines like the ones recorded from the real programs (fixtures/cli). What it
 does is chosen by the mode, see MODES. `fake_adapters` makes the real adapters start it.
+Asked how much of the plan is used, it does what `usage_mode` says, see USAGE_MODES.
 """
 from __future__ import annotations
 
@@ -317,6 +318,82 @@ def login(program: Program) -> int:
     return program.fail("Not logged in · Please run /login\n\n   then try again")
 
 
+# ---- the question how much of the plan is used ----
+
+USAGE_ANSWERS = Path(__file__).parent / "fixtures" / "usage"   # recorded from the real programs
+
+
+def usage_ok(name: str, answer: Path) -> int | None:
+    """Answers with the text in the file `answer`, as soon as it exists, so a test decides when."""
+    while not answer.exists():
+        time.sleep(0.01)
+    if name == "claude":
+        if sys.stdin.buffer.read():
+            return 9   # the question is on the command line
+        print(answer.read_text(encoding="utf-8"))
+        return 0
+    hello, *rest = answer.read_text(encoding="utf-8").splitlines()
+    subprocess.Popen(["sleep", "1000"])   # the real command is only a wrapper of the program that works
+    if _asked("initialize").get("clientInfo", {}).keys() != {"name", "version"}:
+        return 9
+    print(hello, flush=True)
+    _asked("initialized")
+    if _asked("account/rateLimits/read") != {"excludeResetCreditDetails": True}:
+        return 9
+    print("\n".join(rest), flush=True)
+    sys.stdin.read()   # it serves until it is stopped
+    return None
+
+
+def _asked(method: str) -> dict:
+    """The next message on stdin must be this one."""
+    message = json.loads(sys.stdin.readline())
+    if message["method"] != method or ("id" in message) == (method == "initialized"):
+        os._exit(9)
+    return message.get("params", {})
+
+
+def usage_noisy(name: str, answer: Path) -> int | None:
+    """More on stderr than a pipe holds, and from Codex a very long line, before the answer."""
+    sys.stderr.write("noise " * 500_000)
+    sys.stderr.flush()
+    if name == "codex":
+        print(json.dumps({"method": "noise", "params": "x" * 9_000_000}), flush=True)
+    return usage_ok(name, answer)
+
+
+def usage_leaves_helper(name: str, answer: Path) -> int | None:
+    """A good answer, but a helper still holds the output open when Claude has ended."""
+    subprocess.Popen(["sleep", "1000"])
+    return usage_ok(name, answer)
+
+
+def usage_hang(name: str, answer: Path) -> None:
+    """Says nothing, also when asked to stop, and has a helper that does the same."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    subprocess.Popen(["sleep", "1000"])
+    time.sleep(1000)
+
+
+def usage_flood(name: str, answer: Path) -> None:
+    """Prints without end."""
+    while True:
+        sys.stdout.write("secret " * 10_000 + "\n")
+
+
+def usage_crash(name: str, answer: Path) -> int:
+    print("Error: secret account 4711 is not logged in", file=sys.stderr)
+    return 3
+
+
+def usage_silent(name: str, answer: Path) -> int:
+    return 0
+
+
+USAGE_MODES = {mode.__name__: mode for mode in (
+    usage_ok, usage_noisy, usage_leaves_helper, usage_hang, usage_flood, usage_crash, usage_silent)}
+
+
 MODES = {mode.__name__: mode for mode in (
     plate, answer_only, unverified, unverified_bad, limit, bad_model, hang, stubborn, leaves_helper, slow_helper,
     odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative,
@@ -324,27 +401,39 @@ MODES = {mode.__name__: mode for mode in (
 
 
 class FakeClaude(ClaudeAdapter):
-    """The real adapter, except that the command starts this file."""
+    """The real adapter, except that the commands start this file."""
+
+    usage_mode = "usage_ok"
+    usage_answer = USAGE_ANSWERS / "claude-usage.json"
 
     def __init__(self, mode: str, mcp_port: int):
         super().__init__()
         self.mode, self.mcp_port = mode, mcp_port
 
     def command(self, model: str, effort: str, session_id: str | None) -> list[str]:
-        return _command(self.mode, self.mcp_port, super().command(model, effort, session_id))
+        return _command(self.mode, f"http://127.0.0.1:{self.mcp_port}/mcp", super().command(model, effort, session_id))
+
+    def usage_command(self) -> list[str]:
+        return _command(self.usage_mode, str(self.usage_answer), super().usage_command())
 
 
 class FakeCodex(CodexAdapter):
+    usage_mode = "usage_ok"
+    usage_answer = USAGE_ANSWERS / "codex-usage.jsonl"
+
     def __init__(self, mode: str, mcp_port: int):
         super().__init__(mcp_port)
         self.mode = mode
 
     def command(self, model: str, effort: str, session_id: str | None) -> list[str]:
-        return _command(self.mode, self.mcp_port, super().command(model, effort, session_id))
+        return _command(self.mode, f"http://127.0.0.1:{self.mcp_port}/mcp", super().command(model, effort, session_id))
+
+    def usage_command(self) -> list[str]:
+        return _command(self.usage_mode, str(self.usage_answer), super().usage_command())
 
 
-def _command(mode: str, mcp_port: int, real: list[str]) -> list[str]:
-    return [sys.executable, str(Path(__file__).resolve()), mode, f"http://127.0.0.1:{mcp_port}/mcp", *real]
+def _command(mode: str, needs: str, real: list[str]) -> list[str]:
+    return [sys.executable, str(Path(__file__).resolve()), mode, needs, *real]
 
 
 def fake_adapters(mode: str, mcp_port: int) -> dict[str, FakeClaude | FakeCodex]:
@@ -352,7 +441,10 @@ def fake_adapters(mode: str, mcp_port: int) -> dict[str, FakeClaude | FakeCodex]
 
 
 if __name__ == "__main__":
-    mode, url, name, *args = sys.argv[1:]
-    code = MODES[mode](Program(url, name, args))
+    mode, needs, name, *args = sys.argv[1:]
+    if mode in USAGE_MODES:
+        code = USAGE_MODES[mode](name, Path(needs))
+    else:
+        code = MODES[mode](Program(needs, name, args))
     sys.stdout.flush()
     os._exit(code or 0)   # at once, also with a tool call still open

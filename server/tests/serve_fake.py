@@ -6,6 +6,7 @@
 
 The settings are those of `ftccad-server serve`, but the address is 127.0.0.1 unless set.
 The modes are the functions in fake_cli.py, for example plate, unverified_bad, limit and hang.
+GET /usage gives the numbers recorded in fixtures/usage.
 """
 import argparse
 import os

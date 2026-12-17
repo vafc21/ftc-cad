@@ -254,7 +254,7 @@ def test_a_report_is_only_shortened_above_the_limit():
 
 def test_every_long_list_is_shortened():
     """As many entries as the app allows in each list."""
-    report = big_report(5000, 5000, 5000, 5000, diameter=lambda n: n / 1000 if n < 4000 else 5.0).model_dump()
+    report = big_report(5000, 5000, 5000, 5000, diameter=lambda n: n // 2 / 1000 if n < 4000 else 5.0).model_dump()
     text = _for_ai(report)
     assert len(text) <= MAX_REPORT
     short = json.loads(text)

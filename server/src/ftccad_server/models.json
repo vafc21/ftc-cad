@@ -1,10 +1,18 @@
-[
-  {"cli": "claude", "id": "fable", "label": "Claude Fable 5.2"},
-  {"cli": "claude", "id": "opus", "label": "Claude Opus 5.5"},
-  {"cli": "claude", "id": "sonnet", "label": "Claude Sonnet 5.5"},
-  {"cli": "claude", "id": "haiku", "label": "Claude Haiku 5.5"},
-  {"cli": "codex", "id": "gpt-6.3-astra", "label": "GPT-6.3 Astra"},
-  {"cli": "codex", "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol"},
-  {"cli": "codex", "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra"},
-  {"cli": "codex", "id": "gpt-6-luna", "label": "GPT-6 Luna"}
-]
+{
+  "scores_from": {"name": "BenchCAD", "url": "https://benchcad.com/leaderboard", "read_on": "2026-12-15"},
+  "models": [
+    {"cli": "claude", "id": "fable", "label": "Claude Fable 5.2",
+     "scores": {"high": {"score": 0.609, "about": true}, "max": {"score": 0.835}}},
+    {"cli": "claude", "id": "opus", "label": "Claude Opus 5.5",
+     "scores": {"high": {"score": 0.297}, "max": {"score": 0.653}}},
+    {"cli": "claude", "id": "sonnet", "label": "Claude Sonnet 5.5",
+     "scores": {"high": {"score": 0.165}, "max": {"score": 0.609}}},
+    {"cli": "claude", "id": "haiku", "label": "Claude Haiku 5.5",
+     "scores": {"high": {"score": 0.112}, "max": {"score": 0.229}}},
+    {"cli": "codex", "id": "gpt-6.3-astra", "label": "GPT-6.3 Astra", "is_new": true},
+    {"cli": "codex", "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol",
+     "scores": {"high": {"score": 0.640}, "max": {"score": 0.731}}},
+    {"cli": "codex", "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra"},
+    {"cli": "codex", "id": "gpt-6-luna", "label": "GPT-6 Luna"}
+  ]
+}

@@ -27,11 +27,13 @@ from .config import ConfigError, Settings
 from .hub import Hub
 from .jobs import BROKEN, Jobs, Refused
 from .launch import Launcher
+from .models import load_models
 from .protocol import (
     BadMessage, ErrorMsg, JobDismiss, JobStart, JobStop, ServerMessage, Text, ToolResult, dump, parse_client,
 )
 from .store import Busy, NotFound, Store, VersionConflict
 from .tools import MAX_SOURCE, ToolServer
+from .usage import Usage
 
 log = logging.getLogger(__name__)
 
@@ -110,13 +112,14 @@ def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
     store = Store(settings.db_path, STORE_WAIT_S)
     hub = Hub(settings.laptop_wait_s)
     tools = ToolServer(hub)
+    usage = Usage(adapters, load_models(), launch)
     jobs = Jobs(store, hub, tools, adapters, launch,
-                max_jobs=settings.max_jobs, laptop_wait_s=settings.laptop_wait_s)
+                max_jobs=settings.max_jobs, laptop_wait_s=settings.laptop_wait_s, on_end=usage.job_ended)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.store, app.state.hub, app.state.tools, app.state.jobs = store, hub, tools, jobs
+    app.state.store, app.state.hub, app.state.tools, app.state.jobs, app.state.usage = store, hub, tools, jobs, usage
     app.add_middleware(_Gate, store=store)
     _add_error_answers(app)
-    _add_routes(app, store, hub, jobs)
+    _add_routes(app, store, hub, jobs, usage)
     return app
 
 
@@ -146,7 +149,7 @@ def _add_error_answers(app: FastAPI) -> None:
         return _error(500, BROKEN)   # uvicorn logs it
 
 
-def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs) -> None:
+def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage) -> None:
     def project_with(project_id: str, n: int | None = None) -> dict:
         version = store.get_version(project_id, n)
         project = next(p for p in store.list_projects() if p["id"] == project_id)
@@ -159,6 +162,10 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs) -> None:
     @app.get("/models")
     async def models():
         return [asdict(model) for model in jobs.models]
+
+    @app.get("/usage")
+    async def plan_usage():
+        return usage.answer()
 
     @app.get("/projects")
     async def projects():
@@ -315,6 +322,7 @@ async def serve(app: FastAPI, settings: Settings, stop: asyncio.Event) -> None:
     finally:
         stopped.cancel()
         checking.cancel()
-        await app.state.jobs.close()   # first: an AI program keeps a connection to the MCP port open
+        # First: an AI program keeps a connection to the MCP port open.
+        await asyncio.gather(app.state.jobs.close(), app.state.usage.close())
         public.should_exit = mcp.should_exit = True
         await asyncio.gather(*running)
