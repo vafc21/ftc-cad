@@ -5,6 +5,7 @@ import { LineSegments2 } from "three/addons/lines/LineSegments2.js";
 import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import type { EngineError } from "../lib/engine";
+import { findEdges } from "./edges";
 import { type Part, TOO_BIG, readGlb } from "./glb";
 
 const BROKEN: EngineError = { kind: "view", message: "The 3D view can't show this model.", line: null };
@@ -17,8 +18,6 @@ const DARKEST = 0.27;
 const DARK_EDGE = "#161b21";
 const LIGHT_EDGE = "#aab4bf";
 const EDGE_WIDTH = 1.5;
-/** Only corners sharper than this get a line. The engine makes round walls of steps up to 17°. */
-const EDGE_ANGLE = 25;
 /**
  * Triangles that don't touch each other have three lines each, which takes long to draw. Honest
  * models have about one line for two triangles: 279,000 for 1,500 socket head screws.
@@ -59,10 +58,9 @@ function build(parts: Part[]): Model {
     for (let i = 0; i < count; i++) colour.toArray(colours, 3 * i);
     solid.setAttribute("color", new THREE.BufferAttribute(colours, 3));
     const list = edges[l <= DARKEST ? LIGHT_EDGE : DARK_EDGE];
-    const { array, count: ends } = new THREE.EdgesGeometry(solid, EDGE_ANGLE).attributes.position;
-    lines += ends / 2;
-    if (lines > MAX_LINES) throw TOO_BIG;
-    for (const value of array) list.push(value);
+    const found = findEdges(solid, MAX_LINES - lines);
+    lines += found.length / 6;
+    for (const value of found) list.push(value);
     return solid;
   });
 

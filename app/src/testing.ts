@@ -26,7 +26,7 @@ export async function plateGlb(): Promise<ArrayBuffer> {
 export function changed(
   glb: ArrayBuffer,
   change: (gltf: any) => void,
-  { more = new Uint16Array() } = {},
+  { more = new Uint8Array() } = {},
 ): ArrayBuffer {
   const length = new DataView(glb).getUint32(12, true);
   const gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(glb, 20, length)));
@@ -38,7 +38,7 @@ export function changed(
   result.set(new Uint8Array(glb, 0, 20));
   result.set(new TextEncoder().encode(text), 20);
   result.set(rest, 20 + text.length);
-  result.set(new Uint8Array(more.buffer), 20 + text.length + rest.length);
+  result.set(more, 20 + text.length + rest.length);
   new DataView(result.buffer).setUint32(8, result.length, true);
   new DataView(result.buffer).setUint32(12, text.length, true);
   return result.buffer;
