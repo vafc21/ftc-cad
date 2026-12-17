@@ -1,7 +1,8 @@
 //! The Windows lock-down. The worker runs in
 //! - an AppContainer without any capability: Windows lets it use only what is open to all
 //!   app packages or to this project's own profile, and no network;
-//! - a Job Object: one process, limited memory, and it ends together with the app.
+//! - a Job Object: one process, limited memory, no look at other windows or the clipboard, and
+//!   it ends together with the app.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs;
@@ -275,7 +276,8 @@ fn limited_job(limits: &Limits) -> Result<(OwnedHandle, OwnedHandle)> {
             OwnedHandle::from_raw_handle(CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1)?.0),
         )
     };
-    let screen = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+    // Without these, a design could read the titles of the user's open windows.
+    let desktop_limits = JOBOBJECT_BASIC_UI_RESTRICTIONS {
         UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES
             | JOB_OBJECT_UILIMIT_READCLIPBOARD
             | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
@@ -288,7 +290,7 @@ fn limited_job(limits: &Limits) -> Result<(OwnedHandle, OwnedHandle)> {
     let messages =
         JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: ptr::null_mut(), CompletionPort: handle(&port) };
     set_job(&job, JobObjectExtendedLimitInformation, &job_limits)?;
-    set_job(&job, JobObjectBasicUIRestrictions, &screen)?;
+    set_job(&job, JobObjectBasicUIRestrictions, &desktop_limits)?;
     set_job(&job, JobObjectAssociateCompletionPortInformation, &messages)?;
     Ok((job, port))
 }
@@ -316,12 +318,7 @@ fn start_process(
         // SAFETY: the pipe is open for as long as `pipes` is borrowed.
         unsafe { SetHandleInformation(pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
     }
-    let lpac = std::env::var_os("FTC_PROBE_LPAC").is_some(); // TEMPORARY, for tests/probe.rs
-    let opt_out = 1u32;
-    let mut attributes = Attributes::new(if lpac { 4 } else { 3 })?;
-    if lpac {
-        attributes.set(windows::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, &opt_out)?;
-    }
+    let mut attributes = Attributes::new(3)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?; // in the job before any code runs
     attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?; // nothing else is inherited

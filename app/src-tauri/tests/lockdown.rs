@@ -6,7 +6,8 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 use ftccad_app::sandbox::{Limits, SandboxError, WorkerCommand, spawn};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0};
 use windows::Win32::Security::Isolation::DeleteAppContainerProfile;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::HSTRING;
@@ -137,24 +138,33 @@ fn plate_runs_and_reports_60_40_6() {
 
 #[test]
 fn internet_is_blocked() {
-    let connect = |address: SocketAddr| TcpStream::connect_timeout(&address, Duration::from_secs(10));
+    let connect = |address: SocketAddr| TcpStream::connect_timeout(&address, Duration::from_secs(5));
     let internet: SocketAddr = "1.1.1.1:443".parse().unwrap();
     connect(internet).expect("this test needs a computer with internet");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let local = listener.local_addr().unwrap();
-    connect(local).unwrap();
-    listener.accept().unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (tcp_address, udp_address) = (tcp.local_addr().unwrap(), udp.local_addr().unwrap());
+    connect(tcp_address).unwrap();
+    tcp.accept().unwrap();
+    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"x", udp_address).unwrap();
+    udp.recv(&mut [0; 8]).unwrap();
 
     let project = Project::new("internet");
     let action =
         |to: SocketAddr| format!("socket.create_connection(({:?}, {}), timeout=5)", to.ip().to_string(), to.port());
     let message = project.blocked("import socket", &action(internet));
     assert!(message.starts_with("PermissionError: [WinError 10013]"), "unexpected failure: {message}");
-    // Windows drops the packets to this computer itself without telling the sender.
-    let message = project.blocked("import socket", &action(local));
+    // Windows drops what is sent to this computer itself without telling the sender.
+    let send_udp = format!(
+        r#"import socket; socket.socket(type=socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", {}))"#,
+        udp_address.port()
+    );
+    let message = project.blocked(&send_udp, &action(tcp_address));
     assert!(message.starts_with("TimeoutError"), "unexpected failure: {message}");
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "the design got through");
+    tcp.set_nonblocking(true).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    assert_eq!(tcp.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "the design got through");
+    assert_eq!(udp.recv(&mut [0; 8]).unwrap_err().kind(), ErrorKind::WouldBlock, "the design got through");
 }
 
 #[test]
@@ -192,6 +202,9 @@ fn writing_outside_job_dir_fails() {
     fs::OpenOptions::new().append(true).open(&engine_file).unwrap();
     assert_denied(&project.blocked("pass", &format!(r##"open({}, "a").write("# changed")"##, py(&engine_file))));
     assert_eq!(fs::read(&engine_file).unwrap(), engine_source);
+    // It cannot change who may use its own folder either, which could lock the user out.
+    let everyone = "assert ctypes.windll.advapi32.SetNamedSecurityInfoW(os.getcwd(), 1, 4, None, None, None, None) == 0";
+    assert!(project.blocked("import ctypes, os", everyone).starts_with("AssertionError"));
 }
 
 #[test]
@@ -201,6 +214,49 @@ fn cannot_start_programs() {
     let project = Project::new("programs");
     let message = project.blocked("import subprocess", r#"subprocess.run(["cmd", "/c", "echo hi"], check=True)"#);
     assert!(message.starts_with("OSError: [WinError 1816]"), "unexpected failure: {message}");
+}
+
+#[test]
+fn the_apps_environment_and_files_are_not_passed_on() {
+    let secret = tempfile::NamedTempFile::new().unwrap();
+    fs::write(secret.path(), "private").unwrap();
+    // A handle keeps its number when it is inherited. After this many it has a number that
+    // the worker does not use for something of its own.
+    let files: Vec<_> = (0..4000).map(|_| fs::File::open(secret.path()).unwrap()).collect();
+    let handle = files.last().unwrap().as_raw_handle();
+    // SAFETY: the handle is open until `files` is dropped.
+    unsafe { SetHandleInformation(HANDLE(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT).unwrap() };
+    let setup = "import ctypes, os; data = ctypes.create_string_buffer(9); count = ctypes.c_ulong()";
+    let read = format!(
+        "assert ctypes.windll.kernel32.ReadFile(ctypes.c_void_p({}), data, 9, ctypes.byref(count), None), 'no file'",
+        handle as usize
+    );
+    let unlocked = Command::new(engine_dir().join("python.exe"))
+        .args(["-c", &format!("{setup}\n{read}\nprint(data.value, 'PATH' in os.environ)")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&unlocked.stdout).trim(), "b'private' True");
+
+    let project = Project::new("inherit");
+    let message = project.blocked(setup, &read);
+    let no_file = ["AssertionError: no file", "OSError"]; // Windows may also raise an error
+    assert!(no_file.iter().any(|prefix| message.starts_with(prefix)), "unexpected failure: {message}");
+    let known = r#"{"LOCALAPPDATA", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "WINDIR"}"#;
+    project.allowed("import os", &format!("assert set(os.environ) == {known}, list(os.environ)"));
+}
+
+#[test]
+fn other_windows_are_hidden() {
+    // EnumWindows calls back for each window on the desktop. Titles can be private.
+    let setup = "import ctypes; user = ctypes.windll.user32; titles = []; \
+                 callback = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(\
+                 lambda window, _: titles.append(user.GetWindowTextLengthW(ctypes.c_void_p(window))) or 1)";
+    let action = "user.EnumWindows(callback, None); assert any(titles), 'no titles'";
+    let unlocked =
+        Command::new(engine_dir().join("python.exe")).args(["-c", &format!("{setup}\n{action}")]).status().unwrap();
+    assert!(unlocked.success(), "this test needs a desktop with at least one window");
+    let message = Project::new("windows").blocked(setup, action);
+    assert!(message.starts_with("AssertionError: no titles"), "unexpected failure: {message}");
 }
 
 #[test]
