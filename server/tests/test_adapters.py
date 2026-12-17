@@ -1,0 +1,332 @@
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from ftccad_server.adapters import (
+    CODEX_DISABLED_FEATURES,
+    ClaudeAdapter,
+    CodexAdapter,
+    Failed,
+    Finished,
+    Session,
+    Text,
+    Trouble,
+    claude_mcp_config,
+    classify,
+    load_models,
+    stdin_text,
+)
+
+FIX = Path(__file__).parent / "fixtures" / "cli"
+SID = "263576cd-6812-4875-95e2-07e822ecb102"
+
+
+def run(adapter, name):
+    events = []
+    for line in (FIX / name).read_text().splitlines():
+        events += adapter.parse(line)
+    return events
+
+
+def joined(events):
+    return "".join(e.text for e in events if isinstance(e, Text)).strip()
+
+
+def jl(obj):
+    return json.dumps(obj)
+
+
+# ---- fixtures -------------------------------------------------------------
+
+def test_claude_ok_fixture():
+    ev = run(ClaudeAdapter(), "claude-ok.jsonl")
+    assert ev[0] == Session("263576cd-6812-4875-95e2-07e822ecb102")
+    assert ev[-1] == Finished()
+    assert joined(ev) == (
+        "Main colour in the picture: red.\n"
+        "NO SHELL (I have no shell tool, so I did not list files in /)."
+    )
+    assert not any(isinstance(e, (Failed, Trouble)) for e in ev)
+
+
+def test_codex_ok_fixture():
+    ev = run(CodexAdapter(), "codex-ok.jsonl")
+    assert ev[0] == Session("01a27d69-95b8-77d1-a72d-1eee3e368d91")
+    assert ev[-1] == Finished()
+    texts = [e.text for e in ev if isinstance(e, Text) and e.text.strip()]
+    assert len(texts) == 3
+    assert texts[0].startswith("I’ll first identify")
+    assert texts[2].startswith("I read the CAD design")
+    # separate messages never run together
+    assert "\n\n" in "".join(e.text for e in ev if isinstance(e, Text)).strip()
+
+
+def test_bad_model_fixtures():
+    c = run(ClaudeAdapter(), "claude-bad-model.jsonl")
+    assert c == [Failed("model", c[0].message)]
+    assert "claude-nope-9" in c[0].message
+    x = run(CodexAdapter(), "codex-bad-model.jsonl")
+    assert [type(e) for e in x] == [Session, Trouble, Failed]
+    assert x[2].kind == "model"
+    assert not any(isinstance(e, Finished) for e in c + x)
+
+
+def test_codex_nested_json_error_is_unwrapped():
+    x = run(CodexAdapter(), "codex-bad-model.jsonl")
+    assert x[1].message.startswith("The 'gpt-9-nope' model is not supported")
+    assert x[2].message == x[1].message
+
+
+def test_codex_reconnecting_is_trouble_not_failed():
+    ev = run(CodexAdapter(), "codex-reconnecting.jsonl")
+    assert ev[0] == Session("01a28035-8697-7582-8565-8478b7bd947c")
+    rest = ev[1:]
+    assert rest and all(isinstance(e, Trouble) for e in rest)
+    assert rest[0].message.startswith("Reconnecting... 2/5")
+    assert any(m.message.startswith("Falling back from WebSockets") for m in rest)
+    assert not any(isinstance(e, (Failed, Finished)) for e in ev)
+
+
+def test_claude_missing_session_is_failed_session_without_session_event():
+    ev = run(ClaudeAdapter(), "claude-missing-session.jsonl")
+    assert ev == [Failed("session", "No conversation found with session ID: 00000000-1111-4222-8333-444444444444")]
+
+
+def test_missing_session_stderr_classified():
+    assert classify((FIX / "claude-missing-session.stderr.txt").read_text()) == "session"
+    assert classify((FIX / "codex-missing-session.stderr.txt").read_text()) == "session"
+
+
+# ---- classify / failures --------------------------------------------------
+
+@pytest.mark.parametrize("text", ["You've hit your usage limit", "usage limit reached", "rate limit"])
+def test_limit_kind(text):
+    c = ClaudeAdapter().parse(jl({"type": "result", "is_error": True, "subtype": "success", "result": text}))
+    assert c == [Failed("limit", text)]
+    x = CodexAdapter().parse(jl({"type": "turn.failed", "error": {"message": text}}))
+    assert x == [Failed("limit", text)]
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("Weekly limit reached", "limit"),
+    ("You have hit your 5-hour limit", "limit"),
+    ("Too Many Requests", "limit"),
+    ("HTTP 429", "limit"),
+    ("quota exceeded", "limit"),
+    ("Please log in again", "login"),
+    ("Not logged in", "login"),
+    ("Please sign in", "login"),
+    ("You were signed out", "login"),
+    ("401 Unauthorized", "login"),
+    ("Authentication failed", "login"),
+    ("The model gpt-9 does not exist", "model"),
+    ("No conversation found with session ID: x", "session"),
+    ("prompt is too long", "other"),
+    ("exceeds the context window of the model", "other"),
+    ("something odd happened", "other"),
+    ("error 14290", "other"),
+    ("modeling failed", "other"),
+])
+def test_classify(text, kind):
+    assert classify(text) == kind
+
+
+def test_claude_error_result_is_failed_whatever_subtype():
+    ev = ClaudeAdapter().parse(jl({"type": "result", "subtype": "error_max_turns", "is_error": True}))
+    assert len(ev) == 1 and isinstance(ev[0], Failed) and ev[0].kind == "other" and ev[0].message
+    ev = ClaudeAdapter().parse(jl({"type": "result", "subtype": "success", "is_error": False, "result": "x"}))
+    assert ev == [Finished()]
+
+
+def test_codex_error_item_is_trouble():
+    ev = CodexAdapter().parse(jl({"type": "item.completed", "item": {"type": "error", "message": "oops"}}))
+    assert ev == [Trouble("oops")]
+
+
+def test_junk_lines_are_ignored():
+    for a in (ClaudeAdapter(), CodexAdapter()):
+        for line in ("", "   ", "not json", "[1]", "5", jl({"type": "new_thing"}), jl({"no": "type"})):
+            assert a.parse(line) == []
+
+
+# ---- Claude text blocks ---------------------------------------------------
+
+def test_claude_text_block_end_separates_texts_handwritten():
+    # Hand-written: the recorded fixture was trimmed and has no content_block_stop line.
+    a = ClaudeAdapter()
+    delta = lambda t: jl({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                                            "delta": {"type": "text_delta", "text": t}}})
+    stop = jl({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+    ev = a.parse(delta("first")) + a.parse(stop) + a.parse(delta("second")) + a.parse(stop)
+    assert "".join(e.text for e in ev) == "first\n\nsecond\n\n"
+
+
+def test_claude_thinking_and_duplicate_assistant_text_not_shown():
+    a = ClaudeAdapter()
+    think = jl({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                                  "delta": {"type": "thinking_delta", "thinking": "secret"}}})
+    sig = jl({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                                "delta": {"type": "signature_delta", "signature": "abc"}}})
+    asst = jl({"type": "assistant", "message": {"content": [{"type": "text", "text": "dup"}]}})
+    assert a.parse(think) == a.parse(sig) == a.parse(asst) == []
+
+
+def test_claude_session_only_from_init():
+    a = ClaudeAdapter()
+    assert a.parse(jl({"type": "system", "subtype": "init", "session_id": SID})) == [Session(SID)]
+    assert a.parse(jl({"type": "system", "subtype": "other", "session_id": SID})) == []
+    assert a.parse(jl({"type": "result", "is_error": False, "session_id": SID})) == [Finished()]
+
+
+# ---- commands ---------------------------------------------------------------
+
+CLAUDE_TAIL = [
+    "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "--restricted", "--tools", "", "--strict-mcp-config",
+    "--mcp-config", "/etc/ftccad/claude-mcp.json", "--allowedTools", "mcp__cad",
+    "--permission-prompts", "none",
+]
+
+
+def test_claude_command_exact():
+    assert ClaudeAdapter().command("opus", "high", None) == [
+        "claude", "-p", "--model", "opus", "--effort", "high", *CLAUDE_TAIL]
+    assert ClaudeAdapter().command("fable", "max", SID) == [
+        "claude", "-p", "--model", "fable", "--effort", "max", "--resume", SID, *CLAUDE_TAIL]
+
+
+def test_claude_mcp_config_path_is_a_parameter():
+    cmd = ClaudeAdapter(mcp_config="/x/y.json").command("haiku", "medium", None)
+    assert cmd[cmd.index("--mcp-config") + 1] == "/x/y.json"
+
+
+DISABLED = (
+    "shell_tool unified_exec unified_exec_tty shell_snapshot browser_use browser_use_external "
+    "browser_use_full_cdp_access in_app_browser computer_use apps plugins remote_plugin plugin_sharing "
+    "image_generation multi_agent goals tool_suggest skill_search skill_mcp_dependency_install hooks "
+    "sleep_tool view_image workspace_dependencies in_app_local_automation"
+).split()
+
+
+def codex_opts(model, effort, port=8788):
+    o = ["--json", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-m", model,
+         "-c", f"model_reasoning_effort={effort}", "-c", "approval_policy=never", "-c", "web_search=disabled",
+         "-c", f'mcp_servers.cad.url="http://127.0.0.1:{port}/mcp"',
+         "-c", 'mcp_servers.cad.bearer_token_env_var="CAD_JOB_TOKEN"',
+         "-c", "mcp_servers.cad.tool_timeout_sec=2000",
+         "-c", 'mcp_servers.cad.default_tools_approval_mode="approve"',
+         "-c", "mcp_servers.cad.required=true"]
+    for f in DISABLED:
+        o += ["--disable", f]
+    return o
+
+
+def test_codex_command_exact():
+    assert CodexAdapter().command("gpt-6.3-astra", "high", None) == [
+        "codex", "exec", "-s", "read-only", *codex_opts("gpt-6.3-astra", "high"), "-"]
+    assert CodexAdapter(mcp_port=9000).command("gpt-6-luna", "medium", SID) == [
+        "codex", "exec", "resume", SID, *codex_opts("gpt-6-luna", "medium", 9000),
+        "-c", "sandbox_mode=read-only", "-"]
+
+
+def test_codex_turns_off_every_listed_feature():
+    assert list(CODEX_DISABLED_FEATURES) == DISABLED
+    cmd = CodexAdapter().command("gpt-6-luna", "max", None)
+    off = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--disable"]
+    assert off == DISABLED
+
+
+def test_code_mode_host_is_left_on():
+    # Without code_mode_host no tool works at all.
+    assert "code_mode_host" not in CODEX_DISABLED_FEATURES
+    assert "code_mode_host" not in CodexAdapter().command("gpt-6-luna", "max", None)
+
+
+@pytest.mark.parametrize("args", [
+    ("gpt-6-luna", "high", None),      # codex model on claude
+    ("opus", "low", None),
+    ("opus", "high; rm", None),
+    ("opus", "high", "not-a-uuid"),
+    ("opus", "high", "--help"),
+    ("--evil", "high", None),
+])
+def test_claude_command_refuses_bad_values(args):
+    with pytest.raises(ValueError):
+        ClaudeAdapter().command(*args)
+
+
+@pytest.mark.parametrize("args", [
+    ("opus", "high", None),
+    ("gpt-6-luna", "xhigh", None),
+    ("gpt-6-luna", "high", "../x"),
+    ("gpt-9-nope", "high", None),
+])
+def test_codex_command_refuses_bad_values(args):
+    with pytest.raises(ValueError):
+        CodexAdapter().command(*args)
+
+
+# ---- environment --------------------------------------------------------------
+
+PAID = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"]
+
+
+def test_env_has_no_paid_keys(monkeypatch):
+    for k in PAID + ["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "AWS_SECRET_ACCESS_KEY"]:
+        monkeypatch.setenv(k, "secret")
+    for a in (ClaudeAdapter(), CodexAdapter()):
+        e = a.env("tok")
+        for k in PAID + ["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "AWS_SECRET_ACCESS_KEY"]:
+            assert k not in e
+        assert "secret" not in e.values()
+
+
+def test_env_allow_list(monkeypatch):
+    for k, v in {"PATH": "/bin", "HOME": "/h", "USER": "u", "LANG": "en", "TMPDIR": "/t", "FOO": "x"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("LC_ALL", raising=False)
+    codex = CodexAdapter().env("tok")
+    assert codex == {"PATH": "/bin", "HOME": "/h", "USER": "u", "LANG": "en", "TMPDIR": "/t",
+                     "LC_ALL": "C.UTF-8", "CAD_JOB_TOKEN": "tok"}
+    claude = ClaudeAdapter().env("tok")
+    assert claude == {**codex, "MCP_TOOL_TIMEOUT": "2000000", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "2000000"}
+
+
+def test_env_skips_missing_names(monkeypatch):
+    monkeypatch.delenv("TMPDIR", raising=False)
+    assert "TMPDIR" not in CodexAdapter().env("t")
+
+
+# ---- misc -------------------------------------------------------------------------
+
+def test_claude_mcp_config():
+    assert claude_mcp_config(8788) == {"mcpServers": {"cad": {
+        "type": "http", "url": "http://127.0.0.1:8788/mcp",
+        "headers": {"Authorization": "Bearer ${CAD_JOB_TOKEN}"}, "timeout": 2000000}}}
+    assert claude_mcp_config(9)["mcpServers"]["cad"]["url"] == "http://127.0.0.1:9/mcp"
+
+
+def test_load_models():
+    ms = load_models()
+    assert [(m.cli, m.id, m.label) for m in ms] == [
+        ("claude", "fable", "Claude Fable 5.2"), ("claude", "opus", "Claude Opus 5.5"),
+        ("claude", "sonnet", "Claude Sonnet 5.5"), ("claude", "haiku", "Claude Haiku 5.5"),
+        ("codex", "gpt-6.3-astra", "GPT-6.3 Astra"), ("codex", "gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("codex", "gpt-6.1-terra", "GPT-6.1 Terra"), ("codex", "gpt-6-luna", "GPT-6 Luna")]
+
+
+def test_stdin_keeps_quotes_newlines_emoji():
+    msg = 'say "hi"\n\tline two \U0001F600 é \'x\''
+    out = stdin_text(msg, "GUIDE", first=False)
+    assert out == ("Message from the student:\n\n" + msg).encode("utf-8")
+
+
+def test_stdin_slash_message_is_not_first_and_guide_comes_first():
+    out = stdin_text("/clear", "GUIDE TEXT", first=True).decode()
+    assert out.startswith("GUIDE TEXT")
+    assert out.endswith("Message from the student:\n\n/clear")
+    assert not out.startswith("/")
+    assert re.search(r"GUIDE TEXT\n\n---\n\nMessage from the student:", out)
+    assert "GUIDE TEXT" not in stdin_text("/clear", "GUIDE TEXT", first=False).decode()

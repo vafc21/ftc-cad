@@ -18,7 +18,7 @@ ftccad-server = "ftccad_server.admin:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ftccad_server = ["start_design.py.txt", "design_guide.md"]
+ftccad_server = ["start_design.py.txt", "design_guide.md", "models.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

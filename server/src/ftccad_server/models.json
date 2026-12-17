@@ -1,0 +1,10 @@
+[
+  {"cli": "claude", "id": "fable", "label": "Claude Fable 5.2"},
+  {"cli": "claude", "id": "opus", "label": "Claude Opus 5.5"},
+  {"cli": "claude", "id": "sonnet", "label": "Claude Sonnet 5.5"},
+  {"cli": "claude", "id": "haiku", "label": "Claude Haiku 5.5"},
+  {"cli": "codex", "id": "gpt-6.3-astra", "label": "GPT-6.3 Astra"},
+  {"cli": "codex", "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol"},
+  {"cli": "codex", "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra"},
+  {"cli": "codex", "id": "gpt-6-luna", "label": "GPT-6 Luna"}
+]

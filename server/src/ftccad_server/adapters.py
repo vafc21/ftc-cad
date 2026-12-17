@@ -1,0 +1,298 @@
+"""Command lines, environments and output parsing for the Claude and Codex CLIs.
+
+Adapters are stateless: one object serves many jobs at once and `parse` sees one
+output line at a time. No process is started here (that is the job runner's task).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, Protocol
+
+MESSAGE_HEADER = "Message from the student:"
+EFFORTS = ("medium", "high", "max")
+MCP_TIMEOUT_MS = "2000000"
+
+# Codex features switched off so the AI gets our CAD tools and nothing else.
+# `code_mode_host` must stay ON: without it no tool works at all.
+CODEX_DISABLED_FEATURES = (
+    "shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot",
+    "browser_use", "browser_use_external", "browser_use_full_cdp_access",
+    "in_app_browser", "computer_use", "apps", "plugins", "remote_plugin",
+    "plugin_sharing", "image_generation", "multi_agent", "goals", "tool_suggest",
+    "skill_search", "skill_mcp_dependency_install", "hooks", "sleep_tool",
+    "view_image", "workspace_dependencies", "in_app_local_automation",
+)
+
+# Only these names are copied from the server's environment. Paid-key names and
+# things like ANTHROPIC_BASE_URL can therefore never reach a CLI.
+_ENV_ALLOW = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR")
+
+
+@dataclass
+class Text:
+    text: str
+
+
+@dataclass
+class Session:
+    id: str
+
+
+@dataclass
+class Failed:
+    kind: Literal["limit", "model", "login", "session", "other"]
+    message: str
+
+
+@dataclass
+class Finished:
+    pass
+
+
+@dataclass
+class Trouble:
+    """A problem that is not final (the program may carry on)."""
+    message: str
+
+
+Event = Text | Session | Failed | Finished | Trouble
+
+
+@dataclass
+class Model:
+    cli: str
+    id: str
+    label: str
+
+
+def load_models() -> list[Model]:
+    path = Path(__file__).with_name("models.json")
+    return [Model(**m) for m in json.loads(path.read_text(encoding="utf-8"))]
+
+
+def claude_mcp_config(port: int) -> dict:
+    return {"mcpServers": {"cad": {
+        "type": "http",
+        "url": f"http://127.0.0.1:{port}/mcp",
+        "headers": {"Authorization": "Bearer ${CAD_JOB_TOKEN}"},
+        "timeout": int(MCP_TIMEOUT_MS),
+    }}}
+
+
+def stdin_text(message: str, guide: str, first: bool) -> bytes:
+    # The fixed header stops a message starting with "/" being taken as a command.
+    body = f"{MESSAGE_HEADER}\n\n{message}"
+    if first:
+        body = f"{guide}\n\n---\n\n{body}"
+    return body.encode("utf-8")
+
+
+# ---- failure classification ---------------------------------------------------
+
+_TOO_LONG = re.compile(r"prompt is too long|context (window|length)|too many tokens", re.I)
+_LIMIT = re.compile(
+    r"\b(usage|session|weekly|rate|daily|monthly|message|token|hourly|\d+-hour)\s+limits?\b"
+    r"|\bhit your\b.*\blimit\b|\blimit reached\b|\bquota\b|too many requests|\b429\b", re.I | re.S)
+_LOGIN = re.compile(
+    r"\blog(ged)?[ -]?in\b|\blogin\b|\bsign(ed)?[ -]?(in|out)\b|\b401\b"
+    r"|\bauthentication\b|\bunauthorized\b", re.I)
+_MODEL = re.compile(r"\bmodels?\b", re.I)
+_SESSION = re.compile(r"\bsession\b|no conversation found|no rollout found", re.I)
+
+
+def classify(message: str) -> Literal["limit", "model", "login", "session", "other"]:
+    if _TOO_LONG.search(message):
+        return "other"
+    if _LIMIT.search(message):
+        return "limit"
+    if _LOGIN.search(message):
+        return "login"
+    if _MODEL.search(message):
+        return "model"
+    if _SESSION.search(message):
+        return "session"
+    return "other"
+
+
+# ---- shared helpers -----------------------------------------------------------------
+
+def _check(cli: str, model: str, effort: str, session_id: str | None) -> None:
+    if model not in {m.id for m in load_models() if m.cli == cli}:
+        raise ValueError(f"unknown {cli} model: {model!r}")
+    if effort not in EFFORTS:
+        raise ValueError(f"bad effort: {effort!r}")
+    if session_id is not None:
+        try:
+            ok = str(uuid.UUID(session_id)) == session_id.lower()
+        except (ValueError, AttributeError, TypeError):
+            ok = False
+        if not ok:
+            raise ValueError(f"bad session id: {session_id!r}")
+
+
+def _base_env(job_token: str) -> dict[str, str]:
+    env = {k: os.environ[k] for k in _ENV_ALLOW if k in os.environ}
+    env.setdefault("LC_ALL", "C.UTF-8")
+    env["CAD_JOB_TOKEN"] = job_token
+    return env
+
+
+def _load(line: str) -> dict | None:
+    try:
+        obj = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    return obj if isinstance(obj, dict) and isinstance(obj.get("type"), str) else None
+
+
+class Adapter(Protocol):
+    cli: str
+    def command(self, model: str, effort: str, session_id: str | None) -> list[str]: ...
+    def env(self, job_token: str) -> dict[str, str]: ...
+    def parse(self, line: str) -> list[Event]: ...
+
+
+# ---- Claude -------------------------------------------------------------------------
+
+class ClaudeAdapter:
+    cli = "claude"
+
+    def __init__(self, mcp_config: str = "/etc/ftccad/claude-mcp.json"):
+        self.mcp_config = mcp_config
+
+    def command(self, model: str, effort: str, session_id: str | None) -> list[str]:
+        _check(self.cli, model, effort, session_id)
+        cmd = ["claude", "-p", "--model", model, "--effort", effort]
+        if session_id:
+            cmd += ["--resume", session_id]
+        return cmd + [
+            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            "--restricted", "--tools", "", "--strict-mcp-config",
+            "--mcp-config", self.mcp_config, "--allowedTools", "mcp__cad",
+            "--permission-prompts", "none",
+        ]
+
+    def env(self, job_token: str) -> dict[str, str]:
+        env = _base_env(job_token)
+        env["MCP_TOOL_TIMEOUT"] = MCP_TIMEOUT_MS
+        env["CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"] = MCP_TIMEOUT_MS
+        return env
+
+    def parse(self, line: str) -> list[Event]:
+        obj = _load(line)
+        if obj is None:
+            return []
+        kind = obj["type"]
+        if kind == "system":
+            if obj.get("subtype") == "init" and isinstance(obj.get("session_id"), str):
+                return [Session(obj["session_id"])]
+        elif kind == "stream_event":
+            ev = obj.get("event")
+            if not isinstance(ev, dict):
+                return []
+            if ev.get("type") == "content_block_delta":
+                d = ev.get("delta")
+                if isinstance(d, dict) and d.get("type") == "text_delta" and isinstance(d.get("text"), str):
+                    return [Text(d["text"])]
+            elif ev.get("type") == "content_block_stop":
+                # A stop line does not say what kind of block ended, and we keep no
+                # state. A block never stops in the middle of a text, so a break here
+                # can't split one text, and every text block is followed by one, so
+                # two texts never glue together. Blocks that are not text (thinking,
+                # tool calls) add a harmless extra blank gap.
+                return [Text("\n\n")]
+        elif kind == "result":
+            if obj.get("is_error"):
+                return [self._failed(obj)]
+            return [Finished()]
+        # "assistant" lines repeat the streamed text (or carry an error that the
+        # following "result" line reports), so they are ignored.
+        return []
+
+    @staticmethod
+    def _failed(obj: dict) -> Failed:
+        msg = obj.get("result")
+        if not (isinstance(msg, str) and msg.strip()):
+            errs = obj.get("errors")
+            msg = "; ".join(str(e) for e in errs) if isinstance(errs, list) else ""
+        if not msg.strip():
+            msg = "Claude stopped with an error."
+        return Failed(classify(msg), msg)
+
+
+# ---- Codex --------------------------------------------------------------------------
+
+def _codex_message(raw: object) -> str:
+    """Codex nests a JSON error inside the message text; unwrap it when present."""
+    if not isinstance(raw, str):
+        return "Codex reported an error."
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return raw
+    if isinstance(obj, dict):
+        err = obj.get("error")
+        for cand in (err.get("message") if isinstance(err, dict) else None, obj.get("message")):
+            if isinstance(cand, str) and cand:
+                return cand
+    return raw
+
+
+class CodexAdapter:
+    cli = "codex"
+
+    def __init__(self, mcp_port: int = 8788):
+        self.mcp_port = mcp_port
+
+    def command(self, model: str, effort: str, session_id: str | None) -> list[str]:
+        _check(self.cli, model, effort, session_id)
+        opts = [
+            "--json", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
+            "-m", model,
+            "-c", f"model_reasoning_effort={effort}",
+            "-c", "approval_policy=never",
+            "-c", "web_search=disabled",
+            "-c", f'mcp_servers.cad.url="http://127.0.0.1:{self.mcp_port}/mcp"',
+            "-c", 'mcp_servers.cad.bearer_token_env_var="CAD_JOB_TOKEN"',
+            "-c", "mcp_servers.cad.tool_timeout_sec=2000",
+            "-c", 'mcp_servers.cad.default_tools_approval_mode="approve"',
+            "-c", "mcp_servers.cad.required=true",
+        ]
+        for f in CODEX_DISABLED_FEATURES:
+            opts += ["--disable", f]
+        if session_id:
+            return ["codex", "exec", "resume", session_id, *opts,
+                    "-c", "sandbox_mode=read-only", "-"]
+        return ["codex", "exec", "-s", "read-only", *opts, "-"]
+
+    def env(self, job_token: str) -> dict[str, str]:
+        return _base_env(job_token)
+
+    def parse(self, line: str) -> list[Event]:
+        obj = _load(line)
+        if obj is None:
+            return []
+        kind = obj["type"]
+        if kind == "thread.started" and isinstance(obj.get("thread_id"), str):
+            return [Session(obj["thread_id"])]
+        if kind == "turn.completed":
+            return [Finished()]
+        if kind == "turn.failed":
+            err = obj.get("error")
+            msg = _codex_message(err.get("message") if isinstance(err, dict) else None)
+            return [Failed(classify(msg), msg)]
+        if kind == "error":
+            return [Trouble(_codex_message(obj.get("message")))]
+        if kind == "item.completed":
+            item = obj.get("item")
+            if isinstance(item, dict):
+                if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                    return [Text(item["text"]), Text("\n\n")]
+                if item.get("type") == "error":
+                    return [Trouble(_codex_message(item.get("message")))]
+        return []
