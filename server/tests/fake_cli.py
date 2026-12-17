@@ -170,6 +170,20 @@ def leaves_helper(program: Program) -> int:
     return 137
 
 
+def slow_helper(program: Program) -> None:
+    """Finishes well, but leaves a helper that does not listen when asked to stop."""
+    plate(program)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # the helper inherits this
+    quiet = subprocess.DEVNULL
+    subprocess.Popen(["sleep", "1000"], stdin=quiet, stdout=quiet, stderr=quiet)
+
+
+def odd_session(program: Program) -> None:
+    """Names its chat in a way that no later run could ask for."""
+    program.session = "chat number 7"
+    answer_only(program)
+
+
 def lost_chat(program: Program) -> int | None:
     """The saved chat is gone. Codex says so only on stderr."""
     if program.resumed is None:
@@ -265,8 +279,8 @@ def login(program: Program) -> int:
 
 
 MODES = {mode.__name__: mode for mode in (
-    plate, answer_only, unverified, unverified_bad, limit, bad_model, hang, stubborn, leaves_helper, lost_chat,
-    crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login)}
+    plate, answer_only, unverified, unverified_bad, limit, bad_model, hang, stubborn, leaves_helper, slow_helper,
+    odd_session, lost_chat, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login)}
 
 
 class FakeClaude(ClaudeAdapter):

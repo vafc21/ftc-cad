@@ -4,21 +4,24 @@ A job never waits for a slow laptop: what it has to say goes into its outbox, an
 own sends that on through the hub. It only waits for the laptop when a tool needs it.
 
 Everything runs on one asyncio event loop. The store's calls are short and run on it too, so
-nothing can change between a check and the write that follows it.
+nothing can change between a check and the write that follows it. Only what must be saved when a
+job ends is written from a thread, since it is tried again for a while if the database is busy.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import re
+import sqlite3
 import uuid
-from collections.abc import AsyncIterator, Coroutine, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from importlib.resources import files
 from typing import Any
 
 from .adapters import (
-    Adapter, Failed, Finished, Session, Text, Trouble, classify, load_models, stdin_text,
+    Adapter, Failed, Finished, Session, Text, Trouble, classify, is_session_id, load_models, stdin_text,
 )
 from .hub import Hub, LaptopGone
 from .launch import Launcher, Process
@@ -34,6 +37,7 @@ MAX_LINE = 4 * 2**20      # bytes in an output line; longer ones hold pictures a
 STDERR_TAIL = 8192        # bytes of stderr that are kept
 LAST_OUTPUT_S = 2         # after the program ended, for what is still in its pipes
 CLOSE_S = 5               # for all jobs to end when the server stops
+SAVE_PAUSES_S = (0.5, 1, 2)   # between the tries to save what must not get lost
 
 BUSY = "This project already has a job running."
 STOPPING = "The server is stopping. Try again in a minute."
@@ -73,17 +77,20 @@ class _Visible:
 
     def __init__(self):
         self.started = False
-        self._held = ""
+        self._held: list[str] = []
 
     def add(self, text: str) -> str:
         """What to show now; often less or more than `text`."""
-        text = self._held + text
-        if not self.started:
-            text = text.lstrip()
+        if not text.strip():
+            if self.started:
+                self._held.append(text)   # not joined yet: a long run in many pieces would take for ever
+            return ""
+        text = "".join(self._held) + text if self.started else text.lstrip()
         shown = text.rstrip()
-        self._held = text[len(shown):]
-        self.started = self.started or bool(shown)
-        return re.sub(r"(?:[^\S\n]*\n){3,}", "\n\n", shown)
+        self.started = True
+        self._held = [text[len(shown):]]
+        # Without the first group every blank of a long run would be tried as a start.
+        return re.sub(r"(?<![^\S\n])(?:[^\S\n]*\n){3,}", "\n\n", shown)
 
 
 @dataclass
@@ -126,7 +133,10 @@ class _Job:
     adapter: Adapter
     ctx: JobContext
     turn: asyncio.Event = field(default_factory=asyncio.Event)       # set when it has a place
-    stopping: asyncio.Event = field(default_factory=asyncio.Event)
+    stopping: asyncio.Event = field(default_factory=asyncio.Event)   # its program must end now
+    stopped: bool = False       # because the laptop asked for it: then it ends as `stopped`
+    over: bool = False          # how it ends is decided; it only has to be saved and told
+    unsaved_chat: Callable[[], None] | None = None   # the store call that remembers or forgets its chat
     visible: _Visible = field(default_factory=_Visible)
     outbox: asyncio.Queue[ServerMessage | None] = field(default_factory=asyncio.Queue)
 
@@ -188,16 +198,25 @@ class Jobs:
         """Asks a job to stop; its `stopped` state follows when the program is gone. False if this
         laptop has no such job, or it has ended."""
         job = self._jobs.get(job_id)
-        if job is None or job.ctx.laptop_id != laptop_id:
+        if job is None or job.over or job.ctx.laptop_id != laptop_id:
             return False
-        job.stopping.set()
+        self._stop(job)
         return True
+
+    def laptops(self) -> set[str]:
+        """The laptops that have a job queued or running."""
+        return {job.ctx.laptop_id for job in self._jobs.values()}
 
     def stop_laptop(self, laptop_id: str) -> None:
         """Stops all jobs of a laptop that was removed."""
         for job in self._jobs.values():
             if job.ctx.laptop_id == laptop_id:
-                job.stopping.set()
+                self._stop(job)
+
+    @staticmethod
+    def _stop(job: _Job) -> None:
+        job.stopped = True
+        job.stopping.set()
 
     # ---- for the start and the end of the server ----
 
@@ -216,7 +235,7 @@ class Jobs:
             job.stopping.set()
         if self._tasks:
             _, late = await asyncio.wait(self._tasks, timeout=CLOSE_S)
-            for task in late:   # its program is gone; only a laptop is too slow to take a message
+            for task in late:   # its program is gone; only a laptop or the database is too slow
                 task.cancel()
             await asyncio.gather(*late, return_exceptions=True)
 
@@ -239,7 +258,10 @@ class Jobs:
             job_id=job.id, project_id=job.start.project_id, state=state, reason=reason))
 
     def _set_state(self, job: _Job, state: JobState) -> None:
-        self._store.set_job_state(job.id, state)
+        try:
+            self._store.set_job_state(job.id, state)
+        except sqlite3.Error:   # the job can go on: in the store it stays unfinished, which is true
+            log.warning("job %s: state %s could not be saved", job.id, state)
         self._tell(job, state)
 
     def _show(self, job: _Job, text: str) -> None:
@@ -255,24 +277,45 @@ class Jobs:
 
     async def _run(self, job: _Job) -> None:
         sending = asyncio.create_task(self._send(job))
-        end = await self._work(job)
-        cut_off = self._closing and end.state == "stopped"   # see `close`
         try:
-            if end.proposal is None and job.ctx.draft != job.ctx.base_source:
-                self._store.save_draft(job.id, job.start.project_id, job.ctx.draft)
+            end = await self._work(job)
+            if job.stopped:   # also if the program had ended well, and was still being cleared away
+                end = _End("stopped")
+            job.over = True
+            cut_off = self._closing and not job.stopped and end.state == "stopped"   # see `close`
+            await self._save(job, end, cut_off)
+            # The place and the project are free before the laptop hears of the end: it may ask again at once.
+            del self._jobs[job.id]
+            self._fill_places()
             if not cut_off:
-                self._store.set_job_state(job.id, end.state, end.reason)
-        except Exception:
-            log.exception("job %s: its end could not be saved", job.id)
-        # The place and the project are free before the laptop hears of the end: it may ask again at once.
-        del self._jobs[job.id]
-        self._fill_places()
+                if end.proposal is not None:
+                    job.outbox.put_nowait(end.proposal)
+                self._tell(job, end.state, end.reason)
+            job.outbox.put_nowait(None)
+            await sending
+        finally:
+            sending.cancel()
+
+    async def _save(self, job: _Job, end: _End, cut_off: bool) -> None:
+        """Each part on its own, so that one that can't be saved does not take the others with it."""
+        parts = {}
+        if end.proposal is None and job.ctx.draft != job.ctx.base_source:
+            parts["draft"] = partial(self._store.save_draft, job.id, job.start.project_id, job.ctx.draft)
+        if job.unsaved_chat is not None:
+            parts["chat"] = job.unsaved_chat
         if not cut_off:
-            if end.proposal is not None:
-                job.outbox.put_nowait(end.proposal)
-            self._tell(job, end.state, end.reason)
-        job.outbox.put_nowait(None)
-        await sending
+            parts["end"] = partial(self._store.set_job_state, job.id, end.state, end.reason)
+        await asyncio.gather(*(self._save_part(job, name, save) for name, save in parts.items()))
+
+    async def _save_part(self, job: _Job, name: str, save: Callable[[], None]) -> None:
+        for pause in (*SAVE_PAUSES_S, None):
+            try:
+                return await asyncio.to_thread(save)
+            except Exception:
+                if pause is None:
+                    log.exception("job %s: its %s could not be saved", job.id, name)
+                    return
+            await asyncio.sleep(pause)
 
     async def _work(self, job: _Job) -> _End:
         try:
@@ -346,8 +389,8 @@ class Jobs:
                 match event:
                     case Text(text):
                         self._show(job, text)
-                    case Session(session_id):   # at once: the job may end badly later
-                        self._store.set_session(job.start.project_id, job.start.model, session_id)
+                    case Session(session_id):
+                        self._remember_chat(job, session_id)
                     case Failed():
                         said.failed = event
                     case Finished():
@@ -355,11 +398,22 @@ class Jobs:
                     case Trouble(text):
                         said.trouble = text
 
+    def _remember_chat(self, job: _Job, session_id: str) -> None:
+        if not is_session_id(session_id):   # every later job would fail with it
+            log.warning("job %s: its chat has an id that can't be used", job.id)
+            return
+        save = partial(self._store.set_session, job.start.project_id, job.start.model, session_id)
+        try:
+            save()   # at once: the job may end badly later
+            job.unsaved_chat = None
+        except sqlite3.Error:
+            job.unsaved_chat = save   # again when the job ends
+
     async def _judge(self, job: _Job, said: _Said) -> _End:
         """How the job ends, now that the program has ended by itself."""
         start, ctx = job.start, job.ctx
         if said.lost_chat():
-            self._store.clear_session(start.project_id, start.model)
+            job.unsaved_chat = partial(self._store.clear_session, start.project_id, start.model)
             raise _JobFailed(LOST_CHAT)
         if not said.ended_well():
             raise _JobFailed(said.why())

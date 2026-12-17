@@ -134,18 +134,21 @@ def classify(message: str) -> Literal["limit", "model", "login", "session", "oth
 
 # ---- shared helpers -----------------------------------------------------------------
 
+def is_session_id(text: object) -> bool:
+    """Only these can be put on a command line to go on with a chat."""
+    try:
+        return str(uuid.UUID(text)) == text.lower()
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
 def _check(cli: str, model: str, effort: str, session_id: str | None) -> None:
     if model not in {m.id for m in load_models() if m.cli == cli}:
         raise ValueError(f"unknown {cli} model: {model!r}")
     if effort not in EFFORTS:
         raise ValueError(f"bad effort: {effort!r}")
-    if session_id is not None:
-        try:
-            ok = str(uuid.UUID(session_id)) == session_id.lower()
-        except (ValueError, AttributeError, TypeError):
-            ok = False
-        if not ok:
-            raise ValueError(f"bad session id: {session_id!r}")
+    if session_id is not None and not is_session_id(session_id):
+        raise ValueError(f"bad session id: {session_id!r}")
 
 
 def _base_env(job_token: str) -> dict[str, str]:

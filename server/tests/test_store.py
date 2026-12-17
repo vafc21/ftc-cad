@@ -6,7 +6,7 @@ import uuid
 
 import pytest
 
-from ftccad_server.store import NameInUse, NotFound, Store, VersionConflict
+from ftccad_server.store import Busy, NameInUse, NotFound, Store, VersionConflict
 
 
 def raw_bytes(db_path):
@@ -347,3 +347,29 @@ def test_a_cut_off_job_is_returned_again_until_a_newer_one_replaces_it(store, de
     assert [job["id"] for job in store.fail_running_jobs("Restarted.")] == [old]
     new_job(store, project, desk, "done")
     assert store.fail_running_jobs("Restarted.") == []
+
+
+def test_a_busy_database_is_an_error_of_its_own_after_the_wait(db_path):
+    store = Store(db_path, busy_timeout_s=0.05)
+    project = store.create_project("arm", "subsystem")
+    blocker = sqlite3.connect(db_path, isolation_level=None)
+    blocker.execute("BEGIN IMMEDIATE")
+    with pytest.raises(Busy, match="^database is locked$"):
+        store.create_project("claw", "subsystem")
+    assert store.get_version(project)["n"] == 1   # reading goes on
+    blocker.execute("ROLLBACK")
+    blocker.close()
+    store.create_project("claw", "subsystem")
+
+
+def test_other_database_errors_are_not_called_busy(store):
+    with pytest.raises(sqlite3.OperationalError) as error, store._tx() as db:
+        db.execute("SELECT * FROM nothing")
+    assert not isinstance(error.value, Busy)
+
+
+def test_a_laptop_is_known_until_it_is_removed(store, desk):
+    assert store.has_laptop(desk) is True
+    assert store.has_laptop(str(uuid.uuid4())) is False
+    store.remove_laptop("desk")
+    assert store.has_laptop(desk) is False

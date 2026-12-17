@@ -76,6 +76,10 @@ class NameInUse(Exception):
     """A laptop with this name is already active."""
 
 
+class Busy(sqlite3.OperationalError):
+    """Another program held the database for too long. Trying again later can work."""
+
+
 class VersionConflict(Exception):
     def __init__(self, latest: int):
         super().__init__(f"The project is already at version {latest}.")
@@ -100,8 +104,9 @@ def _job(row: tuple) -> dict:
 class Store:
     """Safe to use from several threads: every call opens its own connection."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, busy_timeout_s: float = BUSY_TIMEOUT_S):
         self.path = Path(path)
+        self.busy_timeout_s = busy_timeout_s   # for every call after this one
         folder = self.path.parent
         folder.mkdir(parents=True, exist_ok=True)
         if folder.stat().st_mode & 0o077:  # the folder is ours alone
@@ -121,7 +126,7 @@ class Store:
 
     @contextmanager
     def _tx(self, write: bool = True):
-        db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S, isolation_level=None)
+        db = sqlite3.connect(self.path, timeout=self.busy_timeout_s, isolation_level=None)
         try:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -131,6 +136,10 @@ class Store:
                 db.execute("ROLLBACK")
                 raise
             db.execute("COMMIT")
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:   # the rest says which kind of busy
+                raise Busy(str(error)) from None
+            raise
         finally:
             db.close()
 
@@ -161,6 +170,12 @@ class Store:
                 "SELECT id FROM laptops WHERE key_hash=? AND removed_at IS NULL", (_hash(key),)
             ).fetchone()
         return row[0] if row else None
+
+    def has_laptop(self, laptop_id: str) -> bool:
+        """False also after it was removed."""
+        with self._tx(write=False) as db:
+            row = db.execute("SELECT 1 FROM laptops WHERE id=? AND removed_at IS NULL", (laptop_id,)).fetchone()
+        return row is not None
 
     def remove_laptop(self, name: str) -> bool:
         name = name.strip()

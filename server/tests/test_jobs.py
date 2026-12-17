@@ -1,6 +1,7 @@
 """Jobs with the real hub, tool server, store and adapters. The AI program is fake_cli.py, a real
 process that calls the real MCP endpoint; only the laptop's socket is replaced."""
 import asyncio
+import contextlib
 import os
 import sqlite3
 import time
@@ -128,15 +129,24 @@ class Laptop:
 
 
 class Launches(list):
-    """The real launcher; it notes every start and how many programs ran at once."""
+    """The real launcher; it notes every start, how many programs ran at once, and when one is
+    being cleared away."""
 
     def __init__(self):
         super().__init__()
         self.most_at_once = 0
+        self.clearing = asyncio.Event()
 
     async def __call__(self, job_id, cli, argv, env):
         process = await local_launcher(job_id, cli, argv, env)
         process.job_id, process.argv, process.env = job_id, argv, env
+        really_stop = process.stop
+
+        async def stop():
+            self.clearing.set()
+            await really_stop()
+
+        process.stop = stop
         self.append(process)
         self.most_at_once = max(self.most_at_once, sum(running(p) for p in self))
         return process
@@ -342,6 +352,14 @@ async def test_stop_ends_the_program_within_5_seconds_and_saves_the_draft(rig, m
     assert rig.draft(job) == PLATE
     assert rig.store.get_job(job)["state"] == "stopped"
     assert await rig.jobs.stop(rig.desk.id, job) is False   # it has ended already
+
+
+async def test_stop_while_the_program_is_cleared_away_still_counts(rig):
+    job = await rig.mode("slow_helper").start()
+    await rig.launches.clearing.wait()   # it finished well; only its helper is still there
+    assert await rig.jobs.stop(rig.desk.id, job) is True
+    assert (await rig.desk.got.end(job)).state == "stopped"
+    assert rig.desk.got.proposals(job) == [] and rig.draft(job) == PLATE
 
 
 async def test_stop_while_queued_never_starts_the_program(rig, tmp_path):
@@ -552,6 +570,15 @@ async def test_a_lost_chat_is_cleared_and_the_next_message_starts_afresh(rig, mo
     assert "Guide: yes. Earlier chat: none." in rig.desk.got.text(again)
 
 
+async def test_a_chat_id_that_cannot_be_used_is_not_saved(rig):
+    rig.mode("odd_session")
+    await rig.desk.got.end(await rig.start("one"))
+    assert rig.store.get_session(rig.project, "opus") is None
+    second = await rig.start("two")
+    assert (await rig.desk.got.end(second)).state == "done"
+    assert "Guide: yes. Earlier chat: none." in rig.desk.got.text(second)
+
+
 async def test_other_failures_keep_the_chat(rig):
     rig.mode("limit")
     await rig.desk.got.end(await rig.start())
@@ -598,7 +625,7 @@ async def test_an_error_in_the_server_ends_the_job_and_frees_its_place(rig, monk
         raise sqlite3.OperationalError("secret detail")
 
     rig.mode("hang", max_jobs=1)
-    monkeypatch.setattr(rig.store, "set_session", broken)
+    monkeypatch.setattr(rig.adapters["claude"], "parse", broken)
     job = await rig.start()
     end = await rig.desk.got.end(job)
     assert (end.state, end.reason) == ("failed", "Something went wrong on the server.")
@@ -606,6 +633,90 @@ async def test_an_error_in_the_server_ends_the_job_and_frees_its_place(rig, monk
     monkeypatch.undo()
     rig.change_mode("plate")
     assert (await rig.desk.got.end(await rig.start())).state == "done"
+
+
+# ---- the database is busy ----
+
+@contextlib.contextmanager
+def locked(store):
+    """Another program writes to the database and does not finish."""
+    store.busy_timeout_s = 0.02
+    other = sqlite3.connect(store.path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    finally:
+        other.close()
+
+
+def tries_of(monkeypatch, store, name):
+    """An event that is set when the store call `name` has failed once."""
+    failed, loop, real = asyncio.Event(), asyncio.get_running_loop(), getattr(store, name)
+
+    def call(*args):
+        try:
+            return real(*args)
+        except sqlite3.Error:
+            loop.call_soon_threadsafe(failed.set)
+            raise
+
+    monkeypatch.setattr(store, name, call)
+    return failed
+
+
+async def test_a_job_outlives_a_busy_database(rig, monkeypatch):
+    monkeypatch.setattr(jobs_module, "SAVE_PAUSES_S", (0.05,) * 100)
+    rig.mode("plate")
+    job = await rig.start()
+    failed = tries_of(monkeypatch, rig.store, "set_job_state")
+    ended = asyncio.Event()
+    real_save = rig.jobs._save
+
+    async def save(*args):
+        failed.clear()
+        ended.set()
+        await real_save(*args)
+
+    monkeypatch.setattr(rig.jobs, "_save", save)
+    with locked(rig.store):   # from before it runs until its end could not be saved
+        await ended.wait()
+        await failed.wait()
+        assert await rig.jobs.stop(rig.desk.id, job) is False   # too late, so the end stays as it is
+        assert rig.desk.got.states(job) == ["queued", "running"]
+    end = await rig.desk.got.end(job)
+    assert (end.state, end.reason) == ("done", None)
+    assert len(rig.desk.got.proposals(job)) == 1
+    assert rig.store.get_job(job)["state"] == "done"
+    assert rig.store.get_session(rig.project, "opus") is not None
+
+
+async def test_a_job_gives_up_saving_after_a_few_tries(rig, monkeypatch):
+    monkeypatch.setattr(jobs_module, "SAVE_PAUSES_S", (0.01, 0.01))
+    rig.mode("limit")
+    job = await rig.start()
+    tries, real = [], rig.store.set_job_state
+
+    def counted(job_id, state, *reason):
+        tries.append(state)
+        real(job_id, state, *reason)
+
+    monkeypatch.setattr(rig.store, "set_job_state", counted)
+    with locked(rig.store):
+        end = await rig.desk.got.end(job)   # the student hears it anyway
+    assert (end.state, end.reason) == ("failed", LIMIT_TEXT)
+    assert tries == ["running", "failed", "failed", "failed"]
+
+
+async def test_a_draft_that_cannot_be_saved_does_not_stop_the_end_from_being_saved(rig, monkeypatch):
+    def broken(*_):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(jobs_module, "SAVE_PAUSES_S", (0.01,))
+    monkeypatch.setattr(rig.store, "save_draft", broken)
+    job = await rig.mode("limit").start()
+    assert (await rig.desk.got.end(job)).reason == LIMIT_TEXT
+    assert rig.store.get_job(job) == {"id": job, "project_id": rig.project, "laptop_id": rig.desk.id,
+                                      "state": "failed", "reason": LIMIT_TEXT}
 
 
 # ---- the laptop drops and returns ----
@@ -710,6 +821,19 @@ def test_text_is_tidy_however_it_is_cut(raw, tidy):
     assert shown(raw) == tidy   # one character at a time
     for cut in range(len(raw)):
         assert shown([raw[:cut], raw[cut:]]) == tidy
+
+
+@pytest.mark.parametrize("size", [80_000, 1])
+def test_long_runs_of_blanks_take_no_time(size):
+    """The server does nothing else while it tidies text."""
+    blanks = " " * 80_000 + "\n" + "\t \n" * 20_000 + " " * 80_000
+    visible = _Visible()
+    began = time.monotonic()
+    shown = visible.add("a")
+    shown += "".join(visible.add(blanks[i:i + size]) for i in range(0, len(blanks), size))
+    shown += visible.add("b")
+    assert time.monotonic() - began < 0.5
+    assert shown == "a\n\n" + " " * 80_000 + "b"
 
 
 def test_a_reason_is_one_short_line():

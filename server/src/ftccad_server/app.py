@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import logging
 import socket
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import asdict
 from typing import Annotated
@@ -29,7 +30,7 @@ from .launch import Launcher
 from .protocol import (
     BadMessage, ErrorMsg, JobStart, JobStop, ServerMessage, Text, ToolResult, dump, parse_client,
 )
-from .store import NotFound, Store, VersionConflict
+from .store import Busy, NotFound, Store, VersionConflict
 from .tools import MAX_SOURCE, ToolServer
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,9 @@ MAX_WS_MESSAGE = 32 * 2**20      # bytes; four pictures fit easily
 PING_S = 20                      # between pings, and how long an answer may take
 KEY_CHECK_S = 30                 # how soon a removed laptop is noticed if it says nothing
 SHUTDOWN_S = 3                   # for open requests to finish when the server stops
+STORE_WAIT_S = 2                 # for a busy database; nothing else happens meanwhile
+
+BUSY = "The server is busy. Try again in a moment."
 
 PLAIN = {404: "There is nothing at this address.", 405: "This address can't do that."}
 
@@ -60,11 +64,15 @@ class _Gate:
             return
         header = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
         scheme, _, key = header.partition(" ")
-        laptop_id = self._store.laptop_for_key(key) if scheme.lower() == "bearer" else None
+        try:
+            laptop_id = self._store.laptop_for_key(key) if scheme.lower() == "bearer" else None
+        except Busy:   # the key may be fine
+            await _error(503, BUSY)(scope, receive, send)
+            return
         if laptop_id is None:   # for a WebSocket this is an HTTP answer too: it never opens
             await _error(401, "This laptop's key is not valid.")(scope, receive, send)
             return
-        scope.setdefault("state", {}).update(laptop_id=laptop_id, key=key)
+        scope.setdefault("state", {}).update(laptop_id=laptop_id)
         await self._app(scope, _limited(receive) if scope["type"] == "http" else receive, send)
 
 
@@ -99,7 +107,7 @@ class NewVersion(_Body):
 
 def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher) -> FastAPI:
     """The public app. `serve` runs it together with the MCP app in `app.state.tools`."""
-    store = Store(settings.db_path)
+    store = Store(settings.db_path, STORE_WAIT_S)
     hub = Hub(settings.laptop_wait_s)
     tools = ToolServer(hub)
     jobs = Jobs(store, hub, tools, adapters, launch,
@@ -128,6 +136,10 @@ def _add_error_answers(app: FastAPI) -> None:
     @app.exception_handler(NotFound)
     async def not_found(request: Request, error: NotFound) -> JSONResponse:
         return _error(404, str(error))
+
+    @app.exception_handler(Busy)
+    async def busy(request: Request, error: Busy) -> JSONResponse:
+        return _error(503, BUSY)
 
     @app.exception_handler(Exception)
     async def broken(request: Request, error: Exception) -> JSONResponse:
@@ -204,8 +216,7 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs) -> None:
                 event = None
             if event is not None and event["type"] == "websocket.disconnect":
                 return
-            if store.laptop_for_key(websocket.state.key) is None:
-                log.info("laptop %s was removed", laptop_id)
+            if _was_removed(store, laptop_id):
                 jobs.stop_laptop(laptop_id)
                 await websocket.close(1008)
                 return
@@ -229,10 +240,32 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs) -> None:
                     return "Bad message."   # bytes
         except (BadMessage, Refused) as error:
             return str(error)
+        except Busy:
+            return BUSY
         except Exception:
             log.exception("a message from laptop %s could not be handled", laptop_id)
             return BROKEN
         return None
+
+
+def _was_removed(store: Store, laptop_id: str) -> bool:
+    try:
+        removed = not store.has_laptop(laptop_id)
+    except sqlite3.Error as error:   # that says nothing about the laptop; the next check may work
+        log.warning("laptop %s could not be checked: %s", laptop_id, type(error).__name__)
+        return False
+    if removed:
+        log.info("laptop %s was removed", laptop_id)
+    return removed
+
+
+async def _stop_jobs_of_removed(store: Store, jobs: Jobs) -> None:
+    """For laptops that are not connected. Those that are get checked by their connection too."""
+    while True:
+        await asyncio.sleep(KEY_CHECK_S)
+        for laptop_id in jobs.laptops():
+            if _was_removed(store, laptop_id):
+                jobs.stop_laptop(laptop_id)
 
 
 # ---- the two ports ----
@@ -272,10 +305,12 @@ async def serve(app: FastAPI, settings: Settings, stop: asyncio.Event) -> None:
     running = [asyncio.create_task(public.serve([public_socket])), asyncio.create_task(mcp.serve([mcp_socket]))]
     log.info("The server is running on %s, port %d.", settings.public_host, settings.public_port)
     stopped = asyncio.create_task(stop.wait())
+    checking = asyncio.create_task(_stop_jobs_of_removed(app.state.store, app.state.jobs))
     try:
         await asyncio.wait([stopped, *running], return_when=asyncio.FIRST_COMPLETED)
     finally:
         stopped.cancel()
+        checking.cancel()
         await app.state.jobs.close()   # first: an AI program keeps a connection to the MCP port open
         public.should_exit = mcp.should_exit = True
         await asyncio.gather(*running)

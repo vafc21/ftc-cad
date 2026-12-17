@@ -23,8 +23,8 @@ from ftccad_server.config import ConfigError, Settings
 from ftccad_server.protocol import (
     ErrorMsg, JobProposal, JobStart, JobStop, ToolCall, dump, parse_server,
 )
-from ftccad_server.store import Store
-from test_jobs import Launches, Messages, good, report_for, running
+from ftccad_server.store import Busy, Store
+from test_jobs import Launches, Messages, good, locked, report_for, running
 
 SERVE_FAKE = str(Path(__file__).with_name("serve_fake.py"))
 
@@ -308,6 +308,29 @@ async def test_an_error_in_the_server_is_a_plain_sentence(server, monkeypatch):
         assert (await http.get("/health")).status_code == 200
 
 
+BUSY = {"error": "The server is busy. Try again in a moment."}
+
+
+async def test_a_busy_database_is_a_503_and_passes(server, monkeypatch):
+    def busy(*_):
+        raise Busy("database is locked")
+
+    assert server.store.busy_timeout_s == 2   # the event loop waits this long at most
+    async with server.http() as http:
+        with locked(server.store):
+            answer = await http.post("/projects", json={"name": "a", "kind": "robot"})
+            assert (answer.status_code, answer.json()) == (503, BUSY)
+            assert (await http.get("/projects")).status_code == 200   # reading goes on
+        assert (await http.post("/projects", json={"name": "a", "kind": "robot"})).status_code == 200
+        monkeypatch.setattr(server.store, "laptop_for_key", busy)   # not a wrong key
+        answer = await http.get("/health")
+        assert (answer.status_code, answer.json()) == (503, BUSY)
+        with pytest.raises(InvalidStatus) as refused:
+            async with server.ws():
+                pass
+        assert refused.value.response.status_code == 503
+
+
 # ---- the WebSocket ----
 
 async def test_a_job_from_message_to_kept_version(server):
@@ -449,6 +472,51 @@ async def test_a_removed_laptop_is_disconnected_and_its_job_stopped_without_a_me
     with pytest.raises(InvalidStatus):
         async with server.ws():
             pass
+
+
+async def test_a_busy_database_does_not_look_like_a_removed_laptop(server, monkeypatch):
+    monkeypatch.setattr(app_module, "KEY_CHECK_S", 0.02)
+    checks, twice = [], asyncio.Event()
+
+    def busy(*_):
+        checks.append(1)
+        if len(checks) == 2:
+            twice.set()
+        raise Busy("database is locked")
+
+    async with server.ws() as desk:
+        with monkeypatch.context() as patch:
+            patch.setattr(server.store, "has_laptop", busy)
+            await twice.wait()
+            await desk.send("{nope")
+            assert await desk.error() == "That is not valid JSON."
+        with locked(server.store):
+            desk.got.clear()
+            await desk.send(server.ask())
+            assert await desk.error() == BUSY["error"]
+        await desk.send(server.ask())
+        assert (await desk.got.end(await job_of(desk))).state == "done"
+
+
+async def test_a_laptop_removed_while_it_is_away_has_its_job_stopped(tmp_path, monkeypatch):
+    monkeypatch.setattr(app_module, "KEY_CHECK_S", 0.02)
+    async with serving(tmp_path) as server:
+        server.mode("hang")
+        async with server.ws() as desk:
+            await desk.send(server.ask())
+            await desk.got.said(await job_of(desk), "Programs:")
+        real, failed = server.store.has_laptop, asyncio.Event()
+
+        def busy(*_):
+            failed.set()
+            raise Busy("database is locked")
+
+        monkeypatch.setattr(server.store, "has_laptop", busy)
+        server.store.remove_laptop("desk")
+        await failed.wait()   # a check that fails does not stop the job, and not the checking
+        assert running(server.launches[0])
+        monkeypatch.setattr(server.store, "has_laptop", real)
+        await server.launches[0].wait()
 
 
 async def test_a_removed_laptops_next_message_is_not_obeyed(server):
