@@ -529,6 +529,31 @@ test("a job of a message that was given up on keeps its own words", async () => 
   });
 });
 
+test("an old doubt in one project does not take another project's refusal", async () => {
+  await started();
+  await workspace.open(ARM);
+  workspace.type("first");
+  workspace.send();
+  for (let i = 0; i < 3; i++) {
+    await seconds(10);
+    server.ping();
+  }
+  workspace.type("second");
+  workspace.send();
+  server.send(state("queued", { job: JOB_2, project: ARM }), state("running", { job: JOB_2, project: ARM }));
+  expect(session()).toMatchObject({ draft: "", job: { message: "second" } });
+
+  await workspace.open(CLAW);
+  workspace.type("for the claw");
+  workspace.send();
+  server.send({ type: "error", message: "This project already has a job running." }); // another laptop's
+  expect(session()).toMatchObject({ draft: "for the claw", isSending: false });
+  expect(session().notice).toBe("This project already has a job running.");
+  const arm = workspace.getState().sessions[ARM];
+  expect(arm).toMatchObject({ draft: "", job: { message: "second" } });
+  expect(arm.notice).toBeUndefined();
+});
+
 test("only one message is on its way at a time, so that a refusal can't end up in the wrong project", async () => {
   await started();
   workspace.type("for the claw");

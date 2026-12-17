@@ -191,9 +191,12 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
     case "refused":
     case "refusedForJob":
     case "unanswered":
+      // While a message is on its way, the refusal is for it. Only when none is, it may say that a job
+      // which showed up belongs to a message before.
+      const isAnyOnItsWay = Object.values(sessions).some(({ isSending }) => isSending);
       return changeAll((s) => {
         const { notice } = event;
-        if (event.type === "refusedForJob" && !s.isSending) return withRealMessage(s, notice);
+        if (event.type === "refusedForJob" && !isAnyOnItsWay) return withRealMessage(s, notice);
         if (!s.isSending) return s;
         if (event.type === "unanswered") return { ...s, isSending: false, notice };
         return { ...s, isSending: false, sent: s.doubtful, doubtful: undefined, notice };
