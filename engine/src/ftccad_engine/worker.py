@@ -31,10 +31,10 @@ def _log_traceback() -> None:
 
 
 def _flush_output() -> None:
-    """Hand over what the design printed. It may have closed or replaced these streams."""
-    for stream in (sys.stdout, sys.__stdout__, sys.stderr, sys.__stderr__):
+    """Hand over what the design printed. It may have closed, replaced or deleted these streams."""
+    for name in ("stdout", "__stdout__", "stderr", "__stderr__"):
         try:
-            stream.flush()
+            getattr(sys, name).flush()
         except BaseException:  # the design's own stream can raise anything
             pass
 

@@ -209,6 +209,15 @@ sys.stdout = sys.stderr = Output()
     assert reply["ok"] is True
 
 
+@pytest.mark.parametrize("change", ["del sys.stdout", "del sys.stderr, sys.__stdout__", "sys.stdout = sys.stderr = None"])
+def test_missing_output_still_gets_a_reply_and_the_rest_reaches_the_log(worker, tmp_path, change):
+    source = PLATE + f'\nimport sys\nsys.__stderr__.write("to the log")\n{change}\n'
+    w = worker()
+    reply = w.request(run_request(source, tmp_path))
+    assert reply["ok"] is True
+    assert "to the log" in w.stderr
+
+
 def test_design_cannot_hijack_stdout_or_leave_threads(worker, tmp_path):
     source = PLATE + '''
 import atexit, os, sys, threading, time
