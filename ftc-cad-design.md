@@ -129,7 +129,7 @@ So the laptop does all geometry and the Jetson stays light.
 - **Imported STL and 3MF** are for viewing, measuring, placing and simple cuts only. The app says all this on import.
 - Imported STEP units are checked, because some vendor files are in inches. [Notes]
 
-**Without the Jetson:** open projects stay on the laptop. Viewing, sliders, code and export all work. Only the assistant, new part downloads and other laptops' projects are unavailable. Changes sync when it's back.
+**Without the Jetson:** open projects stay on the laptop. Viewing, sliders, code and export all work. Only the assistant, new part downloads and other laptops' projects are unavailable. Saves made meanwhile stay on the laptop until Vlad presses Send, see the [saving and sharing design](docs/superpowers/specs/2026-12-17-saving-and-sharing-design.md). [Vlad]
 
 **Built with** [Call]: Tauri, React and three.js for the window and 3D view, plus a Python worker running build123d. Windows comes first: every stage ends with a Windows build tested on a real Windows PC. Most coding happens on a Mac, but a Mac release is not promised. Installers are published on the project's private GitHub repo, one Release per version tag (`v0.1.0`, `v0.2.0` and so on). [Vlad]
 
@@ -143,8 +143,8 @@ So the laptop does all geometry and the Jetson stays light.
 - **AI logins:** Vlad logs in to both CLIs on the Jetson in person. The app never sees or stores those passwords or tokens.
 - **Jobs:** two AI jobs at a time, the rest wait in a visible queue. [Call] Measure memory in stage 1 and adjust. Every job has a Stop button.
 - **Laptop drops mid-job:** the AI keeps thinking until it needs the laptop, then waits up to 30 minutes. After that the job stops, and the unfinished change is saved as a draft. The last good version is untouched.
-- **Projects:** every kept change is a numbered version that can be restored. One laptop edits a project at a time; a second one opens it read-only with a "Take over" button. If two laptops still end up with different versions, both are kept and Vlad picks.
-- **Backup:** a nightly copy of all projects to one paired computer Vlad chooses. [Call]
+- **Projects:** every kept change is a numbered version that can be restored. Sharing, getting the latest, history, branches and the combined robot STEP are in the [saving and sharing design](docs/superpowers/specs/2026-12-17-saving-and-sharing-design.md) (2026-12-17). It replaces the earlier "one laptop edits at a time" rule: both versions are kept and the user picks. [Vlad]
+- **Backup:** a nightly copy of all projects to one paired computer Vlad chooses, from the first install on. [Call]
 
 **Driving the CLIs** (options confirmed on the versions on Vlad's Mac: Claude Code 2.1.346, Codex 0.164.0)
 - Claude Code: `claude -p` with `--output-format stream-json`, `--model`, `--effort`, `--resume`, `--restricted`, `--tools ""`, `--strict-mcp-config` and our own `--mcp-config`.
