@@ -53,8 +53,6 @@ async function opened() {
 const message = page.getByRole("textbox", { name: "Message" });
 const sendButton = page.getByRole("button", { name: "Send" });
 const stopButton = page.getByRole("button", { name: "Stop" });
-const model = page.getByRole("combobox", { name: "Model" });
-const speed = page.getByRole("combobox", { name: "Speed" });
 
 const state = (value: JobState, reason?: string): ServerMessage => ({
   type: "job.state",
@@ -112,29 +110,16 @@ test("a failure shows the server's reason and what to do, and the text before it
   await expect.element(page.getByText("I'll make")).toBeVisible();
 });
 
-test("nothing is picked the first time, and the choice is the user's", async () => {
+test("without a model nothing can be sent", async () => {
   settings = { ...settings, model: null };
   await opened();
   await message.fill("hello");
-  await expect.element(model).toHaveValue("");
   await expect.element(page.getByText("Pick a model.")).toBeVisible();
   await expect.element(sendButton).toBeDisabled();
-  await model.selectOptions("GPT-6.2 Sol");
+  await page.getByRole("combobox", { name: "Model" }).selectOptions("GPT-6.2 Sol");
   await expect.element(page.getByText("Pick a model.")).not.toBeInTheDocument();
   await sendButton.click();
   expect(server.receivedOf("job.start")).toMatchObject([{ model: "gpt-6.2-sol", effort: "high" }]);
-});
-
-test("the speeds are Quick, Normal and Best, and Best says that it is slow", async () => {
-  await opened();
-  await expect.element(speed).toHaveDisplayValue("Normal");
-  const note = page.getByText("Best can take hours.");
-  expect(note.query()).toBeNull();
-  for (const [label, effort] of [["Quick", "medium"], ["Best", "max"], ["Normal", "high"]] as const) {
-    await speed.selectOptions(label);
-    expect(workspace.getState().effort).toBe(effort);
-    expect(note.query() !== null).toBe(label === "Best");
-  }
 });
 
 test("Enter sends, Shift and Enter starts a new line, and odd text arrives unchanged", async () => {

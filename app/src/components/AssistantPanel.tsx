@@ -1,16 +1,15 @@
 import type { KeyboardEvent } from "react";
-import type { Effort, JobState } from "../lib/protocol";
+import type { JobState } from "../lib/protocol";
 import { type Job, type SessionState, failureText, isFinal } from "../state/session";
 import { type Workspace, type WorkspaceState, openSession, whyNotSend } from "../state/workspace";
 import { FailedIcon } from "./FailedIcon";
+import { ModelPicker } from "./ModelPicker";
 
 interface Props {
   state: WorkspaceState;
   workspace: Workspace;
   onOpenSettings: () => void;
 }
-
-const SPEEDS: Record<Effort, string> = { medium: "Quick", high: "Normal", max: "Best" };
 
 const STATES: Record<JobState, string> = {
   queued: "Waiting in line",
@@ -26,7 +25,7 @@ export function AssistantPanel({ state, workspace, onOpenSettings }: Props) {
   return (
     <aside className="assistant" aria-labelledby="assistant">
       <h2 id="assistant">Assistant</h2>
-      {session && <Picks state={state} workspace={workspace} />}
+      {session && <ModelPicker state={state} workspace={workspace} />}
       {session && <Chat session={session} />}
       {state.connection !== "on" && <Connection connection={state.connection} onOpenSettings={onOpenSettings} />}
       {!session && !state.isOpening && (
@@ -62,39 +61,6 @@ function Connection({
           Open settings
         </button>
       )}
-    </div>
-  );
-}
-
-function Picks({ state, workspace }: Omit<Props, "onOpenSettings">) {
-  const { models, model, effort } = state;
-  return (
-    <div className="picks">
-      <label>
-        Model
-        <select value={model ?? ""} onChange={(event) => workspace.choose({ model: event.target.value })}>
-          {/* Never another model in its place: the user picks. */}
-          <option value="" disabled hidden>
-            Pick a model
-          </option>
-          {models.map(({ id, label }) => (
-            <option key={id} value={id}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        Speed
-        <select value={effort} onChange={(event) => workspace.choose({ effort: event.target.value as Effort })}>
-          {Object.entries(SPEEDS).map(([value, label]) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </label>
-      {effort === "max" && <p className="quiet">Best can take hours.</p>}
     </div>
   );
 }
@@ -140,7 +106,7 @@ function stateText({ state, isStopping, settled, keptAs }: Job): string {
 }
 
 function Composer({ session, state, workspace }: { session: SessionState } & Omit<Props, "onOpenSettings">) {
-  const { draft, isSending, job, notice, proposal } = session;
+  const { draft, isSending, job, notice, proposal, version } = session;
   const isOn = state.connection === "on";
   const blocked = whyNotSend(state);
   const isRunning = !!job && !isFinal(job.state);
@@ -161,7 +127,10 @@ function Composer({ session, state, workspace }: { session: SessionState } & Omi
       )}
       {proposal && (
         <div className="decision">
-          <p>You see the change. It isn't saved yet.</p>
+          <p>
+            You see the change. It isn't saved yet.
+            {version !== null && version > proposal.baseVersion && ` Undo shows version ${version} from the other laptop.`}
+          </p>
           <button
             type="button"
             className="primary"

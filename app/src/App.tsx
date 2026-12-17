@@ -5,7 +5,7 @@ import { Design } from "./components/Design";
 import { ProjectMenu } from "./components/ProjectMenu";
 import { SettingsDialog } from "./components/SettingsDialog";
 import plate from "./lib/plate.py?raw";
-import { shownSource } from "./state/session";
+import { type SessionState, shownSource } from "./state/session";
 import { Workspace, openSession } from "./state/workspace";
 
 /** Shown as long as no project is open. */
@@ -38,7 +38,7 @@ export function App() {
       <header className="top">
         <ProjectMenu
           title={design.name}
-          version={session?.version ?? null}
+          version={session && shownVersion(session)}
           openId={state.openId}
           projects={state.projects}
           canUse={state.connection === "on"}
@@ -69,6 +69,11 @@ export function App() {
       )}
     </div>
   );
+}
+
+function shownVersion({ version, proposal }: SessionState): string | null {
+  if (proposal) return `version ${proposal.baseVersion}, changed`;
+  return version === null ? null : `version ${version}`;
 }
 
 function Opening() {

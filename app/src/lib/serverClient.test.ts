@@ -302,6 +302,11 @@ test("the routes", async () => {
   ]);
 });
 
+test("fields that a newer server adds do no harm", async () => {
+  server.models = [{ ...MODELS[0], rank: { high: 3, max: null }, score: 0.297, source: ["BenchCAD"] }];
+  expect(await client.models()).toMatchObject([{ id: "opus", label: "Claude Opus 5.5" }]);
+});
+
 test("a request has the key in its header only, follows no redirect and uses no proxy", async () => {
   await client.models();
   const { url, headers, maxRedirections, proxy } = server.lastRequest!;

@@ -150,6 +150,24 @@ test("a server that is busy right after the connection is asked again", async ()
   expect(workspace.getState()).toMatchObject({ openId: CLAW, models: MODELS });
 });
 
+test("what the server will never answer is not asked again and again", async () => {
+  await started();
+  server.projects = [];
+  server.drop();
+  await seconds(1);
+  server.requests = [];
+  await seconds(30);
+  expect(server.requests).toEqual([]);
+  expect(session().source).toBe("claw 1"); // still on screen
+});
+
+test("as long as there is no list of models, it says so", async () => {
+  server.intercept = (request) => (request === "GET /models" ? json(503, { error: "Busy." }) : null);
+  await started();
+  await workspace.open(CLAW);
+  expect(whyNotSend(workspace.getState())).toBe("The list of models has not arrived yet.");
+});
+
 test("a last project that is gone does not block the start", async () => {
   settings.lastProject = "../models";
   await started();
@@ -188,6 +206,15 @@ test("of two projects that are opened quickly, the last one counts", async () =>
   await started();
   await Promise.all([workspace.open(CLAW), workspace.open(ARM)]);
   expect(workspace.getState().openId).toBe(ARM);
+});
+
+test("what the user opens right at the start is not replaced by the last project", async () => {
+  workspace.start();
+  while (!server.requests.includes("GET /models")) await Promise.resolve();
+  void workspace.create("New");
+  await seconds(0);
+  expect(session().project.name).toBe("New");
+  expect(saved.at(-1)?.lastProject).toBe(session().project.id);
 });
 
 test("a new project is made, opened and listed", async () => {
@@ -683,6 +710,37 @@ test("a corrected key connects again after a bad one", async () => {
   expect(await workspace.saveServer(server.address, server.key)).toBeNull();
   await seconds(0);
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
+});
+
+test("a late answer to the old key does not count against the new one", async () => {
+  await started();
+  let refuse!: () => void;
+  const late = new Promise<void>((resolve) => (refuse = resolve));
+  server.holdBack = late;
+  void workspace.open(ARM);
+  await seconds(0);
+  server.holdBack = Promise.resolve();
+  const oldKey = server.key;
+  server.key = "new-key";
+  await workspace.saveServer(server.address, "new-key");
+  await seconds(0);
+  refuse();
+  await seconds(0);
+  expect(server.lastRequest?.headers.authorization).toBe(`Bearer ${oldKey}`);
+  expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
+});
+
+test("a project that was still opening does not open on another server", async () => {
+  await started();
+  let answer!: () => void;
+  server.holdBack = new Promise<void>((resolve) => (answer = resolve));
+  void workspace.open(ARM);
+  await seconds(0);
+  settings.lastProject = null;
+  await workspace.saveServer("http://jetson:8787", "other-key");
+  answer();
+  await seconds(0);
+  expect(workspace.getState().openId).toBeNull();
 });
 
 test("saving the same settings again keeps an open change", async () => {

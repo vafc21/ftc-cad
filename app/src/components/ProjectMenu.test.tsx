@@ -9,7 +9,7 @@ const refresh = vi.fn();
 const ODD = '<b>Arm</b> "é" 🤖';
 const props = {
   title: "Claw",
-  version: 3,
+  version: "version 3",
   openId: "a",
   projects: [
     { id: "a", name: "Claw" },

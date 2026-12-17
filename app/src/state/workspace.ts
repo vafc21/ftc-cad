@@ -72,6 +72,7 @@ export function whyNotSend(state: WorkspaceState): string | null {
     return "Your message in another project is still on its way.";
   }
   if (session.proposal) return "Keep or undo the change first.";
+  if (state.models.length === 0) return "The list of models has not arrived yet.";
   if (state.model === null) return "Pick a model.";
   return null;
 }
@@ -91,6 +92,8 @@ export class Workspace {
   };
   #listeners = new Set<() => void>();
   #client: ServerClient | null = null;
+  /** Changes with every start, so that the answer to an older one does not count. */
+  #currentStart: object | null = null;
   #lastProject: string | null = null;
   /** Counts what was opened, so that a slow answer does not open an older choice. */
   #opened = 0;
@@ -124,7 +127,6 @@ export class Workspace {
       },
     );
   }
-  #currentStart: object | null = null;
 
   stop(): void {
     this.#currentStart = null;
@@ -143,7 +145,10 @@ export class Workspace {
       return typeof error === "string" ? error : APP_PROBLEM;
     }
     // To another server, or with another key, this laptop's jobs are not known.
-    if (settings.url !== oldUrl || key) this.#set({ sessions: {}, openId: null, models: [], projects: [] });
+    if (settings.url !== oldUrl || key) {
+      this.#opened++;
+      this.#set({ sessions: {}, openId: null, models: [], projects: [] });
+    }
     this.#use(settings);
     return null;
   }
@@ -161,7 +166,9 @@ export class Workspace {
     const client = new ServerClient({ url, key });
     this.#client = client;
     client.on((message) => this.#receive(client, message));
-    client.onStatus((status) => this.#connectionIs(status));
+    client.onStatus((status) => {
+      if (this.#client === client) this.#connectionIs(status); // an older one may still get an answer
+    });
     this.#set({ connection: "connecting", isOpening: lastProject !== null && this.#state.openId === null });
     this.#timers.opening = setTimeout(() => this.#set({ isOpening: false }), OPENING_MS);
     client.connect();
@@ -208,12 +215,12 @@ export class Workspace {
     } catch (error) {
       if (this.#client !== client || client.status !== "on") return; // the next connection does it
       this.#set({ isOpening: false });
-      this.#timers.retry = setTimeout(() => void this.#refresh(), RETRY_MS);
+      const { status } = error as ServerError;
+      if (status === 0 || status >= 500) this.#timers.retry = setTimeout(() => void this.#refresh(), RETRY_MS);
     }
   }
 
   async #openLast(id: string): Promise<void> {
-    const opened = this.#opened;
     try {
       await this.#lookUp(id);
     } catch (error) {
@@ -221,7 +228,7 @@ export class Workspace {
       this.#lastProject = null;
       return;
     }
-    if (this.#opened === opened) this.#show(id);
+    if (this.#state.openId === null) this.#show(id);
   }
 
   // ---- projects; a returned text says what is wrong ----

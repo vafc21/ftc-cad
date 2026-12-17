@@ -2,7 +2,8 @@ import { type SubmitEvent, useRef, useState } from "react";
 
 interface Props {
   title: string;
-  version: number | null;
+  /** Such as "version 3". */
+  version: string | null;
   openId: string | null;
   projects: { id: string; name: string }[];
   /** Whether the server can be reached. */
@@ -42,7 +43,7 @@ export function ProjectMenu({ title, version, openId, projects, canUse, onOpen, 
       <h1>
         <button type="button" className="project" popoverTarget="projects">
           <span className="name">{title}</span>
-          {version !== null && <span className="quiet"> version {version}</span>}
+          {version !== null && <span className="quiet"> {version}</span>}
           <svg viewBox="0 0 10 6" width="10" height="6" aria-hidden="true">
             <path d="m1 1 4 4 4-4" />
           </svg>

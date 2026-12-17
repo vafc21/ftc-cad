@@ -84,6 +84,8 @@ export class FakeServer {
   intercept: (request: string) => Response | "lost" | "silent" | "unreachable" | null = () => null;
   /** Holds back the answer to the next attempts to connect. */
   connecting: Promise<void> = Promise.resolve();
+  /** Holds back requests before the server reads them. */
+  holdBack: Promise<void> = Promise.resolve();
   /** The next message from the app can't be written. */
   failsToWrite = false;
 
@@ -206,6 +208,7 @@ export class FakeServer {
   }
 
   async #respond(request: Request): Promise<Response> {
+    await this.holdBack;
     this.lastRequest = request;
     const { pathname, search, origin } = new URL(request.url);
     const name = `${request.method} ${pathname}${search}`;

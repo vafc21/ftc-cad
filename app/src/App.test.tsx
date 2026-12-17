@@ -97,9 +97,10 @@ test("a server that is off leaves the example, until it is back", async () => {
 
 test("a proposal shows the new model, and Undo brings back the old one", async () => {
   await proposed();
+  await expect.element(projectButton).toHaveTextContent("Claw version 1, changed");
   await undo.click();
   await expect.element(size("claw 1")).toBeVisible();
-  await expect.element(projectButton).toHaveTextContent("Claw version 1");
+  await expect.element(projectButton).toHaveTextContent(/version 1$/);
   expect(server.receivedOf("job.dismiss")).toEqual([{ type: "job.dismiss", job_id: JOB }]);
 });
 
@@ -121,6 +122,8 @@ test("a 409 on Keep tells of the other laptop and keeps the proposal open", asyn
     .toHaveTextContent("This project changed on another laptop. Your change was not saved over it.");
   await expect.element(size("claw new")).toBeVisible();
   await expect.element(keep).toBeEnabled();
+  await expect.element(projectButton).toHaveTextContent("Claw version 1, changed"); // what the view shows
+  await expect.element(page.getByText("Undo shows version 2 from the other laptop.")).toBeVisible();
   await undo.click();
   await expect.element(size("claw from elsewhere")).toBeVisible();
   await expect.element(projectButton).toHaveTextContent("Claw version 2");
@@ -264,7 +267,7 @@ test("the keyboard reaches everything, with a visible focus", async () => {
     expect(outlineStyle, names.at(-1)).toBe("solid");
     expect(parseFloat(outlineWidth), names.at(-1)).toBeGreaterThanOrEqual(2);
   } while (names.at(-1) !== "Message" && names.length < 20);
-  const top = ["Claw version 1", "Settings", "Export STEP", "3D view", "Fit"];
+  const top = ["Claw version 1, changed", "Settings", "Export STEP", "3D view", "Fit"];
   expect(names).toEqual([...top, "Model", "Speed", "Chat", "Keep", "Undo", "Message"]);
 });
 

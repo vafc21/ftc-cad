@@ -1,11 +1,16 @@
 import * as THREE from "three";
+import type { Picture, View } from "../lib/protocol";
 import { addLights, readModel } from "./scene";
 
-const SIZE = 768;
+/** In pixels. The smaller ones are for pictures that would be too much to send, see `MAX_TOTAL`. */
+const SIZES = [768, 512, 384, 256];
+/**
+ * Characters of all four pictures. The server drops a laptop that is busy sending for more than 20
+ * seconds, and slow Wi-Fi may need that for 1 MB. Most designs stay far below it.
+ */
+const MAX_TOTAL = 950_000;
 const MARGIN = 1.08;
 const BACKGROUND = "#f4f6f8";
-
-type View = "iso" | "front" | "top" | "right";
 
 /** Where the camera is, as seen from the model. */
 const VIEWS: Record<View, [x: number, y: number, z: number]> = {
@@ -16,27 +21,31 @@ const VIEWS: Record<View, [x: number, y: number, z: number]> = {
 };
 
 /**
- * Takes one picture from each side for the AI, 768 x 768 and fitted to the model. They are drawn
+ * Takes one picture from each side for the AI, mostly 768 x 768 and fitted to the model. They are drawn
  * out of sight, without perspective, and don't depend on the theme. Rejects with an `EngineError` if
  * the file is broken or too big.
  */
-export async function takePictures(glb: ArrayBuffer): Promise<{ view: View; png_base64: string }[]> {
+export async function takePictures(glb: ArrayBuffer): Promise<Picture[]> {
   const model = readModel(glb);
   let renderer: THREE.WebGLRenderer | undefined;
   try {
     renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     renderer.setPixelRatio(1);
-    renderer.setSize(SIZE, SIZE, false);
     renderer.setClearColor(BACKGROUND);
     const scene = new THREE.Scene().add(model.object);
     const camera = new THREE.OrthographicCamera();
     addLights(scene, camera);
 
-    const pictures = [];
-    for (const view of Object.keys(VIEWS) as View[]) {
-      lookAt(camera, model.box, view);
-      renderer.render(scene, camera);
-      pictures.push({ view, png_base64: renderer.domElement.toDataURL("image/png").split(",")[1] });
+    let pictures: Picture[] = [];
+    for (const size of SIZES) {
+      renderer.setSize(size, size, false);
+      pictures = [];
+      for (const view of Object.keys(VIEWS) as View[]) {
+        lookAt(camera, model.box, view);
+        renderer.render(scene, camera);
+        pictures.push({ view, png_base64: renderer.domElement.toDataURL("image/png").split(",")[1] });
+      }
+      if (pictures.reduce((sum, { png_base64 }) => sum + png_base64.length, 0) <= MAX_TOTAL) break;
     }
     return pictures;
   } finally {

@@ -101,8 +101,10 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
       const owner = Object.values(sessions).find(({ job }) => job?.id === message.job_id);
       return owner ? change(owner.project.id, (s) => withText(s, message)) : sessions;
     }
-    case "opened":
-      return change(event.project.id, (s) => withVersion({ ...s, project: event.project }, event.version));
+    case "opened": {
+      const { id, name } = event.project;
+      return change(id, (s) => withVersion({ ...s, project: { id, name } }, event.version));
+    }
     case "typed":
       return change(event.projectId, (s) => ({ ...s, draft: event.text, notice: undefined }));
     case "sent":

@@ -47,6 +47,15 @@ test("four different pictures of 768 x 768", async () => {
   }
 });
 
+test("pictures that would be large files are taken smaller, so that slow Wi-Fi can send them", async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockImplementation(function (this: HTMLCanvasElement) {
+    return `data:image/png;base64,${"A".repeat(this.width * this.height)}`; // nothing but noise
+  });
+  const taken = await takePictures(await plateGlb());
+  expect(taken.map((picture) => picture.view)).toEqual(["iso", "front", "top", "right"]);
+  expect(taken.map((picture) => picture.png_base64.length)).toEqual(Array(4).fill(384 * 384));
+});
+
 test("front, top and right show the plate's outlines, as large as they fit", async () => {
   const { front, top, right, iso } = await pictures(await plateGlb());
   for (const [picture, across, up] of [
