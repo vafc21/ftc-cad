@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState } from "react";
+import type { EngineError } from "../lib/engine";
 import { Viewer } from "./Viewer";
 
 interface Props {
   glb: ArrayBuffer | null;
-  /** The model file is broken. The view keeps the model before it. */
-  onBroken: () => void;
+  /** The view now shows this file. */
+  onShown: (glb: ArrayBuffer) => void;
+  /** The view can't show the file. If it showed another one before, it still does. */
+  onRefused: (error: EngineError) => void;
 }
 
 const HELP = "3D view. Arrow keys move, Shift and arrow keys turn, plus and minus zoom.";
 
-export function ModelView({ glb, onBroken }: Props) {
+export function ModelView({ glb, onShown, onRefused }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [viewer, setViewer] = useState<Viewer | null>(null);
   const [problem, setProblem] = useState<"lost" | "none" | null>(null);
@@ -39,12 +42,12 @@ export function ModelView({ glb, onBroken }: Props) {
   useEffect(() => {
     if (!viewer || !glb) return;
     let isCurrent = true;
-    viewer.load(glb).catch((error: unknown) => {
-      console.error(error);
-      if (isCurrent) onBroken();
-    });
+    viewer.load(glb).then(
+      () => isCurrent && onShown(glb),
+      (error: EngineError) => isCurrent && onRefused(error),
+    );
     return () => void (isCurrent = false);
-  }, [viewer, glb, onBroken]);
+  }, [viewer, glb, onShown, onRefused]);
 
   return (
     <div className="view" ref={host}>

@@ -2,7 +2,18 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { commands } from "vitest/browser";
 import { Viewer } from "./Viewer";
 import { takePictures } from "./pictures";
-import { type Pixels, brightness, changed, outline, pixelsOf, plateGlb } from "../testing";
+import {
+  BROKEN,
+  type Pixels,
+  TOO_BIG,
+  brightness,
+  changed,
+  copies,
+  farApart,
+  outline,
+  pixelsOf,
+  plateGlb,
+} from "../testing";
 
 beforeEach(() => commands.setTheme("light"));
 afterEach(() => void vi.restoreAllMocks());
@@ -121,6 +132,10 @@ test("the visible view is not disturbed, and the pictures' drawing is freed", as
   canvas.remove();
 });
 
-test("a broken model is refused", async () => {
-  await expect(takePictures(new ArrayBuffer(8))).rejects.toThrow();
+test("a broken model and one that is too big are refused in plain words", async () => {
+  vi.spyOn(console, "error").mockReturnValue();
+  await expect(takePictures(new ArrayBuffer(8))).rejects.toEqual(BROKEN);
+  const start = performance.now();
+  await expect(takePictures(copies(await plateGlb(), 10_000, farApart))).rejects.toEqual(TOO_BIG);
+  expect(performance.now() - start).toBeLessThan(2000);
 });

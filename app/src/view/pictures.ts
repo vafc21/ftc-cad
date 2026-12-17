@@ -17,10 +17,11 @@ const VIEWS: Record<View, [x: number, y: number, z: number]> = {
 
 /**
  * Takes one picture from each side for the AI, 768 x 768 and fitted to the model. They are drawn
- * out of sight, without perspective, and don't depend on the theme.
+ * out of sight, without perspective, and don't depend on the theme. Rejects with an `EngineError` if
+ * the file is broken or too big.
  */
 export async function takePictures(glb: ArrayBuffer): Promise<{ view: View; png_base64: string }[]> {
-  const model = await readModel(glb);
+  const model = readModel(glb);
   let renderer: THREE.WebGLRenderer | undefined;
   try {
     renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });

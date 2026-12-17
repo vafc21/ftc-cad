@@ -30,7 +30,6 @@ export class Viewer {
   #model: Model | null = null;
   #grid: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial> | null = null;
   #frame = 0;
-  #lastLoad = 0;
   #listeners = new AbortController();
 
   /** Throws if this computer can't draw in 3D. */
@@ -68,16 +67,12 @@ export class Viewer {
 
   /**
    * Replaces the model and returns its box in mm with Z up. The first model is fitted to the
-   * view; later ones keep the camera. Rejects, and keeps the old model, if the file is broken.
+   * view; later ones keep the camera. If the file is broken or too big, the old model stays and
+   * this rejects with an `EngineError`.
    */
   async load(glb: ArrayBuffer): Promise<THREE.Box3> {
-    const load = ++this.#lastLoad;
-    const model = await readModel(glb);
+    const model = readModel(glb);
     const box = model.box.clone();
-    if (load !== this.#lastLoad) {
-      model.dispose(); // a later load or dispose() came first
-      return box;
-    }
     const isFirst = !this.#model;
     this.#removeModel();
     this.#model = model;
@@ -115,7 +110,6 @@ export class Viewer {
 
   /** Frees everything. The canvas can't be used again. */
   dispose(): void {
-    this.#lastLoad++;
     cancelAnimationFrame(this.#frame);
     this.#listeners.abort();
     this.#size.disconnect();

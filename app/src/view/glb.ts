@@ -1,0 +1,155 @@
+/**
+ * Reads the engine's model files: one mesh for each part, with one primitive for each face.
+ *
+ * An AI-written design can write its file itself, and a few bytes can ask for endless work: one
+ * mesh can be used a million times. So the work is counted before it begins, and only what the
+ * engine writes is read. (The general loader of three.js also does work that can't be counted from
+ * outside. For example, it copies the name of a mesh for each of its faces.)
+ */
+import * as THREE from "three";
+import type { EngineError } from "../lib/engine";
+
+export const TOO_BIG: EngineError = { kind: "too_big", message: "This model is too big to show.", line: null };
+
+/**
+ * What a model may have in all, where a part that is used twice counts twice. A design with 1,500
+ * socket head screws has 534,000 triangles and 19,500 pieces.
+ */
+const MAX_TRIANGLES = 1_000_000;
+/** Faces and nodes. Each one costs time, however small it is. */
+const MAX_PIECES = 100_000;
+/** The text that describes the model. The engine writes about 500 bytes for each face. */
+const MAX_JSON_BYTES = 64 * 1024 * 1024;
+
+/** The engine's files are in metres with Y up. The app uses millimetres with Z up. */
+const TO_MM_Z_UP = new THREE.Matrix4().makeRotationX(Math.PI / 2).scale(new THREE.Vector3(1000, 1000, 1000));
+
+export interface Part {
+  /** `null` if the design gave it no colour. */
+  colour: THREE.Color | null;
+  /** In mm with Z up. Each has positions, normals and an index. */
+  faces: THREE.BufferGeometry[];
+}
+
+/** The fields of a glTF file that are read here. */
+interface Gltf {
+  scenes: { nodes: number[] }[];
+  nodes: {
+    mesh?: number;
+    children?: number[];
+    matrix?: number[];
+    translation?: [number, number, number];
+    rotation?: [number, number, number, number];
+    scale?: [number, number, number];
+  }[];
+  meshes: { primitives: Primitive[] }[];
+  materials?: { pbrMetallicRoughness?: { baseColorFactor?: number[] } }[];
+  accessors: { bufferView: number; byteOffset?: number; componentType: number; count: number }[];
+  bufferViews: { buffer: number; byteOffset?: number; byteStride?: number }[];
+}
+
+interface Primitive {
+  attributes: { POSITION: number; NORMAL?: number };
+  indices: number;
+  material?: number;
+}
+
+const NUMBER_TYPES = { 5121: Uint8Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array };
+const FLOAT = 5126;
+
+/** Throws `TOO_BIG`, or any other error if the file is broken. */
+export function readGlb(glb: ArrayBuffer): Part[] {
+  // A header of 12 bytes, then two chunks: the description as JSON, and the numbers. Each begins
+  // with its length and its kind.
+  const jsonBytes = new DataView(glb).getUint32(12, true);
+  if (jsonBytes > MAX_JSON_BYTES) throw TOO_BIG;
+  const gltf: Gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(glb, 20, jsonBytes)));
+  const numbersStart = 20 + jsonBytes + 8;
+
+  /** The numbers of an accessor, `size` for each item. */
+  function numbers(index: number, size: number) {
+    const { bufferView, byteOffset = 0, componentType, count } = gltf.accessors[index];
+    const view = gltf.bufferViews[bufferView];
+    const type = NUMBER_TYPES[componentType as keyof typeof NUMBER_TYPES];
+    const itemBytes = size * type.BYTES_PER_ELEMENT;
+    if (view.buffer !== 0) throw new Error("The model refers to another file.");
+    if ((componentType === FLOAT) !== (size === 3) || (view.byteStride ?? itemBytes) !== itemBytes) {
+      throw new Error("The numbers of the model have an unknown form.");
+    }
+    const start = numbersStart + (view.byteOffset ?? 0) + byteOffset;
+    const array = new type(glb.slice(start, start + count * itemBytes));
+    if (array.length !== count * size) throw new Error("The file ends early.");
+    return new THREE.BufferAttribute(array, size);
+  }
+
+  function readFace({ attributes, indices }: Primitive): THREE.BufferGeometry {
+    const face = new THREE.BufferGeometry();
+    face.setAttribute("position", numbers(attributes.POSITION, 3));
+    face.setIndex(numbers(indices, 1));
+    if (attributes.NORMAL === undefined) face.computeVertexNormals();
+    else face.setAttribute("normal", numbers(attributes.NORMAL, 3));
+    if (face.attributes.normal.count !== face.attributes.position.count) throw new Error("Normals are missing.");
+    return face;
+  }
+
+  const meshes = new Map<number, Part>();
+  return usedMeshes(gltf).map(({ mesh, place }) => {
+    let part = meshes.get(mesh);
+    if (!part) {
+      const { primitives } = gltf.meshes[mesh];
+      part = { colour: colourOf(gltf, primitives[0]), faces: primitives.map(readFace) };
+      meshes.set(mesh, part);
+    }
+    return { colour: part.colour, faces: part.faces.map((face) => face.clone().applyMatrix4(place)) };
+  });
+}
+
+/** Each use of a mesh, with its place. Throws `TOO_BIG` before any of the costly work is done. */
+function usedMeshes(gltf: Gltf): { mesh: number; place: THREE.Matrix4 }[] {
+  const triangles = gltf.meshes.map(({ primitives }) =>
+    primitives.reduce((sum, primitive) => sum + trianglesOf(gltf, primitive), 0),
+  );
+  const used = [];
+  const seen = new Set<number>();
+  const open = gltf.scenes.flatMap(({ nodes }) => nodes).map((index) => ({ index, parent: TO_MM_Z_UP }));
+  let [allTriangles, pieces] = [0, open.length];
+  for (let next = open.pop(); next; next = open.pop()) {
+    const { index, parent } = next;
+    if (seen.has(index)) throw new Error("A node of the model is used twice.");
+    seen.add(index);
+    const node = gltf.nodes[index];
+    const place = parent.clone().multiply(placeOf(node));
+    if (node.mesh !== undefined) {
+      used.push({ mesh: node.mesh, place });
+      allTriangles += triangles[node.mesh];
+      pieces += gltf.meshes[node.mesh].primitives.length;
+    }
+    const children = node.children ?? [];
+    pieces += children.length;
+    if (allTriangles > MAX_TRIANGLES || pieces > MAX_PIECES) throw TOO_BIG;
+    for (const child of children) open.push({ index: child, parent: place });
+  }
+  return used;
+}
+
+/** The work for a face. Corners that no triangle uses cost time as well. */
+function trianglesOf({ accessors }: Gltf, { attributes, indices }: Primitive): number {
+  const counts = [accessors[indices].count, accessors[attributes.POSITION].count];
+  if (!counts.every((count) => Number.isInteger(count) && count >= 0)) throw new Error("A count is not a number.");
+  return Math.max(...counts) / 3;
+}
+
+function placeOf({ matrix, translation, rotation, scale }: Gltf["nodes"][number]): THREE.Matrix4 {
+  if (matrix) return new THREE.Matrix4().fromArray(matrix);
+  return new THREE.Matrix4().compose(
+    new THREE.Vector3(...(translation ?? [0, 0, 0])),
+    new THREE.Quaternion(...(rotation ?? [0, 0, 0, 1])),
+    new THREE.Vector3(...(scale ?? [1, 1, 1])),
+  );
+}
+
+function colourOf({ materials }: Gltf, { material }: Primitive): THREE.Color | null {
+  if (material === undefined) return null;
+  const [red, green, blue] = materials?.[material].pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1];
+  return new THREE.Color().setRGB(red, green, blue, THREE.LinearSRGBColorSpace);
+}

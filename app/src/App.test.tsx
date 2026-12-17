@@ -5,7 +5,7 @@ import { render } from "vitest-browser-react";
 import { App } from "./App";
 import type { EngineError, Report } from "./lib/engine";
 import plate from "./lib/plate.py?raw";
-import { answer, changed, frames, plateGlb } from "./testing";
+import { answer, changed, copies, frames, inRows, plateGlb } from "./testing";
 
 /** The Rust side of the app. */
 const runDesign = vi.fn();
@@ -120,7 +120,34 @@ test("a model that can't be drawn says so", async () => {
   const empty = changed(await plateGlb(), (gltf) => (gltf.scenes[0].nodes = []));
   runDesign.mockResolvedValue(plateAnswer(empty));
   await render(<App />);
-  await expect.element(page.getByRole("alert")).toHaveTextContent("The 3D view can't show this model.");
+  const alert = page.getByRole("alert");
+  await expect.element(alert).toHaveTextContent("The 3D view can't show this model.");
+  await expect.element(alert).not.toHaveTextContent("You still see");
+});
+
+test("a model that is too big says that the view still shows the one before it", async () => {
+  const project = { id: "claw", name: "Claw", source: "small" };
+  const { rerender } = await render(<App project={project} />);
+  await expect.element(page.getByText("2 holes")).toBeVisible();
+  await frames(3);
+  const large = answer(
+    JSON.stringify({ ...report, total_size: [700, 500, 6] }),
+    copies(await plateGlb(), 10_000, inRows),
+  );
+  runDesign.mockResolvedValue(large);
+  await rerender(<App project={{ ...project, source: "large" }} />);
+  const alert = page.getByRole("alert");
+  await expect.element(alert).toHaveTextContent("This model is too big to show. You still see the model before it.");
+  await expect.element(page.getByText("Size: 700 x 500 x 6 mm")).toBeVisible();
+
+  // The same is still true when the next design does not even run.
+  runDesign.mockRejectedValue(failure);
+  await rerender(<App project={{ ...project, source: "bad" }} />);
+  await expect.element(alert).toHaveTextContent("The name 'wdith' was not found. You still see the model before it.");
+
+  runDesign.mockResolvedValue(plateAnswer(await plateGlb()));
+  await rerender(<App project={{ ...project, source: "small again" }} />);
+  await expect.element(alert).not.toBeInTheDocument();
 });
 
 test("texts from a design are shown as text", async () => {

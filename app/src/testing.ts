@@ -39,6 +39,24 @@ export function changed(glb: ArrayBuffer, change: (gltf: any) => void): ArrayBuf
   return result.buffer;
 }
 
+/** The same model file with more uses of its first mesh, which cost only a few bytes each. */
+export function copies(glb: ArrayBuffer, count: number, place: (i: number) => number[]): ArrayBuffer {
+  return changed(glb, ({ nodes }) => {
+    for (let i = 0; i < count; i++) {
+      nodes[0].children.push(nodes.length);
+      nodes.push({ mesh: 0, translation: place(i) }); // in metres
+    }
+  });
+}
+
+/** Side by side, 100 in a row. */
+export const inRows = (i: number) => [(i % 100) * 0.07, Math.floor(i / 100) * 0.05, 0];
+/** One metre apart, for kilometres. */
+export const farApart = (i: number) => [i, 0, 0];
+
+export const TOO_BIG = { kind: "too_big", message: "This model is too big to show.", line: null };
+export const BROKEN = { kind: "view", message: "The 3D view can't show this model.", line: null };
+
 export async function frames(count: number): Promise<void> {
   for (let i = 0; i < count; i++) await new Promise(requestAnimationFrame);
 }

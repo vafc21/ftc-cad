@@ -1,9 +1,22 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { commands } from "vitest/browser";
 import { Viewer } from "./Viewer";
-import { DRAW_CALLS, brightness, changed, countCalls, frames, outline, pixelsOf, plateGlb } from "../testing";
+import {
+  BROKEN,
+  DRAW_CALLS,
+  TOO_BIG,
+  brightness,
+  changed,
+  copies,
+  countCalls,
+  farApart,
+  frames,
+  inRows,
+  outline,
+  pixelsOf,
+  plateGlb,
+} from "../testing";
 
 let canvas: HTMLCanvasElement;
 let viewer: Viewer;
@@ -97,12 +110,6 @@ test("of two loads at once, the last one is shown", async () => {
   await viewer.load(plate);
   await frames(2);
   const image = canvas.toDataURL();
-  // The first file takes longer to read.
-  const read = GLTFLoader.prototype.parseAsync;
-  vi.spyOn(GLTFLoader.prototype, "parseAsync").mockImplementationOnce(async function (this: GLTFLoader, ...file) {
-    await frames(5);
-    return read.apply(this, file);
-  });
   const [first, last] = await Promise.all([viewer.load(large), viewer.load(plate)]);
   expect(sizeOf(first)[0]).toBeCloseTo(120, 2);
   expect(sizeOf(last)[0]).toBeCloseTo(60, 2);
@@ -128,11 +135,81 @@ test("a broken model is refused and the old one stays", async () => {
   await viewer.load(plate);
   await frames(2);
   const image = canvas.toDataURL();
-  await expect(viewer.load(new TextEncoder().encode("not a model").buffer)).rejects.toThrow();
-  const empty = changed(plate, (gltf) => (gltf.scenes[0].nodes = []));
-  await expect(viewer.load(empty)).rejects.toThrow();
+  const details = vi.spyOn(console, "error").mockReturnValue();
+  const broken = {
+    "not a model": new TextEncoder().encode("not a model").buffer,
+    "a file that ends early": plate.slice(0, -100),
+    "no parts": changed(plate, (gltf) => (gltf.scenes[0].nodes = [])),
+    "a part that does not exist": changed(plate, (gltf) => (gltf.nodes[1].mesh = 7)),
+    "a node inside itself": changed(plate, (gltf) => (gltf.nodes[1].children = [0])),
+    "more corners than the file has": changed(plate, (gltf) => (gltf.accessors[0].count = 500_000)),
+    "fewer corners than none": changed(plate, (gltf) => (gltf.accessors[0].count = -4)),
+    "endless size": changed(plate, (gltf) => (gltf.nodes[0].scale = [1e38, 1e38, 1e38])),
+  };
+  for (const [name, glb] of Object.entries(broken)) await expect(viewer.load(glb), name).rejects.toEqual(BROKEN);
+  expect(details).toHaveBeenCalledTimes(Object.keys(broken).length);
   await frames(2);
   expect(canvas.toDataURL()).toBe(image);
+});
+
+/** Small files that ask for a lot of work. */
+const ATTACKS: Record<string, (plate: ArrayBuffer) => ArrayBuffer> = {
+  "copies in rows": (plate) => copies(plate, 30_000, inRows),
+  "copies far apart": (plate) => copies(plate, 10_000, farApart),
+  "one face many times in a part": (plate) =>
+    changed(plate, ({ meshes: [{ primitives }] }) => {
+      for (let i = 0; i < 20_000; i++) primitives.push(primitives[2]);
+    }),
+  "many parts of few triangles": (plate) =>
+    changed(copies(plate, 30_000, inRows), ({ meshes: [mesh] }) => (mesh.primitives = [0, 1, 3, 5].map((i) => mesh.primitives[i]))),
+  "many nodes without a part": (plate) =>
+    changed(plate, ({ nodes }) => {
+      for (let i = 0; i < 200_000; i++) nodes[0].children.push(nodes.push({}) - 1);
+    }),
+};
+
+test.for(Object.entries(ATTACKS))("a small file can't ask for endless work: %s", { timeout: 60_000 }, async ([, make]) => {
+  await viewer.load(plate);
+  const glb = make(plate);
+  expect(glb.byteLength).toBeLessThan(4_000_000);
+  const start = performance.now();
+  const outcome = await viewer.load(glb).catch((error: unknown) => error);
+  expect(performance.now() - start).toBeLessThan(2000);
+  expect(outcome).toEqual(TOO_BIG);
+});
+
+test("a count below zero can't hide the work for other faces", async () => {
+  vi.spyOn(console, "error").mockReturnValue();
+  const lie = changed(plate, ({ accessors, meshes: [{ primitives }] }) => {
+    for (let i = 0; i < 60_000; i++) primitives.push(primitives[2]);
+    const below = accessors.push({ ...accessors[0], count: -1e9 }) - 1;
+    primitives.push({ attributes: { POSITION: below }, indices: below });
+  });
+  const read = vi.spyOn(ArrayBuffer.prototype, "slice");
+  await expect(viewer.load(lie)).rejects.toEqual(BROKEN);
+  expect(read).not.toHaveBeenCalled(); // refused before any face was read
+});
+
+test("a long name costs nothing, however many faces the part has", async () => {
+  const named = changed(plate, ({ meshes: [mesh] }) => {
+    mesh.name = "x".repeat(1_000_000);
+    for (let i = 0; i < 20_000; i++) mesh.primitives.push(mesh.primitives[0]);
+  });
+  const start = performance.now();
+  await viewer.load(named);
+  expect(performance.now() - start).toBeLessThan(2000);
+});
+
+test("large but honest designs are shown", { timeout: 60_000 }, async () => {
+  // As much work as a design with 1,500 socket head screws: 534,000 triangles in 12,000 faces.
+  const screws = copies(plate, 1500, inRows);
+  expect(sizeOf(await viewer.load(screws))[0]).toBeGreaterThan(6000);
+  // As much as one plate with 1,600 holes: 278,000 triangles in one part.
+  const holes = changed(plate, ({ meshes: [{ primitives }] }) => {
+    const [face, wall] = [primitives[2], primitives[6]];
+    for (let i = 0; i < 1600; i++) primitives.push(face, wall);
+  });
+  expect(sizeOf(await viewer.load(holes))[0]).toBeCloseTo(60, 3);
 });
 
 test("a model can't load anything from elsewhere", async () => {
@@ -141,7 +218,8 @@ test("a model can't load anything from elsewhere", async () => {
     gltf.buffers.push({ uri: "http://127.0.0.1:9/secret.bin", byteLength: gltf.buffers[0].byteLength });
     for (const view of gltf.bufferViews) view.buffer = 1;
   });
-  await expect(viewer.load(outside)).rejects.toThrow();
+  vi.spyOn(console, "error").mockReturnValue();
+  await expect(viewer.load(outside)).rejects.toEqual(BROKEN);
   expect(fetched).not.toHaveBeenCalled();
 });
 

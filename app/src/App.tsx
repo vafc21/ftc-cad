@@ -23,12 +23,12 @@ interface Shown {
 
 type ExportState = { step: "saving" } | { step: "saved"; path: string } | { step: "failed"; error: EngineError };
 
-const BROKEN_MODEL: EngineError = { kind: "view", message: "The 3D view can't show this model.", line: null };
-
 /** Runs the project's design whenever it changes. Another project needs another React `key`. */
 export function App({ project = LOCAL_PROJECT }: { project?: Project }) {
   const { id, name, source } = project;
   const [shown, setShown] = useState<Shown | null>(null);
+  /** The model file that the 3D view shows. It can be an older one than that of `shown`. */
+  const [inView, setInView] = useState<ArrayBuffer | null>(null);
   const [isRunning, setIsRunning] = useState(true);
   const [problem, setProblem] = useState<EngineError | null>(null);
   const [exported, setExported] = useState<ExportState | null>(null);
@@ -53,8 +53,6 @@ export function App({ project = LOCAL_PROJECT }: { project?: Project }) {
     void run();
     return () => void lastRun.current++;
   }, [run]);
-
-  const onBroken = useCallback(() => setProblem(BROKEN_MODEL), []);
 
   async function exportShown(design: Shown) {
     setExported({ step: "saving" });
@@ -96,7 +94,7 @@ export function App({ project = LOCAL_PROJECT }: { project?: Project }) {
 
       <main className="middle">
         {progress && <div className="progress" />}
-        <ModelView glb={shown?.glb ?? null} onBroken={onBroken} />
+        <ModelView glb={shown?.glb ?? null} onShown={setInView} onRefused={setProblem} />
         {progress && !shown && (
           <p className="starting" role="status">
             {progress}
@@ -107,8 +105,12 @@ export function App({ project = LOCAL_PROJECT }: { project?: Project }) {
             <FailedIcon />
             <p>
               {problem.message}
-              {shown && problem !== BROKEN_MODEL && (
-                <span className="quiet"> You still see the last version that worked.</span>
+              {inView && (
+                <span className="quiet">
+                  {inView === shown?.glb
+                    ? " You still see the last version that worked."
+                    : " You still see the model before it."}
+                </span>
               )}
             </p>
             {problem.line !== null && <span className="line">Line {problem.line}</span>}
