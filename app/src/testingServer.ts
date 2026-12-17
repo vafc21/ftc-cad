@@ -28,10 +28,36 @@ interface Request {
 
 const internals = () => (globalThis as any).window.__TAURI_INTERNALS__;
 
+const ranked = (high: [number, number], max: [number, number], about = false) => ({
+  medium: null,
+  high: { rank: high[0], score: high[1], about },
+  max: { rank: max[0], score: max[1], about: false },
+});
+const NO_RANKS = { medium: null, high: null, max: null };
+const SCORES = { name: "BenchCAD", url: "https://benchcad.com/leaderboard", read_on: "2026-12-15" };
+
+/** As the server sends them, with the real scores of ftc-cad-design.md. */
 export const MODELS = [
-  { cli: "claude", id: "opus", label: "Claude Opus 5.5" },
-  { cli: "codex", id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
-];
+  { cli: "claude", id: "fable", label: "Claude Fable 5.2", ranks: ranked([2, 0.609], [1, 0.835], true) },
+  { cli: "claude", id: "opus", label: "Claude Opus 5.5", ranks: ranked([3, 0.297], [3, 0.653]) },
+  { cli: "claude", id: "sonnet", label: "Claude Sonnet 5.5", ranks: ranked([4, 0.165], [4, 0.609]) },
+  { cli: "claude", id: "haiku", label: "Claude Haiku 5.5", ranks: ranked([5, 0.112], [5, 0.229]) },
+  { cli: "codex", id: "gpt-6.3-astra", label: "GPT-6.3 Astra", ranks: NO_RANKS, is_new: true },
+  { cli: "codex", id: "gpt-6.2-sol", label: "GPT-6.2 Sol", ranks: ranked([1, 0.64], [2, 0.731]) },
+  { cli: "codex", id: "gpt-6.1-terra", label: "GPT-6.1 Terra", ranks: NO_RANKS },
+  { cli: "codex", id: "gpt-6-luna", label: "GPT-6 Luna", ranks: NO_RANKS },
+].map((model) => ({ is_new: false, ...model, scores_from: SCORES }));
+
+/** What the server says about the plans: read 4 minutes ago, and good for some days more. */
+export function plansNow() {
+  const in3Days = new Date(Date.now() + 3 * 86_400_000).toISOString();
+  const checked = { checked_at: new Date(Date.now() - 240_000).toISOString(), age_s: 240 };
+  const week = (model: string | null, used_percent: number) => ({ window: "week", model, used_percent, resets_at: in3Days });
+  return [
+    { cli: "claude", label: "Claude", ...checked, limits: [week(null, 38), week("fable", 59)] },
+    { cli: "codex", label: "GPT", ...checked, limits: [week(null, 12)] },
+  ];
+}
 
 export const CLAW = "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85";
 export const ARM = "1c8fad4b-63e2-4a9f-b7c5-8d3eaf204b96";
@@ -71,6 +97,8 @@ export class FakeServer {
   key = "right-key";
   isUp = true;
   models: unknown = MODELS;
+  /** `null`: a server that does not know this address. */
+  usage: unknown = plansNow();
   /** Each project's versions, oldest first. */
   projects: { id: string; name: string; versions: string[] }[] = [];
   /** Messages from the app, in order. */
@@ -241,6 +269,8 @@ export class FakeServer {
       latest: versions.length,
     });
     if (root === "models") return json(200, this.models);
+    if (root === "usage" && this.usage !== null) return json(200, this.usage);
+    if (root === "usage") return json(404, { error: "There is nothing at this address." });
     if (root === "projects" && !id && method === "GET") return json(200, this.projects.map(info));
     let project = this.projects.find((project) => project.id === id);
     if (root === "projects" && !id) {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { EngineError } from "../lib/engine";
 import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Choices, Settings } from "../lib/settings";
-import { ARM, CLAW, FakeServer, JOB, JOB_2, MODELS, REPORT as report, json, savedSettings } from "../testingServer";
+import { ARM, CLAW, FakeServer, JOB, JOB_2, MODELS, REPORT as report, json, plansNow, savedSettings } from "../testingServer";
 import { shownSource } from "./session";
 import { CONFLICT, Workspace, openSession, whyNotSend } from "./workspace";
 
@@ -78,7 +78,7 @@ async function proposed() {
 test("it opens the last project, and knows the models and projects", async () => {
   await started();
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW, model: "opus", effort: "high" });
-  expect(workspace.getState().models).toEqual(MODELS);
+  expect(workspace.getState().models.map(({ id }) => id)).toEqual(MODELS.map(({ id }) => id));
   expect(workspace.getState().projects.map(({ name }) => name)).toEqual(["Claw", "Arm"]);
   expect(session()).toMatchObject({ project: { name: "Claw" }, version: 1, source: "claw 1" });
   expect(saved).toEqual([]);
@@ -147,7 +147,8 @@ test("a server that is busy right after the connection is asked again", async ()
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: null, models: [] });
   busy = false;
   await seconds(5);
-  expect(workspace.getState()).toMatchObject({ openId: CLAW, models: MODELS });
+  expect(workspace.getState().openId).toBe(CLAW);
+  expect(workspace.getState().models).toHaveLength(MODELS.length);
 });
 
 test("what the server will never answer is not asked again and again", async () => {
@@ -322,7 +323,7 @@ test("a remembered model that is gone is not replaced by another", async () => {
 
 test("a model that disappears while the app runs is not replaced either", async () => {
   await started();
-  server.models = [MODELS[1]];
+  server.models = MODELS.filter(({ id }) => id !== "opus");
   server.drop();
   await seconds(1);
   expect(workspace.getState().model).toBeNull();
@@ -822,4 +823,116 @@ test("stop and start again leaves one connection", async () => {
   expect(server.openSockets).toBe(1);
   workspace.stop();
   expect(server.openSockets).toBe(0);
+});
+
+// ---- steps, times and usage ----
+
+test("every answered tool call is a step of its job, once", async () => {
+  await started();
+  workspace.type("make it");
+  workspace.send();
+  server.send(state("queued"), state("running"), toolCall());
+  await seconds(0);
+  runDesign.mockRejectedValueOnce({ kind: "build", message: "x", line: 1 } satisfies EngineError);
+  server.send(toolCall("run_design", "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c37", "bad"));
+  await seconds(0);
+  server.send(toolCall("take_pictures", "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c38"), toolCall());
+  await seconds(120);
+  server.send(state("done"));
+  const { job } = session();
+  expect(job!.steps.map(({ tool, isOk, pictures }) => [tool, isOk, pictures])).toEqual([
+    ["run_design", true, 0],
+    ["run_design", false, 0],
+    ["take_pictures", true, 1],
+  ]);
+  expect(job!.model).toBe("opus");
+  expect(job!.startedAt).toBeGreaterThan(0);
+});
+
+test("steps go to their own project", async () => {
+  await started();
+  server.send(state("running"));
+  await workspace.open(ARM);
+  server.send(state("running", { job: JOB_2, project: ARM }), toolCall());
+  await seconds(0);
+  expect(session().job!.steps).toEqual([]);
+  expect(workspace.getState().sessions[CLAW].job!.steps).toHaveLength(1);
+});
+
+const usageRequests = () => server.requests.filter((request) => request === "GET /usage").length;
+
+test("the usage is asked for after connecting and for the list, and not on a timer", async () => {
+  await started();
+  expect(usageRequests()).toBe(1);
+  expect(workspace.getState().usage).toMatchObject({ plans: server.usage, receivedAt: Date.now() });
+  for (let i = 0; i < 20; i++) {
+    await seconds(30);
+    server.ping();
+  }
+  expect(usageRequests()).toBe(1);
+  void workspace.refreshUsage(); // the list of models opens
+  await seconds(0);
+  expect(usageRequests()).toBe(2);
+});
+
+const aged = (age_s: number | null) =>
+  plansNow().map((plan) => ({ ...plan, age_s, ...(age_s === null && { checked_at: null, limits: [] }) }));
+
+test.for([[null], [301]])("if the server's numbers are old (%s), it is asked twice more, and not again", async ([age]) => {
+  server.usage = aged(age);
+  await started();
+  expect(usageRequests()).toBe(1);
+  await seconds(3);
+  expect(usageRequests()).toBe(2);
+  await seconds(10);
+  expect(usageRequests()).toBe(3);
+  await seconds(30);
+  expect(usageRequests()).toBe(3);
+});
+
+test("it stops asking as soon as the numbers are new", async () => {
+  server.usage = aged(null);
+  await started();
+  server.usage = aged(2);
+  await seconds(3);
+  expect(workspace.getState().usage!.plans[0].age_s).toBe(2);
+  await seconds(30);
+  expect(usageRequests()).toBe(2);
+});
+
+test("after a job it asks until the numbers are from after its end", async () => {
+  await started();
+  workspace.type("make it");
+  workspace.send();
+  server.send(state("queued"), state("running"), state("done"));
+  await seconds(0);
+  expect(usageRequests()).toBe(2); // read 4 minutes ago, before the job ended
+  await seconds(2);
+  const [claude, gpt] = plansNow();
+  server.usage = [{ ...claude, age_s: 1 }, gpt]; // the job ran on Claude
+  await seconds(1);
+  expect(usageRequests()).toBe(3);
+  await seconds(30);
+  expect(usageRequests()).toBe(3);
+  server.send(state("done")); // once more, after a reconnect for example
+  await seconds(30);
+  expect(usageRequests()).toBe(3);
+});
+
+test("a usage that can't be read leaves the last one, and does not disturb anything else", async () => {
+  await started();
+  const last = workspace.getState().usage;
+  server.intercept = (request) => (request === "GET /usage" ? json(500, { error: "Broken." }) : null);
+  await workspace.refreshUsage();
+  expect(workspace.getState().usage).toBe(last);
+  workspace.stop();
+
+  workspace = new Workspace({ runDesign, takePictures });
+  server.usage = null; // a server that does not know it
+  server.intercept = () => null;
+  await started();
+  expect(workspace.getState()).toMatchObject({ usage: null, connection: "on", openId: CLAW });
+  server.requests = [];
+  await seconds(30);
+  expect(usageRequests()).toBe(0);
 });

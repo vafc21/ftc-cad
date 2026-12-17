@@ -1,42 +1,214 @@
+import { type KeyboardEvent, type RefObject, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { type ModelRow, modelTable } from "../lib/models";
 import type { Effort } from "../lib/protocol";
+import type { Model } from "../lib/serverClient";
+import { type Usage, planRows } from "../lib/usage";
 import type { Workspace, WorkspaceState } from "../state/workspace";
+import { UsageBar, usageClass } from "./UsageLine";
+import { useMinutes } from "./useMinutes";
 
 interface Props {
-  state: Pick<WorkspaceState, "models" | "model" | "effort">;
-  workspace: Pick<Workspace, "choose">;
+  state: Pick<WorkspaceState, "models" | "model" | "effort" | "usage">;
+  workspace: Pick<Workspace, "choose" | "refreshUsage">;
+  /** What the running job uses, as far as the app knows. */
+  running?: { model?: string; effort?: Effort };
+  /** The list opens above this block. */
+  dock: RefObject<HTMLElement | null>;
+  message: RefObject<HTMLElement | null>;
 }
 
-const SPEEDS: Record<Effort, string> = { medium: "Quick", high: "Normal", max: "Best" };
+export const SPEEDS: Record<Effort, string> = { medium: "Quick", high: "Normal", max: "Best" };
+const GAP = 8;
+/** If there is less room above the block, the list may cover its upper part, but never the message. */
+const MIN_HEIGHT = 240;
 
-/** The user picks the model and the speed. The app never does. */
-export function ModelPicker({ state: { models, model, effort }, workspace }: Props) {
+/** The user picks the model and the speed. The app never does, and recommends none. */
+export function ModelPicker({ state, workspace, running, dock, message }: Props) {
+  const { models, model, effort, usage } = state;
+  const list = useRef<HTMLDivElement>(null);
+  const [isOpen, setIsOpen] = useState(false);
+  const picked = models.find(({ id }) => id === model);
+  const isForNext = !!picked && !!running?.model && (running.model !== model || running.effort !== effort);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    // The block can grow or shrink under the open list, when a job ends for example.
+    const place = () => placeAbove(list.current!, dock.current!, message.current!);
+    const size = new ResizeObserver(place);
+    size.observe(dock.current!);
+    window.addEventListener("resize", place);
+    return () => {
+      size.disconnect();
+      window.removeEventListener("resize", place);
+    };
+  }, [isOpen, dock, message]);
+
+  /** Filled and in its place before it is seen. */
+  function beforeToggle(willBeOpen: boolean) {
+    flushSync(() => setIsOpen(willBeOpen));
+    if (willBeOpen) placeAbove(list.current!, dock.current!, message.current!);
+  }
+
+  function opened() {
+    void workspace.refreshUsage();
+    const radios = [...list.current!.querySelectorAll<HTMLInputElement>("input[name=model]")];
+    (radios.find(({ checked }) => checked) ?? radios[0])?.focus();
+  }
+
+  function close() {
+    list.current!.hidePopover();
+    message.current!.focus();
+  }
+
+  function pick(id: string) {
+    if (id !== model) workspace.choose({ model: id });
+    close();
+  }
+
+  function pickWithEnter(event: KeyboardEvent) {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    const { name, value } = event.target as HTMLInputElement;
+    if (name === "model") pick(value);
+    else close();
+  }
+
   return (
-    <div className="picks">
-      <label>
-        Model
-        <select value={model ?? ""} onChange={(event) => workspace.choose({ model: event.target.value })}>
-          {/* Never another model in its place: the user picks. */}
-          <option value="" disabled hidden>
-            Pick a model
-          </option>
-          {models.map(({ id, label }) => (
-            <option key={id} value={id}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        Speed
-        <select value={effort} onChange={(event) => workspace.choose({ effort: event.target.value as Effort })}>
-          {Object.entries(SPEEDS).map(([value, label]) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </label>
-      {effort === "max" && <p className="quiet">Best can take hours.</p>}
+    <>
+      <button type="button" className="model" popoverTarget="models">
+        <span className="for-readers">Model and speed: </span>
+        <span className="name">
+          {isForNext && "Next: "}
+          {picked?.label ?? "Pick a model"} <span className="quiet">{SPEEDS[effort]}</span>
+        </span>
+        <svg viewBox="0 0 10 6" width="10" height="6" aria-hidden="true">
+          <path d="m1 1 4 4 4-4" />
+        </svg>
+      </button>
+      <div
+        className="models"
+        id="models"
+        popover="auto"
+        role="dialog"
+        aria-label="Model and speed"
+        ref={list}
+        onBeforeToggle={(event) => beforeToggle(event.newState === "open")}
+        onToggle={(event) => event.newState === "open" && opened()}
+        onKeyDown={pickWithEnter}
+      >
+        {isOpen && (
+          <>
+            <fieldset className="speed">
+              <legend className="for-readers">Speed</legend>
+              {Object.entries(SPEEDS).map(([value, label]) => (
+                <label key={value}>
+                  <input
+                    type="radio"
+                    className="for-readers"
+                    name="speed"
+                    value={value}
+                    checked={value === effort}
+                    onChange={() => workspace.choose({ effort: value as Effort })}
+                  />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
+            {effort === "max" && <p>Best can take hours.</p>}
+            <Models models={models} model={model} effort={effort} workspace={workspace} onPick={pick} />
+            {usage && usage.plans.length > 0 && <Plans usage={usage} models={models} />}
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+function placeAbove(list: HTMLElement, dock: HTMLElement, message: HTMLElement): void {
+  const { top, right } = dock.getBoundingClientRect();
+  const isCramped = top - 2 * GAP < MIN_HEIGHT;
+  const bottom = isCramped ? message.getBoundingClientRect().top : top - GAP;
+  list.style.bottom = `${innerHeight - bottom}px`;
+  list.style.right = `${innerWidth - right}px`;
+  list.style.maxHeight = `${bottom - GAP}px`;
+}
+
+interface ModelsProps {
+  models: Model[];
+  model: string | null;
+  effort: Effort;
+  workspace: Props["workspace"];
+  onPick: (id: string) => void;
+}
+
+function Models({ models, model, effort, workspace, onPick }: ModelsProps) {
+  if (models.length === 0) return <p className="quiet">The list of models has not arrived yet.</p>;
+  const { hasRanks, rows, note } = modelTable(models, effort);
+  return (
+    <>
+      <fieldset className={hasRanks ? "table" : "table plain"}>
+        <legend className="for-readers">Model</legend>
+        {hasRanks && (
+          <div className="heads" aria-hidden="true">
+            <i>Rank</i>
+            <i>Model</i>
+            <i>Score</i>
+          </div>
+        )}
+        {rows.map((row) => (
+          <label
+            className="row"
+            key={row.model.id}
+            onClick={(event) => {
+              // A click on the row ends the search. The arrow keys click too, but on the button inside.
+              if (event.target instanceof HTMLInputElement) return;
+              event.preventDefault();
+              onPick(row.model.id);
+            }}
+          >
+            <input
+              type="radio"
+              className="for-readers"
+              name="model"
+              value={row.model.id}
+              checked={row.model.id === model}
+              aria-label={hasRanks ? spoken(row) : row.model.label}
+              onChange={() => workspace.choose({ model: row.model.id })}
+            />
+            {hasRanks && <span className={row.score ? "rank" : "rank none"}>{row.rank}</span>}
+            <span className="name">{row.model.label}</span>
+            {hasRanks && <span className={row.score ? "score" : "score none"}>{row.score ?? "not scored yet"}</span>}
+          </label>
+        ))}
+      </fieldset>
+      {note && <p className="small">{note}</p>}
+    </>
+  );
+}
+
+function spoken({ model, rank, score }: ModelRow): string {
+  if (score) return `${model.label}, rank ${rank}, score ${score.replace("≈", "about")}`;
+  return `${model.label},${rank === "New" ? " new," : ""} not scored yet`;
+}
+
+function Plans({ usage, models }: { usage: Usage; models: Model[] }) {
+  const now = useMinutes(usage);
+  const { title, rows, checked } = planRows(usage, models, now);
+  return (
+    <div className="plans">
+      <p>{title}</p>
+      {rows.map((row, i) => (
+        <p key={i} className={usageClass(row)}>
+          <span className="name">{row.label}</span>
+          <UsageBar left={row.left} />
+          {row.amount !== null && <b>{row.amount}</b>}
+          <span className={row.amount === null ? "wide" : undefined}>{row.rest}</span>
+        </p>
+      ))}
+      <p className="small">
+        Anything else you do on these plans counts too. {checked}
+      </p>
     </div>
   );
 }

@@ -1,15 +1,37 @@
 /** Talks with the server through Tauri's plugins, so that the key never gets into web storage. */
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { fetch } from "@tauri-apps/plugin-http";
-import { type ClientMessage, type ServerMessage, parseServerMessage, uuid, versionNumber } from "./protocol";
-import { type Check, list, object, text } from "./shape";
+import {
+  type ClientMessage,
+  type Effort,
+  type ServerMessage,
+  parseServerMessage,
+  uuid,
+  versionNumber,
+} from "./protocol";
+import { type Check, flag, list, maybe, number, object, oneOf, text, whole } from "./shape";
+import type { Limit, Plan } from "./usage";
 
 /** "off" also means that it is still trying. With "bad_key" it has stopped. */
 export type Status = "on" | "off" | "bad_key";
 
+export interface Rank {
+  rank: number;
+  /** From 0 to 1. */
+  score: number;
+  /** The score is not exact. */
+  about: boolean;
+}
+
 export interface Model {
   id: string;
   label: string;
+  /** The program that runs it, and with it the plan that it counts on. */
+  cli: string;
+  /** For each speed. `null` if the server does not know ranks. */
+  ranks: Record<Effort, Rank | null> | null;
+  isNew: boolean;
+  scoresFrom: { name: string; readOn: Date } | null;
 }
 
 export interface ProjectInfo {
@@ -47,7 +69,64 @@ const ANSWER_MS = 20_000;
 const SILENCE_MS = 50_000;
 const MAX_ERROR = 300;
 
-const model = object<Model>({ id: text, label: text });
+interface ModelData {
+  id: string;
+  label: string;
+  cli: string;
+  ranks?: unknown;
+  is_new?: unknown;
+  scores_from?: unknown;
+}
+const unchecked = (_: unknown): _ is unknown => true;
+const model = object<ModelData>({
+  id: text,
+  label: text,
+  cli: text,
+  ranks: unchecked,
+  is_new: unchecked,
+  scores_from: unchecked,
+});
+const rank = maybe(
+  object<Rank>({
+    rank: versionNumber,
+    score: (value): value is number => number(value) && value >= 0 && value <= 1,
+    about: flag,
+  }),
+);
+const ranks = object<Record<Effort, Rank | null | undefined>>({ medium: rank, high: rank, max: rank });
+const scoresFrom = object<{ name: string; read_on: string }>({ name: text, read_on: text });
+
+const percent: Check<number> = (value): value is number => number(value) && value >= 0 && value <= 100;
+const time: Check<string> = (value): value is string => text(value) && !Number.isNaN(Date.parse(value));
+const limit = object<Limit>({
+  window: oneOf("session", "day", "week", "month", "other"),
+  model: maybe(text) as Check<string | null>,
+  used_percent: percent,
+  resets_at: maybe(time) as Check<string | null>,
+});
+const plan = object<Plan>({
+  cli: text,
+  label: text,
+  checked_at: maybe(time) as Check<string | null>,
+  age_s: maybe((value): value is number => whole(value) && value >= 0) as Check<number | null>,
+  limits: list(limit),
+});
+
+/** A server that does not know ranks, or ranks that make no sense, must not cost the model itself. */
+export const toModels = (data: ModelData[]): Model[] =>
+  data.map(({ id, label, cli, ranks: ranked, is_new, scores_from: from }) => {
+    const readOn = scoresFrom(from) ? new Date(from.read_on) : null;
+    return {
+      id,
+      label,
+      cli,
+      ranks: ranks(ranked)
+        ? { medium: ranked.medium ?? null, high: ranked.high ?? null, max: ranked.max ?? null }
+        : null,
+      isNew: is_new === true,
+      scoresFrom: scoresFrom(from) && readOn && !Number.isNaN(readOn.getTime()) ? { name: from.name, readOn } : null,
+    };
+  });
 const info = { id: uuid, name: text, latest: versionNumber };
 const projectInfo = object<ProjectInfo>(info);
 const project = object<Project>({ ...info, version: object({ n: versionNumber, source: text }) });
@@ -124,7 +203,10 @@ export class ServerClient {
 
   // ---- requests; they reject with a ServerError ----
 
-  models = (): Promise<Model[]> => this.#request(list(model), "/models");
+  models = async (): Promise<Model[]> => toModels(await this.#request(list(model), "/models"));
+
+  /** How much of the plans is used. The server answers at once with what it read last. */
+  usage = (): Promise<Plan[]> => this.#request(list(plan), "/usage");
 
   projects = (): Promise<ProjectInfo[]> => this.#request(list(projectInfo), "/projects");
 

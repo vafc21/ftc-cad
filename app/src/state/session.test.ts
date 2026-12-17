@@ -5,6 +5,8 @@ import {
   type SessionEvent,
   type SessionState,
   type Sessions,
+  type Step,
+  baseReport,
   failureText,
   isBusy,
   reduce,
@@ -29,7 +31,8 @@ const lookedUp = (n: number, source: string): SessionEvent => ({
   project: project(A),
   version: { n, source },
 });
-const message = (message: ServerMessage): SessionEvent => ({ type: "message", message }) as SessionEvent;
+const message = (message: ServerMessage, at = 0) => ({ type: "message", message, at }) as SessionEvent;
+const atMinute = (minute: number, event: SessionEvent) => ({ ...event, at: minute * 60_000 }) as SessionEvent;
 const state = (value: JobState, { job = JOB, project = A, reason }: { job?: string; project?: string; reason?: string } = {}) =>
   message({ type: "job.state", job_id: job, project_id: project, state: value, reason });
 const text = (value: string, reset = false, job = JOB) =>
@@ -41,7 +44,7 @@ const run = (events: SessionEvent[], from: Sessions = {}) => events.reduce(reduc
 const sent: SessionEvent[] = [
   opened(A, 1, "old"),
   { type: "typed", projectId: A, text: "make a plate" },
-  { type: "sent", projectId: A },
+  { type: "sent", projectId: A, model: "opus", effort: "high" },
 ];
 const proposed = [...sent, state("queued"), state("running"), text("I'll make "), text("it."), proposal(), state("done")];
 
@@ -174,7 +177,7 @@ test("the next job puts the one before into the past, and its messages don't cou
   const next = run(
     [
       { type: "typed", projectId: A, text: "thicker" },
-      { type: "sent", projectId: A },
+      { type: "sent", projectId: A, model: "opus", effort: "high" },
       state("queued", { job: JOB_2 }),
     ],
     undone,
@@ -266,9 +269,82 @@ test("odd text arrives as it is", () => {
   const session = run([
     opened(A, 1, odd),
     { type: "typed", projectId: A, text: odd },
-    { type: "sent", projectId: A },
+    { type: "sent", projectId: A, model: "opus", effort: "high" },
     state("running"),
     text(odd),
   ])[A];
   expect(session).toMatchObject({ source: odd, job: { message: odd, text: odd } });
+});
+
+// ---- how a job went ----
+
+const step = (callId: string, change: Partial<Step> = {}, job = JOB): SessionEvent => ({
+  type: "stepped",
+  projectId: A,
+  jobId: job,
+  step: { callId, tool: "run_design", isOk: true, pictures: 0, ...change },
+});
+
+test("a job knows its model, its steps and how long it took", () => {
+  const { job } = run([
+    ...sent,
+    state("queued"),
+    atMinute(5, state("running")),
+    step("1", { isOk: false }),
+    step("2"),
+    step("2"), // the server asked again
+    step("3", { tool: "take_pictures", pictures: 4 }),
+    step("9", {}, JOB_2), // of a job that is not here
+    atMinute(6, state("waiting_laptop")),
+    atMinute(7, state("running")),
+    atMinute(9, state("done")),
+    atMinute(30, state("done")),
+  ])[A];
+  expect(job).toMatchObject({ isWhole: true, model: "opus", effort: "high", startedAt: 300_000, endedAt: 540_000 });
+  expect(job!.steps.map(({ callId }) => callId)).toEqual(["1", "2", "3"]);
+});
+
+test("what the app did not see from the start has no times", () => {
+  const { job } = run([state("running"), step("7"), atMinute(3, state("done"))])[A];
+  expect(job).toMatchObject({ isWhole: false, steps: [{ callId: "7" }] });
+  expect(job!.startedAt).toBeUndefined();
+  expect(job!.endedAt).toBeUndefined();
+});
+
+test("a start or an end that came while the connection was away has no time", () => {
+  const away: SessionEvent = { type: "disconnected" };
+  const back = atMinute(20, state("running"));
+  const running = run([...sent, state("queued"), atMinute(5, state("running")), away]);
+  expect(run([atMinute(20, state("done"))], running)[A].job!.endedAt).toBeUndefined();
+  expect(run([back, atMinute(21, state("done"))], running)[A].job).toMatchObject({ startedAt: 300_000, endedAt: 1_260_000 });
+  expect(run([...sent, state("queued"), away, back])[A].job!.startedAt).toBeUndefined();
+});
+
+test("a Stop that came too late says nothing about the connection", () => {
+  const { job } = run([
+    ...sent,
+    atMinute(1, state("running")),
+    { type: "stopping", projectId: A },
+    { type: "stopRefused" },
+    atMinute(2, state("done")),
+  ])[A];
+  expect(job).toMatchObject({ isStopping: false, endedAt: 120_000 });
+});
+
+test("the report of the open version is kept, to compare a change with it", () => {
+  const measured = (source: string): SessionEvent => ({ type: "measured", projectId: A, source, report: other });
+  const other = { ...report, total_size: [1, 2, 3] as [number, number, number] };
+  expect(run([...sent, measured("something else")])[A].report).toBeUndefined();
+  const known = run([...sent, measured("old")]);
+  expect(known[A].report).toBe(other);
+  expect(run([opened(A, 1, "old")], known)[A].report).toBe(other); // the same version again
+  expect(run([opened(A, 2, "newer")], known)[A].report).toBeUndefined();
+  const kept = run([state("running"), proposal(), state("done"), { type: "kept", projectId: A, n: 2 }], known);
+  expect(kept[A].report).toBe(report); // of the change
+  expect(baseReport(run([state("running"), proposal()], known)[A])).toBe(other);
+});
+
+test("a change of an older version is not compared with the open one", () => {
+  const sessions = run([opened(A, 3, "three"), { type: "measured", projectId: A, source: "three", report }, state("done"), proposal()]);
+  expect(baseReport(sessions[A])).toBeNull(); // the change is based on version 1
 });

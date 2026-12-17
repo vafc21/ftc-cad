@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { FakeServer, MODELS, json } from "../testingServer";
+import { FakeServer, MODELS, json, plansNow } from "../testingServer";
 import type { JobStart, ServerMessage, ToolResult } from "./protocol";
 import { ServerClient, ServerError } from "./serverClient";
 
@@ -301,7 +301,7 @@ test("whoever watches the status hears of every failed try", async () => {
 });
 
 test("the routes", async () => {
-  expect(await client.models()).toEqual(MODELS);
+  expect(await client.models()).toMatchObject(MODELS.map(({ cli, id, label }) => ({ cli, id, label })));
   const created = await client.createProject(ODD);
   expect(created).toMatchObject({ name: ODD, latest: 1, version: { n: 1, source: "start design" } });
   expect(await client.keep(created.id, { base_version: 1, source: ODD, job_id: JOB })).toBe(2);
@@ -317,9 +317,29 @@ test("the routes", async () => {
   ]);
 });
 
-test("fields that a newer server adds do no harm", async () => {
-  server.models = [{ ...MODELS[0], rank: { high: 3, max: null }, score: 0.297, source: ["BenchCAD"] }];
-  expect(await client.models()).toMatchObject([{ id: "opus", label: "Claude Opus 5.5" }]);
+test("a server may know less about its models, or more", async () => {
+  const [{ cli, id, label }] = MODELS;
+  server.models = [{ cli, id, label, price: { input: 5 } }];
+  expect(await client.models()).toEqual([{ cli, id, label, ranks: null, isNew: false, scoresFrom: null }]);
+});
+
+test("the usage of the plans", async () => {
+  expect(await client.usage()).toEqual(server.usage);
+  const [claude, gpt] = plansNow();
+  const limit = claude.limits[0];
+  for (const broken of [
+    [{ ...claude, limits: [{ ...limit, used_percent: 130 }] }, gpt],
+    [{ ...claude, limits: [{ ...limit, used_percent: "38" }] }],
+    [{ ...claude, limits: [{ ...limit, resets_at: "soon" }] }],
+    [{ ...claude, age_s: -5 }],
+  ]) {
+    server.usage = broken; // a limit that is left out could be the one that counts
+    await expect(client.usage()).rejects.toMatchObject({ status: 200 });
+  }
+  server.usage = [{ cli: "codex", label: "GPT", checked_at: null, age_s: null, limits: [] }];
+  expect(await client.usage()).toEqual(server.usage);
+  server.usage = null; // an older server
+  await expect(client.usage()).rejects.toMatchObject({ status: 404 });
 });
 
 test("a request has the key in its header only, follows no redirect and uses no proxy", async () => {

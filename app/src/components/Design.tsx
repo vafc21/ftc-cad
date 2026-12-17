@@ -1,6 +1,7 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { type EngineError, type Report, exportStep, runDesign, toEngineError } from "../lib/engine";
+import { count, sides } from "../lib/format";
 import { ModelView } from "../view/ModelView";
 import { FailedIcon } from "./FailedIcon";
 
@@ -9,6 +10,8 @@ interface Props {
   id: string;
   name: string;
   source: string;
+  /** Is told what the engine measured of the design. */
+  onMeasured?: (id: string, source: string, report: Report) => void;
 }
 
 /** The last design that worked. It stays on screen when a later one fails. */
@@ -21,7 +24,7 @@ interface Shown {
 type ExportState = { step: "saving" } | { step: "saved"; path: string } | { step: "failed"; error: EngineError };
 
 /** The 3D view, its numbers and the export. Runs the project's design whenever it changes. */
-export const Design = memo(function Design({ id, name, source }: Props) {
+export const Design = memo(function Design({ id, name, source, onMeasured }: Props) {
   const [shown, setShown] = useState<Shown | null>(null);
   /** The model file that the 3D view shows. It can be an older one than that of `shown`. */
   const [inView, setInView] = useState<ArrayBuffer | null>(null);
@@ -37,13 +40,14 @@ export const Design = memo(function Design({ id, name, source }: Props) {
       const result = await runDesign(id, source);
       if (thisRun !== lastRun.current) return;
       setShown({ source, ...result });
+      onMeasured?.(id, source, result.report);
       setProblem(null);
     } catch (error) {
       if (thisRun !== lastRun.current) return;
       setProblem(toEngineError(error));
     }
     setIsRunning(false);
-  }, [id, source]);
+  }, [id, source, onMeasured]);
 
   useEffect(() => {
     void run();
@@ -156,16 +160,12 @@ function CloseButton({ onClick }: { onClick: () => void }) {
   );
 }
 
-const millimetres = new Intl.NumberFormat("en", { maximumFractionDigits: 2, useGrouping: false });
-
 function Numbers({ report }: { report: Report }) {
   return (
     <>
-      <p>Size: {report.total_size.map((size) => millimetres.format(size)).join(" x ")} mm</p>
+      <p>Size: {sides(report.total_size)} mm</p>
       <p>{count(report.parts.length, "part")}</p>
       <p>{count(report.holes.length, "hole")}</p>
     </>
   );
 }
-
-const count = (number: number, thing: string) => `${number} ${thing}${number === 1 ? "" : "s"}`;

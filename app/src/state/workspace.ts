@@ -2,7 +2,7 @@
  * Connects the sessions with the server, the engine and the settings. The screen reads the state
  * with `useSyncExternalStore` and calls the methods; it does not wait for anything itself.
  */
-import { runDesign } from "../lib/engine";
+import { type Report, runDesign } from "../lib/engine";
 import type { Effort, ServerMessage, ToolCall, ToolResult } from "../lib/protocol";
 import {
   type Model,
@@ -15,6 +15,7 @@ import {
 } from "../lib/serverClient";
 import { type Settings, loadSettings, saveChoices, saveServer } from "../lib/settings";
 import { type ToolDeps, handleToolCall } from "../lib/toolCalls";
+import type { Plan, Usage } from "../lib/usage";
 import { takePictures } from "../view/pictures";
 import { type SessionEvent, type SessionState, type Sessions, isBusy, isFinal, reduce } from "./session";
 
@@ -34,6 +35,8 @@ export interface WorkspaceState {
   sessions: Sessions;
   model: string | null;
   effort: Effort;
+  /** What the server told last about the plans. `null` if it never did. */
+  usage: Usage | null;
 }
 
 export const CONFLICT = "This project changed on another laptop. Your change was not saved over it.";
@@ -55,6 +58,11 @@ const RETRY_MS = 5_000;
 const OPENING_MS = 3_000;
 /** Answers to tool calls that are kept, in case the server asks again. Pictures have up to 1 MB. */
 const MAX_ANSWERS = 8;
+
+/** The server takes some seconds to read the usage again, so it is asked twice more, after these. */
+const USAGE_WAITS_MS = [3_000, 10_000];
+/** From this age on the server reads it again when it is asked. */
+const USAGE_OLD_S = 300;
 
 const isEffort = (value: string | null): value is Effort => ["medium", "high", "max"].includes(value!);
 
@@ -90,6 +98,7 @@ export class Workspace {
     sessions: {},
     model: null,
     effort: "high",
+    usage: null,
   };
   #listeners = new Set<() => void>();
   #client: ServerClient | null = null;
@@ -102,7 +111,9 @@ export class Workspace {
   #answers = new Map<string, Promise<ToolResult>>();
   /** The finished job on screen that will count as read soon. */
   #reading: string | null = null;
-  #timers: { answer?: Timer; read?: Timer; retry?: Timer; opening?: Timer } = {};
+  #timers: { answer?: Timer; read?: Timer; retry?: Timer; opening?: Timer; usage?: Timer } = {};
+  /** The last job that ended, until the usage was read after it. `cli` is the program that ran it. */
+  #lastEnd: { at: number; cli?: string } | null = null;
 
   constructor(tools: Pick<ToolDeps, "runDesign" | "takePictures"> = { runDesign, takePictures }) {
     this.#tools = { ...tools, lastRuns: new Map() };
@@ -148,7 +159,7 @@ export class Workspace {
     // To another server, or with another key, this laptop's jobs are not known.
     if (settings.url !== oldUrl || key) {
       this.#opened++;
-      this.#set({ sessions: {}, openId: null, models: [], projects: [] });
+      this.#set({ sessions: {}, openId: null, models: [], projects: [], usage: null });
     }
     this.#use(settings);
     return null;
@@ -192,9 +203,11 @@ export class Workspace {
   #connectionIs(status: Status): void {
     this.#set({ connection: status });
     clearTimeout(this.#timers.retry);
+    clearTimeout(this.#timers.usage);
     if (status === "on") {
       this.#giveUpOnMessageAfter(REPLAY_MS);
       void this.#refresh();
+      void this.refreshUsage();
       return;
     }
     this.#set({ isOpening: false });
@@ -219,6 +232,48 @@ export class Workspace {
       const { status } = error as ServerError;
       if (status === 0 || status >= 500) this.#timers.retry = setTimeout(() => void this.#refresh(), RETRY_MS);
     }
+  }
+
+  /**
+   * The server answers at once with what it read last, and reads again if that is old. If it can't be
+   * asked, the last numbers stay and show their age.
+   */
+  refreshUsage(): Promise<void> {
+    return this.#askUsage(USAGE_WAITS_MS);
+  }
+
+  /** Asks again after each of these times, as long as the answer is old. */
+  async #askUsage(waits: number[]): Promise<void> {
+    clearTimeout(this.#timers.usage);
+    const client = this.#client;
+    if (!client) return;
+    let plans: Plan[] | null = null;
+    try {
+      plans = await client.usage();
+    } catch (error) {
+      if ((error as ServerError).status === 404) return; // an older server
+    }
+    if (this.#client !== client) return;
+    if (plans) {
+      this.#set({ usage: { plans, receivedAt: Date.now() } });
+      if (this.#isNew(plans)) return;
+    }
+    const [wait, ...others] = waits;
+    if (wait === undefined || client.status !== "on") return;
+    clearTimeout(this.#timers.usage);
+    this.#timers.usage = setTimeout(() => void this.#askUsage(others), wait);
+  }
+
+  /** Whether another answer, a few seconds later, would not tell more. */
+  #isNew(plans: Plan[]): boolean {
+    const ended = this.#lastEnd;
+    if (ended) {
+      const ofJob = plans.filter(({ cli }) => cli === (ended.cli ?? cli));
+      const isLater = ({ age_s }: Plan) => age_s !== null && age_s * 1000 <= Date.now() - ended.at;
+      if (!ofJob.every(isLater)) return false;
+      this.#lastEnd = null;
+    }
+    return plans.every(({ age_s }) => age_s !== null && age_s <= USAGE_OLD_S);
   }
 
   async #openLast(id: string): Promise<void> {
@@ -293,6 +348,11 @@ export class Workspace {
     this.#saveChoices();
   }
 
+  /** The engine ran this design for the screen. */
+  measured = (projectId: string, source: string, report: Report): void => {
+    if (this.#state.sessions[projectId]) this.#dispatch({ type: "measured", projectId, source, report });
+  };
+
   // ---- what the user does with the open project ----
 
   type(text: string): void {
@@ -304,16 +364,11 @@ export class Workspace {
     const session = openSession(this.#state);
     const { model, effort } = this.#state;
     if (!session?.draft.trim() || whyNotSend(this.#state) !== null) return;
-    this.#dispatch({ type: "sent", projectId: session.project.id });
+    const { project, version, draft: message } = session;
+    this.#dispatch({ type: "sent", projectId: project.id, model: model!, effort });
     this.#giveUpOnMessageAfter(ANSWER_MS);
-    this.#client!.send({
-      type: "job.start",
-      project_id: session.project.id,
-      base_version: session.version!,
-      message: session.draft,
-      model: model!,
-      effort,
-    });
+    const start = { project_id: project.id, base_version: version!, message, model: model!, effort };
+    this.#client!.send({ type: "job.start", ...start });
   }
 
   /** Opens the newer version that is offered. */
@@ -381,10 +436,16 @@ export class Workspace {
       // It does not say what it is about. Only one message is on its way at a time, see `whyNotSend`.
       // Otherwise it is about a Stop that came too late, and the end of that job comes as usual.
       const isRefusal = Object.values(this.#state.sessions).some(({ isSending }) => isSending);
-      return this.#dispatch(isRefusal ? { type: "refused", notice: message.message } : { type: "disconnected" });
+      return this.#dispatch(isRefusal ? { type: "refused", notice: message.message } : { type: "stopRefused" });
     }
-    this.#dispatch({ type: "message", message });
+    const before = message.type === "job.state" ? this.#state.sessions[message.project_id]?.job : undefined;
+    this.#dispatch({ type: "message", message, at: Date.now() });
     if (message.type === "job.state" && isFinal(message.state)) {
+      if (before?.id === message.job_id && !isFinal(before.state)) {
+        const cli = this.#state.models.find(({ id }) => id === before.model)?.cli;
+        this.#lastEnd = { at: Date.now(), cli };
+        void this.refreshUsage();
+      }
       const { job, earlier } = this.#state.sessions[message.project_id];
       const isSettled = [...earlier, job].some((known) => known?.id === message.job_id && known.settled);
       // The server still has it, so it did not hear of that.
@@ -401,7 +462,13 @@ export class Workspace {
       this.#answers.set(call.call_id, answer);
       if (this.#answers.size > MAX_ANSWERS) this.#answers.delete(this.#answers.keys().next().value!);
     }
-    void answer.then((result) => client.send(result));
+    void answer.then((result) => {
+      client.send(result);
+      const { call_id: callId, project_id: projectId, job_id: jobId, tool } = call;
+      const pictures = result.ok && "pictures" in result ? result.pictures.length : 0;
+      const step = { callId, tool, isOk: result.ok, pictures };
+      this.#dispatch({ type: "stepped", projectId, jobId, step });
+    });
   }
 
   #giveUpOnMessageAfter(ms: number): void {

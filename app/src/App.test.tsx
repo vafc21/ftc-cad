@@ -195,7 +195,7 @@ test("the settings connect the app, and the key is nowhere to be found afterward
 test("the assistant's text does not redraw the 3D view", async () => {
   await opened();
   server.send(running);
-  await expect.element(page.getByText("Working")).toBeVisible();
+  await expect.element(page.getByText("Working", { exact: true })).toBeVisible();
   await frames(5);
   const canvas = document.querySelector("canvas")!;
   const draws = countCalls([...DRAW_CALLS], canvas);
@@ -252,7 +252,7 @@ test.for(["light", "dark"] as const)("all texts can be read in the %s theme", as
       expect(ratio, `${element.textContent} in ${theme}`).toBeGreaterThanOrEqual(4.5);
     }
     const fields = [...document.querySelectorAll("input, textarea, select")];
-    expect(fields.length).toBeGreaterThan(3);
+    expect(fields.length).toBeGreaterThan(1);
     for (const field of fields) {
       for (const part of [undefined, "::placeholder"]) {
         const ratio = contrast(getComputedStyle(field, part).color, backgroundOf(field));
@@ -277,8 +277,11 @@ test.for(["light", "dark"] as const)("all texts can be read in the %s theme", as
   await undo.click();
   await expect.element(page.getByText("Line 6")).toBeVisible();
   server.send({ ...running, job_id: JOB_2 }, { ...running, job_id: JOB_2, state: "failed", reason: "Limit" });
-  await expect.element(page.getByText("Failed", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("Failed.", { exact: true })).toBeVisible();
   check(15);
+  await page.getByRole("button", { name: /Model and speed/ }).click();
+  await expect.element(page.getByText("Left on your plans this week")).toBeVisible();
+  check(40);
 });
 
 test("the keyboard reaches everything, with a visible focus", async () => {
@@ -294,8 +297,10 @@ test("the keyboard reaches everything, with a visible focus", async () => {
     expect(outlineStyle, names.at(-1)).toBe("solid");
     expect(parseFloat(outlineWidth), names.at(-1)).toBeGreaterThanOrEqual(2);
   } while (names.at(-1) !== "Message" && names.length < 20);
+  await userEvent.keyboard("{Tab}");
+  names.push(document.activeElement!.textContent!);
   const top = ["Claw version 1, changed", "Settings", "Export STEP", "3D view", "Fit"];
-  expect(names).toEqual([...top, "Model", "Speed", "Chat", "Keep", "Undo", "Message"]);
+  expect(names).toEqual([...top, "Chat", "Keep", "Undo", "Message", "Model and speed: Claude Opus 5.5 Normal"]);
 });
 
 // A 1366 x 768 laptop, and the same one with Windows set to 150 %.

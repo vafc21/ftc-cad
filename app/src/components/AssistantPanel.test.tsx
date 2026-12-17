@@ -1,13 +1,16 @@
 import { clearMocks } from "@tauri-apps/api/mocks";
+import reports from "../lib/fixtures/reports.json";
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import "../App.css";
+import type { Report } from "../lib/engine";
 import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Settings } from "../lib/settings";
 import { Workspace, openSession } from "../state/workspace";
-import { CLAW, FakeServer, JOB, proposalFor, savedSettings } from "../testingServer";
+import { CLAW, FakeServer, JOB, JOB_2, json, proposalFor, savedSettings } from "../testingServer";
+import { frames } from "../testing";
 import { AssistantPanel } from "./AssistantPanel";
 
 let server: FakeServer;
@@ -15,7 +18,8 @@ let settings: Settings;
 let workspace: Workspace;
 const openSettings = vi.fn();
 
-beforeEach(() => {
+beforeEach(async () => {
+  await page.viewport(1366, 768);
   server = new FakeServer();
   server.projects = [{ id: CLAW, name: "Claw", versions: ["claw 1"] }];
   settings = savedSettings(server);
@@ -37,8 +41,13 @@ function Panel() {
   );
 }
 
+const runDesign = vi.fn();
+const takePictures = vi.fn();
+
 async function start() {
-  workspace = new Workspace();
+  runDesign.mockReset().mockResolvedValue({ report: reports.plate, glb: new ArrayBuffer() });
+  takePictures.mockReset().mockResolvedValue([{ view: "iso", png_base64: "" }, { view: "top", png_base64: "" }]);
+  workspace = new Workspace({ runDesign, takePictures });
   workspace.start();
   const screen = await render(<Panel />);
   await vi.waitFor(() => expect(["none", "on", "off", "bad_key"]).toContain(workspace.getState().connection));
@@ -61,6 +70,26 @@ const state = (value: JobState, reason?: string): ServerMessage => ({
   state: value,
   reason,
 });
+const toolCall = (tool: string, number: number, source = "new"): ServerMessage => ({
+  type: "tool.call",
+  call_id: `a91c3e7d-6b24-4c58-8f10-${String(number).padStart(12, "0")}`,
+  job_id: JOB,
+  project_id: CLAW,
+  tool,
+  source,
+});
+const strip = () => document.querySelector(".strip")!;
+const chat = page.getByRole("log");
+const keep = page.getByRole("button", { name: "Keep" });
+const undo = page.getByRole("button", { name: "Undo" });
+const primaries = () => [...document.querySelectorAll("button.primary")].map((button) => button.textContent);
+
+async function send(words: string) {
+  await message.fill(words);
+  await sendButton.click();
+  await vi.waitFor(() => expect(openSession(workspace.getState())!.isSending).toBe(true));
+}
+
 const text = (value: string): ServerMessage => ({ type: "job.text", job_id: JOB, text: value });
 
 test("the Send button is disabled while a job runs, and Stop is there", async () => {
@@ -83,43 +112,134 @@ test("the Send button is disabled while a job runs, and Stop is there", async ()
   expect(server.receivedOf("job.stop")).toEqual([{ type: "job.stop", job_id: JOB }]);
   await expect.element(page.getByText("Stopping")).toBeVisible();
   server.send(state("stopped"));
-  await expect.element(page.getByText("Stopped")).toBeVisible();
+  await expect.element(chat.getByText("Stopped")).toBeVisible();
   await expect.element(sendButton).toBeEnabled();
   expect(stopButton.query()).toBeNull();
 });
 
-test("the states are shown in words", async () => {
+test("the block says in words what happens, and Stop is never where Send is", async () => {
   await opened();
+  expect(strip().textContent).toBe("");
+  const place = sendButton.element().getBoundingClientRect();
+  await send("make a plate");
+  await expect.element(page.getByText("Sending")).toBeVisible();
   for (const [value, words] of [
     ["queued", "Waiting in line"],
     ["running", "Working"],
     ["waiting_laptop", "Waiting for this laptop"],
-    ["done", "Done"],
   ] as const) {
     server.send(state(value));
     await expect.element(page.getByText(words, { exact: true })).toBeVisible();
+    const stop = stopButton.element().getBoundingClientRect();
+    expect(stop.bottom).toBeLessThan(sendButton.element().getBoundingClientRect().top);
+    expect(sendButton.element().getBoundingClientRect()).toEqual(place);
+  }
+  server.send(state("done"));
+  await expect.element(chat.getByText("Done")).toBeVisible();
+  expect(strip().textContent).toBe("");
+});
+
+test("a failure says why at the message, and stays in the chat after the next message", async () => {
+  await opened();
+  await send("make a plate");
+  server.send(state("running"), text("I'll make"), state("failed", "You've hit your session limit · resets 3:45pm"));
+  const reason = "Failed. You've hit your session limit · resets 3:45pm. Pick another model or try again.";
+  await expect.element(page.getByRole("alert")).toHaveTextContent(reason);
+  await expect.element(chat.getByText("I'll make")).toBeVisible();
+  expect(chat.element().textContent).not.toContain("Failed");
+  await expect.element(sendButton).toBeVisible();
+
+  await page.getByRole("button", { name: "Use this message again" }).click();
+  await expect.element(message).toHaveValue("make a plate");
+  expect(page.getByRole("button", { name: "Use this message again" }).query()).toBeNull();
+  await sendButton.click();
+  server.send({ ...state("running"), job_id: JOB_2 } as ServerMessage);
+  await expect.element(chat.getByText(reason)).toBeVisible();
+  expect(page.getByRole("alert").query()).toBeNull();
+});
+
+test("the steps of a job are lines, and fold into one when it ends", async () => {
+  await opened();
+  await send("make a plate");
+  server.send(state("running"), toolCall("run_design", 1));
+  runDesign.mockRejectedValueOnce({ kind: "build", message: "The hole is too big.", line: 4 });
+  server.send(toolCall("run_design", 2, "bad"), toolCall("take_pictures", 3));
+  const steps = () => [...document.querySelectorAll(".steps li")].map((step) => step.textContent);
+  await vi.waitFor(() =>
+    expect(steps().sort()).toEqual([
+      "Ran the design: it had an error",
+      "Ran the design: no errors",
+      "Took 2 pictures of it",
+      "Working on the next step",
+    ]),
+  );
+  expect(document.querySelector(".steps li:last-child")!.textContent).toBe("Working on the next step");
+  server.send(text("All done."), state("done"));
+  const worked = chat.getByText("Worked under 1 min, 3 steps");
+  await expect.element(worked).toBeVisible();
+  expect(chat.getByText("Took 2 pictures of it").element().checkVisibility()).toBe(false);
+  expect(page.getByText("Working on the next step").query()).toBeNull();
+  await worked.click();
+  await expect.element(chat.getByText("Took 2 pictures of it")).toBeVisible();
+});
+
+test("a job from before a restart of the app makes up neither steps nor times", async () => {
+  await opened();
+  server.send(state("running"));
+  await expect.element(page.getByText("Working", { exact: true })).toBeVisible();
+  expect(document.querySelector(".minutes")!.textContent).toBe("");
+  server.send(text("All done."), state("done"));
+  await expect.element(chat.getByText("Done", { exact: true })).toBeVisible();
+  expect(chat.element().textContent).not.toContain("Worked");
+});
+
+test("the minutes of a job count on, and screen readers are not told each of them", async () => {
+  await opened();
+  await send("make a plate");
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  try {
+    server.send(state("running"));
+    await expect.element(page.getByText("Working", { exact: true })).toBeVisible();
+    const minutes = document.querySelector(".minutes")!;
+    expect(minutes.textContent).toBe("");
+    expect(minutes.closest("[role=status], [role=alert], [role=log]")).toBeNull();
+    vi.advanceTimersByTime(3 * 60_000);
+    await expect.element(page.getByText("3 min", { exact: true })).toBeVisible();
+    vi.advanceTimersByTime(62 * 60_000);
+    await expect.element(page.getByText("1 h 5 min", { exact: true })).toBeVisible();
+    server.send(state("done"));
+    await expect.element(chat.getByText("Worked 1 h 5 min")).toBeVisible();
+  } finally {
+    vi.useRealTimers();
   }
 });
 
-test("a failure shows the server's reason and what to do, and the text before it stays", async () => {
-  await opened();
-  server.send(state("running"), text("I'll make"), state("failed", "You've hit your session limit · resets 3:45pm"));
-  const reason = "You've hit your session limit · resets 3:45pm. Pick another model or try again.";
-  await expect.element(page.getByText(reason)).toBeVisible();
-  await expect.element(page.getByText("Failed", { exact: true })).toBeVisible();
-  await expect.element(page.getByText("I'll make")).toBeVisible();
-});
-
-test("without a model nothing can be sent", async () => {
+test("without a model nothing can be sent, and it says so once there is a message", async () => {
   settings = { ...settings, model: null };
   await opened();
+  const hint = page.getByText("Pick a model.", { exact: true });
+  expect(hint.query()).toBeNull();
+  await expect.element(page.getByText("Usage shows when you pick a model")).toBeVisible();
   await message.fill("hello");
-  await expect.element(page.getByText("Pick a model.")).toBeVisible();
+  await expect.element(hint).toBeVisible();
   await expect.element(sendButton).toBeDisabled();
-  await page.getByRole("combobox", { name: "Model" }).selectOptions("GPT-6.2 Sol");
-  await expect.element(page.getByText("Pick a model.")).not.toBeInTheDocument();
+  await page.getByRole("button", { name: /Model and speed/ }).click();
+  await page.getByRole("dialog", { name: "Model and speed" }).getByText("GPT-6.2 Sol").click();
+  await expect.element(hint).not.toBeInTheDocument();
+  await expect.element(page.getByText("88% left")).toBeVisible();
   await sendButton.click();
-  expect(server.receivedOf("job.start")).toMatchObject([{ model: "gpt-6.2-sol", effort: "high" }]);
+  expect(server.receivedOf("job.start")).toMatchObject([{ model: "gpt-6.2-sol", effort: "high", message: "hello" }]);
+});
+
+test("another model can be picked for the next message while a job runs", async () => {
+  await opened();
+  await send("make a plate");
+  server.send(state("running"));
+  await page.getByRole("button", { name: /Model and speed/ }).click();
+  await page.getByRole("dialog", { name: "Model and speed" }).getByText("GPT-6.2 Sol").click();
+  await expect.element(page.getByText("Next: GPT-6.2 Sol")).toBeVisible();
+  server.send(state("done"));
+  await expect.element(page.getByText("Next: GPT-6.2 Sol")).not.toBeInTheDocument();
 });
 
 test("Enter sends, Shift and Enter starts a new line, and odd text arrives unchanged", async () => {
@@ -142,38 +262,87 @@ test("Enter that only ends the spelling of a word does not send", async () => {
 });
 
 test("what the assistant and the server say is shown as text, with its line breaks", async () => {
-  const { container } = await opened();
+  await opened();
   const odd = '<img src="x" onerror="document.title = `hacked`">\n**bold** & <b>b</b>';
   server.send(state("running"), text(odd), state("failed", odd));
-  const answer = page.getByText(odd, { exact: true });
+  const answer = chat.getByText(odd, { exact: true });
   await expect.element(answer).toBeVisible();
   expect(getComputedStyle(answer.element()).whiteSpace).toBe("pre-wrap");
-  expect(container.querySelector("img, b")).toBeNull();
+  expect(page.getByRole("alert").element().textContent).toContain("<b>b</b>");
+  expect(document.querySelector("img, .chat b, .strip b")).toBeNull();
 });
 
-test("a change offers Keep and Undo, and has to be decided on before the next message", async () => {
+const proposed = (report: unknown): ServerMessage => ({ ...proposalFor("claw new"), report: report as Report });
+
+test("a change offers Keep and Undo with what was measured, and has to be decided on first", async () => {
   await opened();
+  workspace.measured(CLAW, "claw 1", reports.claw as unknown as Report);
   await message.fill("thicker");
-  server.send(state("running"), proposalFor("claw new"));
-  const keep = page.getByRole("button", { name: "Keep" });
-  const undo = page.getByRole("button", { name: "Undo" });
-  await expect.element(keep).toBeDisabled(); // the job is not over
+  server.send(state("running"), proposed(reports.clawWiderHoles));
+  await expect.element(page.getByText("Working", { exact: true })).toBeVisible();
+  expect(keep.query()).toBeNull(); // the job is not over
   server.send(state("done"));
-  await expect.element(keep).toBeEnabled();
+  await expect.element(page.getByText("Change ready. You see it in the 3D view. It isn't saved yet.")).toBeVisible();
+  const facts = [...document.querySelectorAll(".facts > *")].map((cell) => cell.textContent);
+  expect(facts).toEqual(["left finger", "hole 4 → 9 mm", "right finger", "hole 4 → 9 mm", "Size", "no change"]);
+  expect(chat.element().textContent).not.toContain("Done");
+  expect(primaries()).toEqual(["Keep"]);
+  const [left, right] = [keep, undo].map((button) => button.element().getBoundingClientRect());
+  expect(left.width).toBeCloseTo(right.width, 0);
+  expect(left.height).toBeGreaterThanOrEqual(32);
+
   await expect.element(page.getByText("Keep or undo the change first.")).toBeVisible();
   await expect.element(sendButton).toBeDisabled();
   await keep.click();
-  await expect.element(page.getByText("Kept as version 2")).toBeVisible();
+  await expect.element(chat.getByText("Kept as version 2")).toBeVisible();
   expect(keep.query()).toBeNull();
-  expect(undo.query()).toBeNull();
+  expect(primaries()).toEqual(["Send"]);
   await expect.element(sendButton).toBeEnabled();
+  await expect.element(message).toHaveFocus(); // the button that was pressed is gone
+});
+
+test("without the report of the version before, only the new size is told", async () => {
+  await opened();
+  server.send(state("running"), proposed(reports.plate), state("done"));
+  await expect.element(page.getByText("60 x 40 x 6 mm")).toBeVisible();
+  expect(document.querySelectorAll(".facts > dt")).toHaveLength(1);
+});
+
+test("many changes are cut short", async () => {
+  await opened();
+  const names = ["a", "b", "c", "d"];
+  const before = structuredClone(reports.plate) as unknown as Report;
+  before.parts = names.map((name) => ({ ...before.parts[0], name }));
+  before.holes = names.map((part) => ({ ...before.holes[0], part }));
+  const after = structuredClone(before);
+  for (const hole of after.holes.slice(0, 3)) hole.diameter = 8;
+  after.parts[3].size = [1, 2, 3];
+  workspace.measured(CLAW, "claw 1", before);
+  server.send(state("running"), proposed(after), state("done"));
+  await expect.element(page.getByText("and 1 more")).toBeVisible();
+  expect(document.querySelectorAll(".facts > dt")).toHaveLength(4);
+});
+
+test("a Keep that did not work says so above the buttons", async () => {
+  await opened();
+  server.send(state("running"), proposed(reports.plate), state("done"));
+  server.projects[0].versions.push("from elsewhere");
+  await keep.click();
+  const alert = page.getByRole("alert");
+  await expect.element(alert).toHaveTextContent("This project changed on another laptop. Your change was not saved over it.");
+  expect(alert.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(keep.element().getBoundingClientRect().top);
+  await undo.click();
+  await expect.element(page.getByText("Version 2 is available.")).toBeVisible();
+  expect(page.getByRole("alert").query()).toBeNull();
+  await page.getByRole("button", { name: "Get latest" }).click();
+  await expect.element(page.getByText("Version 2 is available.")).not.toBeInTheDocument();
 });
 
 test("a change that is undone says so", async () => {
   await opened();
   server.send(state("running"), proposalFor("claw new"), state("done"));
-  await page.getByRole("button", { name: "Undo" }).click();
-  await expect.element(page.getByText("Undone")).toBeVisible();
+  await undo.click();
+  await expect.element(chat.getByText("Undone")).toBeVisible();
   expect(server.projects[0].versions).toHaveLength(1);
 });
 
@@ -226,15 +395,62 @@ test("a refused message stays in the box, with the reason", async () => {
   await expect.element(message).not.toHaveAttribute("readonly");
 });
 
-test("the end of a long chat is in sight, also while it grows", async () => {
+test("the chat follows its end, but a long answer starts at its first line", async () => {
   await opened();
-  server.send(state("running"), text("line\n".repeat(200)), text("the end"));
-  const isInSight = () => {
-    const chat = page.getByRole("log").element();
-    return chat.scrollHeight > chat.clientHeight && Math.abs(chat.scrollTop) < 2;
+  await send("first");
+  server.send(state("running"), text("short\n".repeat(60)), state("done"));
+  await expect.element(chat.getByText("Done")).toBeInTheDocument();
+  const log = chat.element();
+  const top = (selector: string) => {
+    const all = log.querySelectorAll(selector);
+    return all[all.length - 1].getBoundingClientRect().top - log.getBoundingClientRect().top;
   };
-  await vi.waitFor(() => expect(isInSight()).toBe(true));
-  server.send(text("\nmore\n".repeat(20)));
-  await vi.waitFor(() => expect(openSession(workspace.getState())!.job!.text).toContain("more"));
-  expect(isInSight()).toBe(true);
+  await vi.waitFor(() => expect(top(".answer")).toBeLessThan(40));
+  expect(top(".answer")).toBeGreaterThanOrEqual(0);
+
+  // The next message is in sight at once, at the end.
+  await send("second");
+  server.send({ ...state("running"), job_id: JOB_2 } as ServerMessage);
+  const atEnd = () => log.scrollHeight - log.clientHeight - log.scrollTop;
+  await vi.waitFor(() => expect(atEnd()).toBeLessThan(2));
+  const next = (value: string) => ({ ...text(value), job_id: JOB_2 }) as ServerMessage;
+  server.send(next("one line\n"));
+  await vi.waitFor(() => expect(atEnd()).toBeLessThan(2));
+  server.send(next("more\n".repeat(80)));
+  await vi.waitFor(() => expect(log.scrollHeight).toBeGreaterThan(log.clientHeight * 2));
+  await vi.waitFor(() => expect(top(".answer")).toBeLessThan(40));
+  expect(top(".answer")).toBeGreaterThanOrEqual(0);
+
+  // Who goes to the end stays there, and who reads elsewhere is left alone.
+  log.scrollTop = log.scrollHeight;
+  await frames(2);
+  server.send(next("more\n".repeat(20)));
+  await vi.waitFor(() => expect(atEnd()).toBeLessThan(2));
+  log.scrollTop = 10;
+  await frames(2);
+  server.send(next("more\n".repeat(20)));
+  await frames(3);
+  expect(log.scrollTop).toBe(10);
+});
+
+test("an empty chat says what can be written", async () => {
+  await opened();
+  await expect.element(chat.getByText(/Make a 60 x 40 x 6 mm plate with two 5 mm holes/)).toBeVisible();
+});
+
+test("the panel has the same width in every state", async () => {
+  await opened();
+  const width = () => document.querySelector(".assistant")!.getBoundingClientRect().width;
+  const first = width();
+  await message.fill("x".repeat(300));
+  await sendButton.click();
+  for (const next of [state("running"), text("y".repeat(300)), proposed(reports.claw), state("done")]) {
+    server.send(next);
+    await frames(2);
+    expect(width()).toBe(first);
+  }
+  server.intercept = () => json(400, { error: "z".repeat(300) });
+  await keep.click();
+  await expect.element(page.getByRole("alert")).toBeVisible();
+  expect(width()).toBe(first);
 });

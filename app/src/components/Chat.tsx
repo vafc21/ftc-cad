@@ -1,0 +1,132 @@
+import { useEffect, useLayoutEffect, useRef } from "react";
+import { count, minutes } from "../lib/format";
+import { type Job, type SessionState, type Step, failureText, isFinal } from "../state/session";
+import { FailedIcon } from "./FailedIcon";
+
+/** What was asked and answered. What the user acts on is in the block below it. */
+export function Chat({ session: { earlier, job, isSending, proposal } }: { session: SessionState }) {
+  const chat = useFollow(job?.id);
+  return (
+    <div className="chat" role="log" aria-label="Chat" tabIndex={0} ref={chat}>
+      {!job && (
+        <p className="quiet">
+          Describe a part or a change. For example: "Make a 60 x 40 x 6 mm plate with two 5 mm holes 40 mm apart".
+        </p>
+      )}
+      {earlier.map((job) => (
+        <ChatJob key={job.id} job={job} isOver />
+      ))}
+      {/* Its end is in the block as long as something can be done about it. */}
+      {job && <ChatJob key={job.id} job={job} isOver={isSending || (!proposal && job.state !== "failed")} />}
+    </div>
+  );
+}
+
+function ChatJob({ job, isOver }: { job: Job; isOver: boolean }) {
+  const { message, text, state, steps, reason } = job;
+  const hasEnded = isFinal(state);
+  const worked = hasEnded ? workedText(job) : null;
+  return (
+    <section className="job">
+      {message !== undefined && <p className="mine">{message}</p>}
+      {worked && steps.length === 0 && <p className="quiet">{worked}</p>}
+      {worked && steps.length > 0 && (
+        <details className="worked">
+          <summary>{worked}</summary>
+          <Steps steps={steps} />
+        </details>
+      )}
+      {text && <p className="answer">{text}</p>}
+      {!hasEnded && <Steps steps={steps} isWorking={state === "running"} />}
+      {hasEnded && isOver && state !== "failed" && <p className="quiet">{endText(job)}</p>}
+      {hasEnded && isOver && state === "failed" && (
+        <div className="failure">
+          <FailedIcon />
+          <p>
+            <strong>Failed.</strong> {failureText(reason)}
+          </p>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Steps({ steps, isWorking = false }: { steps: Step[]; isWorking?: boolean }) {
+  if (steps.length === 0 && !isWorking) return null;
+  return (
+    <ul className="steps">
+      {steps.map((step) => (
+        <li key={step.callId}>{stepText(step)}</li>
+      ))}
+      {isWorking && (
+        <li className="now" key="now">
+          Working on the next step
+        </li>
+      )}
+    </ul>
+  );
+}
+
+function stepText({ tool, isOk, pictures }: Step): string {
+  if (tool === "take_pictures") return isOk ? `Took ${count(pictures, "picture")} of it` : "Could not take pictures of it";
+  return isOk ? "Ran the design: no errors" : "Ran the design: it had an error";
+}
+
+/** Only what the app knows, see `isWhole`. */
+function workedText({ isWhole, startedAt, endedAt, steps }: Job): string | null {
+  if (!isWhole) return steps.length > 0 ? "Worked" : null;
+  const hasTimes = startedAt !== undefined && endedAt !== undefined;
+  const time = hasTimes ? (minutes(endedAt - startedAt) ?? (steps.length > 0 ? "under 1 min" : null)) : null;
+  if (!time && steps.length === 0) return null;
+  return [time ? `Worked ${time}` : "Worked", steps.length > 0 && count(steps.length, "step")].filter(Boolean).join(", ");
+}
+
+function endText({ state, settled, keptAs }: Job): string {
+  if (settled === "kept") return `Kept as version ${keptAs}`;
+  if (settled === "undone") return "Undone";
+  return state === "stopped" ? "Stopped" : "Done";
+}
+
+/**
+ * Scrolls along with what is new. An answer that is longer than the chat stays at its first line, since
+ * it is read from there. Whoever scrolls elsewhere is left alone, until the next job.
+ */
+function useFollow(jobId: string | undefined) {
+  const chat = useRef<HTMLDivElement>(null);
+  const mode = useRef<"answer" | "end" | "off">("answer");
+  /** Where this put the chat last. */
+  const place = useRef(0);
+
+  const follow = () => {
+    const log = chat.current;
+    if (!log || mode.current === "off") return;
+    let target = log.scrollHeight - log.clientHeight;
+    if (mode.current === "answer") {
+      const answers = log.querySelectorAll<HTMLElement>(".job:last-child .answer");
+      const top = answers[0] && answers[0].getBoundingClientRect().top - log.getBoundingClientRect().top;
+      if (top !== undefined) target = Math.min(target, log.scrollTop + top - 8);
+    }
+    log.scrollTop = target;
+    place.current = log.scrollTop;
+  };
+
+  useLayoutEffect(() => void (mode.current = "answer"), [jobId]);
+  useLayoutEffect(follow); // after every change
+
+  useEffect(() => {
+    const log = chat.current!;
+    const size = new ResizeObserver(follow); // the block below grows and shrinks
+    size.observe(log);
+    const scrolled = () => {
+      if (Math.abs(log.scrollTop - place.current) < 2) return;
+      mode.current = log.scrollHeight - log.clientHeight - log.scrollTop < 2 ? "end" : "off";
+    };
+    log.addEventListener("scroll", scrolled);
+    return () => {
+      size.disconnect();
+      log.removeEventListener("scroll", scrolled);
+    };
+  }, []);
+
+  return chat;
+}

@@ -14,6 +14,7 @@
   --accent: #1f4e9e;
   --on-accent: #ffffff;
   --failed: #b3261e;
+  --low: #8a4b00;
 
   font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
@@ -34,6 +35,7 @@
     --accent: #9dbdf5;
     --on-accent: #12213c;
     --failed: #ff9c92;
+    --low: #f0b45a;
   }
 }
 
@@ -54,6 +56,25 @@ h2 {
 
 .quiet {
   color: var(--quiet);
+}
+
+.small {
+  font-size: 12px;
+  color: var(--quiet);
+}
+
+/* Only for screen readers. */
+.for-readers {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  margin: -1px;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 :focus-visible {
@@ -133,7 +154,7 @@ input:disabled {
   grid-template:
     "top export" 44px
     "middle assistant" minmax(0, 1fr)
-    "bottom bottom" 30px / minmax(0, 1fr) clamp(240px, 25vw, 340px);
+    "bottom bottom" 30px / minmax(0, 1fr) clamp(280px, 24vw, 360px);
   height: 100vh;
 }
 
@@ -396,27 +417,23 @@ input:disabled {
   min-height: 0;
   padding: 12px;
   border-left: 1px solid var(--rule);
+  container-type: inline-size;
 }
 
-.picks {
+.connection {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
-  gap: 4px 8px;
+  gap: 8px;
+  justify-items: start;
 }
 
-.picks p {
-  grid-column: 1 / -1;
-}
+/* ---- chat ---- */
 
-/* Upside down, so that the browser keeps the end in sight while the chat grows. */
 .chat {
-  display: flex;
   flex: 1;
-  flex-direction: column-reverse;
   min-height: 0;
   padding: 8px 12px;
   margin: 0 -12px;
-  border-block: 1px solid var(--rule);
+  border-top: 1px solid var(--rule);
   overflow: auto;
 }
 
@@ -424,13 +441,13 @@ input:disabled {
   outline-offset: -2px;
 }
 
-/* Keeps a short chat at the top. */
-.chat > div {
-  margin-bottom: auto;
+.job {
+  display: grid;
+  gap: 8px;
 }
 
 .job + .job {
-  margin-top: 16px;
+  margin-top: 20px;
 }
 
 .job p {
@@ -439,17 +456,130 @@ input:disabled {
 
 .mine,
 .answer {
-  margin-bottom: 8px;
   white-space: pre-wrap;
 }
 
 .mine {
-  padding-left: 8px;
-  border-left: 2px solid var(--accent);
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--control);
 }
 
-.job .state {
-  font-weight: 600;
+.steps {
+  padding: 0;
+  list-style: none;
+  color: var(--quiet);
+}
+
+.steps li {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  animation: appear 120ms;
+}
+
+.steps li::before {
+  width: 6px;
+  height: 6px;
+  margin-top: calc(0.5lh - 3px);
+  border-radius: 50%;
+  background: var(--control-border);
+  content: "";
+}
+
+.steps .now {
+  color: var(--text);
+}
+
+.steps .now::before {
+  border: 1.5px solid var(--accent);
+  background: none;
+}
+
+.worked summary {
+  width: fit-content;
+  color: var(--quiet);
+  list-style: none;
+}
+
+.worked summary::after {
+  display: inline-block;
+  margin-left: 6px;
+  content: "\203a";
+}
+
+.worked[open] summary::after {
+  rotate: 90deg;
+}
+
+.worked .steps {
+  margin-top: 4px;
+}
+
+/* ---- the block that holds all the user acts on ---- */
+
+.dock {
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--field);
+}
+
+/* Without anything to say it takes no room, but stays there for screen readers. */
+.strip.empty,
+.strip.empty .line {
+  display: contents;
+}
+
+.strip:not(.empty) {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border-bottom: 1px solid var(--rule);
+  border-radius: 5px 5px 0 0;
+  background: var(--control);
+  animation: appear 120ms;
+}
+
+.strip .line:empty,
+.strip:not(.empty) .line:has(> p:only-child:empty) {
+  display: none;
+}
+
+.line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.line .minutes {
+  flex: 1;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  gap: 0 12px;
+}
+
+.facts dt {
+  overflow: hidden;
+  color: var(--quiet);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.facts dd {
+  margin: 0;
+}
+
+.decide {
+  display: flex;
+  gap: 8px;
+}
+
+.decide button {
+  flex: 1;
+  min-height: 32px;
 }
 
 .failure {
@@ -462,39 +592,261 @@ input:disabled {
 }
 
 .failure p {
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.connection {
-  display: grid;
-  gap: 8px;
-  justify-items: start;
-}
-
-.composer {
-  display: grid;
-  gap: 8px;
-}
-
-.composer .failure p {
-  max-height: 4lh;
+.strip .failure p {
+  max-height: 5lh;
   overflow: auto;
 }
 
-.decision,
+.strip > button {
+  justify-self: start;
+}
+
+.dock textarea {
+  height: calc(2lh + 12px);
+  padding: 8px;
+  border: 0;
+  background: none;
+}
+
+.dock textarea:focus-visible {
+  outline-offset: -2px;
+}
+
+.hint {
+  padding: 0 8px 4px;
+  color: var(--quiet);
+}
+
 .send {
   display: flex;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 6px 6px 0;
+}
+
+.model {
+  display: flex;
+  flex: 0 1 auto;
   align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 8px;
+  border-color: transparent;
+  background: none;
+}
+
+.model:has(+ .models:popover-open) {
+  border-color: var(--control-border);
+  background: var(--control);
+}
+
+.model .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model svg {
+  flex: none;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.5;
+}
+
+/* ---- the list of models ---- */
+
+.models {
+  inset: auto;
+  width: 296px;
+  padding: 12px;
+  margin: 0;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  color: inherit;
+  background: var(--surface);
+  overflow: auto;
+}
+
+.models:popover-open {
+  display: grid;
   gap: 8px;
 }
 
-.decision p {
-  flex: 1 1 100%;
+.models fieldset {
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
 }
 
-.send p {
-  flex: 1;
+.models .speed {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+}
+
+.speed label {
+  position: relative;
+  display: block;
+  padding: 4px 0;
+  text-align: center;
+}
+
+.speed label + label {
+  border-left: 1px solid var(--control-border);
+}
+
+.speed label:has(:checked) {
+  font-weight: 600;
+  background: var(--control);
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+.speed label:has(:focus-visible),
+.row:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.heads,
+.row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0;
+  padding: 0 8px;
+}
+
+.plain .row {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.heads {
+  font-size: 12px;
+  color: var(--quiet);
+}
+
+.heads i {
+  font-style: normal;
+}
+
+.row {
+  min-height: 28px;
+}
+
+.row:hover {
+  background: var(--control);
+}
+
+.row:has(:checked) {
+  font-weight: 600;
+  background: var(--control);
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+.row .none {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--quiet);
+}
+
+/* ---- usage ---- */
+
+.usage {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--quiet);
+}
+
+.usage b {
+  font-weight: 400;
+  color: var(--text);
+}
+
+.bar {
+  flex: none;
+  width: 40px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--rule);
+  overflow: hidden;
+}
+
+.bar i {
+  display: block;
+  height: 100%;
+  background: var(--quiet);
+}
+
+.low b {
+  font-weight: 600;
+  color: var(--low);
+}
+
+.low .bar i {
+  background: var(--low);
+}
+
+.old b {
+  color: var(--quiet);
+}
+
+.old .bar {
+  outline: 1px solid var(--control-border);
+  background: none;
+}
+
+.old .bar i {
+  background: var(--rule);
+}
+
+@container (width < 290px) {
+  .assistant > .usage .bar {
+    display: none;
+  }
+}
+
+.plans {
+  display: grid;
+  gap: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+}
+
+.plans .usage {
+  display: grid;
+  grid-template-columns: 46px 40px 66px minmax(0, 1fr);
+}
+
+.plans .usage .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.plans .usage .wide {
+  grid-column: 2 / -1;
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .steps li,
+  .strip:not(.empty) {
+    animation: none;
+  }
 }
 
 .bottom {
@@ -518,7 +870,6 @@ input:disabled {
 /* A 1366 x 768 laptop with Windows set to 150 % has 480 pixels from top to bottom. */
 @media (max-height: 560px) {
   .assistant {
-    gap: 6px;
     padding-block: 8px;
   }
 
@@ -526,15 +877,21 @@ input:disabled {
     display: none;
   }
 
-  .composer {
-    gap: 6px;
+  .chat {
+    padding-top: 0;
+    border-top: 0;
   }
 
-  .composer .failure p {
+  .strip:not(.empty) {
+    gap: 4px;
+  }
+
+  .strip .failure p {
     max-height: 3lh;
   }
 
-  .composer textarea {
-    height: calc(2lh + 10px);
+  .dock textarea {
+    height: calc(1lh + 12px);
+    padding-block: 6px;
   }
 }

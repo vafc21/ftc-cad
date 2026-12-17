@@ -55,7 +55,13 @@ export function App() {
       {state.isOpening ? (
         <Opening />
       ) : (
-        <Design key={design.id} id={design.id} name={design.name} source={design.source} />
+        <Design
+          key={design.id}
+          id={design.id}
+          name={design.name}
+          source={design.source}
+          onMeasured={workspace.measured}
+        />
       )}
 
       <AssistantPanel state={state} workspace={workspace} onOpenSettings={() => setIsSettingsOpen(true)} />

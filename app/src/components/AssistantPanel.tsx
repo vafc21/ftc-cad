@@ -1,9 +1,10 @@
-import type { KeyboardEvent } from "react";
-import type { JobState } from "../lib/protocol";
-import { type Job, type SessionState, failureText, isFinal } from "../state/session";
+import { type KeyboardEvent, useRef } from "react";
+import { type SessionState, isFinal } from "../state/session";
 import { type Workspace, type WorkspaceState, openSession, whyNotSend } from "../state/workspace";
-import { FailedIcon } from "./FailedIcon";
+import { Chat } from "./Chat";
 import { ModelPicker } from "./ModelPicker";
+import { Strip } from "./Strip";
+import { UsageLine } from "./UsageLine";
 
 interface Props {
   state: WorkspaceState;
@@ -11,30 +12,23 @@ interface Props {
   onOpenSettings: () => void;
 }
 
-const STATES: Record<JobState, string> = {
-  queued: "Waiting in line",
-  running: "Working",
-  waiting_laptop: "Waiting for this laptop",
-  done: "Done",
-  failed: "Failed",
-  stopped: "Stopped",
-};
-
+/** A chat, and one block below it that holds all the user acts on. */
 export function AssistantPanel({ state, workspace, onOpenSettings }: Props) {
   const session = openSession(state);
+  const { connection, isOpening, models, model, usage } = state;
   return (
     <aside className="assistant" aria-labelledby="assistant">
       <h2 id="assistant">Assistant</h2>
-      {session && <ModelPicker state={state} workspace={workspace} />}
-      {session && <Chat session={session} />}
-      {state.connection !== "on" && <Connection connection={state.connection} onOpenSettings={onOpenSettings} />}
-      {!session && !state.isOpening && (
+      {session && <Chat key={session.project.id} session={session} />}
+      {connection !== "on" && <Connection connection={connection} onOpenSettings={onOpenSettings} />}
+      {!session && !isOpening && (
         <>
-          {state.connection === "on" && <p>Open a project at the top left, or make a new one there.</p>}
+          {connection === "on" && <p>Open a project at the top left, or make a new one there.</p>}
           <p className="quiet">The plate is only an example.</p>
         </>
       )}
-      {session && <Composer session={session} state={state} workspace={workspace} />}
+      {session && <Dock session={session} state={state} workspace={workspace} />}
+      {session && <UsageLine usage={usage} model={models.find(({ id }) => id === model)} />}
     </aside>
   );
 }
@@ -65,51 +59,16 @@ function Connection({
   );
 }
 
-/** The inner box makes the outer one, which is upside down in App.css, keep its end in sight. */
-function Chat({ session: { earlier, job } }: { session: SessionState }) {
-  return (
-    <div className="chat" role="log" aria-label="Chat" tabIndex={0}>
-      <div>
-        {earlier.map((job) => (
-          <ChatJob key={job.id} job={job} />
-        ))}
-        {job && <ChatJob key={job.id} job={job} />}
-      </div>
-    </div>
-  );
-}
-
-function ChatJob({ job }: { job: Job }) {
-  return (
-    <section className="job">
-      {job.message !== undefined && <p className="mine">{job.message}</p>}
-      {job.text && <p className="answer">{job.text}</p>}
-      {job.state === "failed" ? (
-        <div className="failure">
-          <FailedIcon />
-          <div>
-            <p className="state">Failed</p>
-            <p>{failureText(job.reason)}</p>
-          </div>
-        </div>
-      ) : (
-        <p className="state">{stateText(job)}</p>
-      )}
-    </section>
-  );
-}
-
-function stateText({ state, isStopping, settled, keptAs }: Job): string {
-  if (settled === "kept") return `Kept as version ${keptAs}`;
-  if (settled === "undone") return "Undone";
-  return isStopping ? "Stopping" : STATES[state];
-}
-
-function Composer({ session, state, workspace }: { session: SessionState } & Omit<Props, "onOpenSettings">) {
-  const { draft, isSending, job, notice, proposal, newer } = session;
+function Dock({ session, state, workspace }: { session: SessionState } & Pick<Props, "state" | "workspace">) {
+  const { draft, isSending, job, proposal } = session;
+  const dock = useRef<HTMLDivElement>(null);
+  const message = useRef<HTMLTextAreaElement>(null);
   const isOn = state.connection === "on";
   const blocked = whyNotSend(state);
   const isRunning = !!job && !isFinal(job.state);
+  const hasText = draft.trim() !== "";
+  // Only when somebody wants to send. Without a connection the reason is above the block.
+  const hint = hasText && !isSending && isOn ? blocked : null;
 
   function sendWithEnter(event: KeyboardEvent) {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -117,65 +76,41 @@ function Composer({ session, state, workspace }: { session: SessionState } & Omi
     workspace.send();
   }
 
+  /** The pressed button is gone, and the focus with it. */
+  function backToMessage() {
+    if (document.activeElement === document.body) message.current?.focus();
+  }
+
   return (
-    <div className="composer">
-      {notice && (
-        <div className="failure" role="alert">
-          <FailedIcon />
-          <p>{notice}</p>
-        </div>
-      )}
-      {proposal && (
-        <div className="decision">
-          <p>You see the change. It isn't saved yet.</p>
-          <button
-            type="button"
-            className="primary"
-            disabled={isRunning || proposal.isKeeping}
-            onClick={() => void workspace.keep()}
-          >
-            Keep
-          </button>
-          <button
-            type="button"
-            disabled={isRunning || proposal.isKeeping}
-            onClick={() => void workspace.undo()}
-          >
-            Undo
-          </button>
-        </div>
-      )}
-      {newer && !proposal && (
-        <div className="decision">
-          <p role="status">Version {newer.n} is available.</p>
-          <button type="button" onClick={() => workspace.getLatest()}>
-            Get latest
-          </button>
-        </div>
-      )}
+    <div className="dock" ref={dock}>
+      <Strip session={session} isOn={isOn} workspace={workspace} onDecided={backToMessage} />
       <textarea
+        ref={message}
         aria-label="Message"
-        aria-describedby="send-hint"
+        aria-describedby={hint ? "send-hint" : undefined}
         placeholder="Describe a part or a change"
-        rows={3}
         value={draft}
         readOnly={isSending}
         onChange={(event) => workspace.type(event.target.value)}
         onKeyDown={sendWithEnter}
       />
-      <div className="send">
-        <p className="quiet" id="send-hint">
-          {isSending ? "Sending" : isOn && blocked}
+      {hint && (
+        <p className="hint" id="send-hint">
+          {hint}
         </p>
-        {isRunning && (
-          <button type="button" disabled={!isOn || job.isStopping} onClick={() => workspace.stopJob()}>
-            Stop
-          </button>
-        )}
+      )}
+      <div className="send">
+        <ModelPicker
+          state={state}
+          workspace={workspace}
+          running={isRunning ? job : undefined}
+          dock={dock}
+          message={message}
+        />
         <button
           type="button"
           className={proposal ? undefined : "primary"}
-          disabled={blocked !== null || !draft.trim()}
+          disabled={blocked !== null || !hasText}
           onClick={() => workspace.send()}
         >
           Send

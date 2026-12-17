@@ -6,12 +6,34 @@
  * message here can come twice.
  */
 import type { Report } from "../lib/engine";
-import type { JobProposal, JobState, JobStateMessage, JobText } from "../lib/protocol";
+import type { Effort, JobProposal, JobState, JobStateMessage, JobText } from "../lib/protocol";
+
+/** A tool call of the assistant that was answered. */
+export interface Step {
+  callId: string;
+  tool: string;
+  isOk: boolean;
+  /** How many were taken. */
+  pictures: number;
+}
 
 export interface Job {
   id: string;
-  /** What the user asked for. Unknown if the app was restarted since. */
+  /**
+   * The app saw it from its start. Otherwise the app was restarted since, and the message, the model,
+   * the times and some steps are not known.
+   */
+  isWhole: boolean;
+  /** What the user asked for. */
   message?: string;
+  model?: string;
+  effort?: Effort;
+  steps: Step[];
+  /** In ms, by this computer's clock. */
+  startedAt?: number;
+  endedAt?: number;
+  /** The connection was away, so that the next state may have come about some time before. */
+  wasAway: boolean;
   state: JobState;
   text: string;
   reason?: string;
@@ -43,6 +65,8 @@ export interface SessionState {
   /** The kept version that is open. `null` until the project was opened. */
   version: number | null;
   source: string | null;
+  /** What the engine measured of the open version, if it ran here. */
+  report?: Report;
   /** A newer version, from another laptop. Only the user loads it. */
   newer?: Version;
   /** Jobs before the newest one, oldest first. */
@@ -54,7 +78,7 @@ export interface SessionState {
   /** The message is on its way: the server has neither started a job nor refused it. */
   isSending: boolean;
   /** The last message that was sent, until its job shows up. */
-  sent?: string;
+  sent?: { message: string; model: string; effort: Effort };
   /** Why the last step did not work, for the user. */
   notice?: string;
 }
@@ -63,7 +87,9 @@ export interface SessionState {
 export type Sessions = Readonly<Record<string, SessionState>>;
 
 export type SessionEvent =
-  | { type: "message"; message: JobStateMessage | JobText | JobProposal }
+  | { type: "message"; message: JobStateMessage | JobText | JobProposal; at: number }
+  | { type: "stepped"; projectId: string; jobId: string; step: Step }
+  | { type: "measured"; projectId: string; source: string; report: Report }
   /**
    * The newest version was asked for. "opened": to show it. "lookedUp": while another version may be
    * open, so a newer one is only offered.
@@ -71,10 +97,12 @@ export type SessionEvent =
   | { type: "opened" | "lookedUp"; project: { id: string; name: string }; version: Version }
   | { type: "gotLatest"; projectId: string }
   | { type: "typed"; projectId: string; text: string }
-  | { type: "sent"; projectId: string }
+  | { type: "sent"; projectId: string; model: string; effort: Effort }
   /** The server did not take the message that is on its way, or did not answer it. */
   | { type: "refused" | "unanswered"; notice: string }
   | { type: "stopping"; projectId: string }
+  /** The job had ended before. */
+  | { type: "stopRefused" }
   | { type: "disconnected" }
   | { type: "keeping"; projectId: string }
   | { type: "kept"; projectId: string; n: number }
@@ -89,6 +117,10 @@ export const isBusy = ({ job, isSending }: SessionState) => isSending || (!!job 
 
 /** The design on screen: the offered change, or else the open version. */
 export const shownSource = ({ proposal, source }: SessionState) => proposal?.source ?? source;
+
+/** What the offered change can be compared with: the report of the version that it is based on. */
+export const baseReport = ({ proposal, version, report }: SessionState): Report | null =>
+  (proposal?.baseVersion === version && report) || null;
 
 export function failureText(reason: string | undefined): string {
   const text = reason?.trim() || "The job failed";
@@ -106,12 +138,16 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
 
   switch (event.type) {
     case "message": {
-      const { message } = event;
-      if (message.type !== "job.text") return change(message.project_id, (s) => withMessage(s, message));
+      const { message, at } = event;
+      if (message.type !== "job.text") return change(message.project_id, (s) => withMessage(s, message, at));
       // It only names its job. The state of a job always comes before its text.
       const owner = Object.values(sessions).find(({ job }) => job?.id === message.job_id);
       return owner ? change(owner.project.id, (s) => withText(s, message)) : sessions;
     }
+    case "stepped":
+      return change(event.projectId, (s) => withStep(s, event.jobId, event.step));
+    case "measured":
+      return change(event.projectId, (s) => (s.source === event.source ? { ...s, report: event.report } : s));
     case "opened":
     case "lookedUp": {
       const { id, name } = event.project;
@@ -123,7 +159,10 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
     case "typed":
       return change(event.projectId, (s) => ({ ...s, draft: event.text, notice: undefined }));
     case "sent":
-      return change(event.projectId, (s) => ({ ...s, isSending: true, sent: s.draft, notice: undefined }));
+      return change(event.projectId, (s) => {
+        const { model, effort } = event;
+        return { ...s, isSending: true, sent: { message: s.draft, model, effort }, notice: undefined };
+      });
     case "refused":
     case "unanswered":
       return changeAll((s) => {
@@ -132,8 +171,10 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
       });
     case "stopping":
       return change(event.projectId, (s) => withJob(s, { isStopping: true }));
-    case "disconnected": // the wish to stop may not have arrived
+    case "stopRefused":
       return changeAll((s) => withJob(s, { isStopping: false }));
+    case "disconnected": // the wish to stop may not have arrived
+      return changeAll((s) => (s.job && !isFinal(s.job.state) ? withJob(s, { isStopping: false, wasAway: true }) : s));
     case "keeping":
       return change(event.projectId, (s) => withProposal(s, { isKeeping: true }));
     case "notKept":
@@ -167,18 +208,28 @@ const withJob = (session: SessionState, change: Partial<Job>): SessionState =>
 const withProposal = (session: SessionState, change: Partial<Proposal>, notice?: string): SessionState =>
   session.proposal ? { ...session, proposal: { ...session.proposal, ...change }, notice } : session;
 
-function withMessage(session: SessionState, message: JobStateMessage | JobProposal): SessionState {
+function withStep(session: SessionState, jobId: string, step: Step): SessionState {
+  const { job } = session;
+  if (job?.id !== jobId || job.steps.some(({ callId }) => callId === step.callId)) return session;
+  return withJob(session, { steps: [...job.steps, step] });
+}
+
+function withMessage(session: SessionState, message: JobStateMessage | JobProposal, at: number): SessionState {
   if (session.earlier.some(({ id }) => id === message.job_id)) return session;
   if (session.job?.id !== message.job_id) session = withNewJob(session, message.job_id);
   if (isDone(session.job!)) return session;
-  const { state } = session.job!;
+  const { state, isWhole, startedAt, endedAt, wasAway } = session.job!;
 
   if (message.type === "job.state") {
     if (isFinal(state) && !isFinal(message.state)) return session;
     const isEnd = isFinal(message.state);
+    const isStart = message.state === "running" && isWhole && !wasAway && startedAt === undefined;
     return withJob(session, {
       state: message.state,
       reason: message.reason ?? undefined,
+      startedAt: isStart ? at : startedAt,
+      endedAt: isEnd && !isFinal(state) && startedAt !== undefined && !wasAway ? at : endedAt,
+      wasAway: false,
       ...(isEnd && { isStopping: false }),
     });
   }
@@ -193,9 +244,9 @@ function withNewJob(session: SessionState, id: string): SessionState {
   return {
     ...session,
     earlier: job ? [...earlier, job] : earlier,
-    job: { id, message: sent, state: "queued", text: "", isStopping: false },
+    job: { id, isWhole: !!sent, ...sent, state: "queued", text: "", steps: [], isStopping: false, wasAway: false },
     proposal: undefined,
-    draft: draft === sent ? "" : draft,
+    draft: draft === sent?.message ? "" : draft,
     isSending: false,
     sent: undefined,
     notice: undefined,
@@ -217,8 +268,9 @@ function withVersion(session: SessionState, version: Version): SessionState {
   if (wasKept(session, version)) return kept(session, version.n);
   const { n, source } = version;
   if (session.version !== null && n < session.version) return session;
-  const { newer } = session;
-  return { ...session, version: n, source, newer: newer && newer.n > n ? newer : undefined };
+  const newer = session.newer && session.newer.n > n ? session.newer : undefined;
+  const report = source === session.source ? session.report : undefined;
+  return { ...session, version: n, source, report, newer };
 }
 
 /** Offers this version if it is newer than the open one. */
@@ -229,7 +281,8 @@ function withOffer(session: SessionState, version: Version): SessionState {
 
 function kept(session: SessionState, n: number): SessionState {
   if (!session.proposal) return session;
-  const { source } = session.proposal;
+  const { source, report } = session.proposal;
   const settled = withJob({ ...session, proposal: undefined, notice: undefined }, { settled: "kept", keptAs: n });
-  return withVersion(settled, { n, source });
+  const open = withVersion(settled, { n, source });
+  return open.source === source ? { ...open, report } : open;
 }
