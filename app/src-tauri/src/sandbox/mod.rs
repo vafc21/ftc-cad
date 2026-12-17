@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -47,6 +47,7 @@ pub struct WorkerCommand {
     pub job_dir: PathBuf,
 }
 
+#[derive(Clone, Copy)]
 pub struct Limits {
     pub memory_bytes: u64,
     /// For `request` only; starting up has its own limit.
@@ -114,7 +115,9 @@ pub fn spawn(cmd: &WorkerCommand, limits: Limits) -> Result<LockedWorker, Sandbo
     };
     let process = platform::start(cmd, &limits, pipes)?;
 
-    let (line_sender, lines) = sync_channel(1); // bounded: a design can print forever
+    // Bounded, because a design can print forever. Two, because `is_waiting` must see the end of a
+    // worker whose ready line was never read.
+    let (line_sender, lines) = sync_channel(2);
     thread::spawn(move || read_lines(stdout, line_sender));
     let log = WorkerLog::default();
     let (log_sender, log_end) = sync_channel(0);
@@ -135,7 +138,7 @@ pub fn spawn(cmd: &WorkerCommand, limits: Limits) -> Result<LockedWorker, Sandbo
 }
 
 /// The id becomes part of a profile name and of folder names.
-fn is_project_id(id: &str) -> bool {
+pub(crate) fn is_project_id(id: &str) -> bool {
     (1..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
@@ -163,6 +166,12 @@ impl LockedWorker {
         }
         self.ready = true;
         Ok(())
+    }
+
+    /// Whether the worker has loaded and is still there. One that waits for long can be gone,
+    /// after the computer slept for example. Waits until it has loaded.
+    pub fn is_waiting(&mut self) -> bool {
+        self.wait_ready().is_ok() && matches!(self.lines.try_recv(), Err(TryRecvError::Empty))
     }
 
     /// Sends one JSON request and returns the reply line, which is untrusted. When this returns,

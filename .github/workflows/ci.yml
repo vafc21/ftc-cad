@@ -3,15 +3,21 @@ name: CI
 on:
   push:
     branches: ["**"]
-    # The server has its own workflow (server.yml). Windows minutes cost double, so a push that
-    # only touches the server does not start this one. The engine's tests read the server's start
-    # design, so that one file still does. A later pattern wins over an earlier one.
+    # The server and the web part of the app have their own workflows (server.yml, app.yml).
+    # Windows minutes cost double, so a push that only touches those does not start this one. The
+    # engine's tests read the server's start design, so that one file still does. A later pattern
+    # wins over an earlier one.
     paths:
       - "**"
       - "!**/*.md"
       - "!docs/**"
       - "!server/**"
       - "!protocol/**"
+      - "!app/**"
+      - "app/scripts/**"
+      - "app/src-tauri/**"
+      - "!.github/workflows/app.yml"
+      - "!.github/workflows/server.yml"
       - "server/src/ftccad_server/start_design.py.txt"
 
 permissions:
@@ -40,8 +46,8 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: pytest
 
-  # The tests in src/sandbox/dev.rs run designs with the engine from engine/.venv, which they
-  # find by that path. They set the unlock switch themselves.
+  # The tests run designs with the engine from engine/.venv, which they find by that path. They
+  # set the unlock switch themselves.
   app-unix:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -55,6 +61,11 @@ jobs:
           cache: pip
           cache-dependency-path: engine/pyproject.toml
       - run: python -m venv engine/.venv && engine/.venv/bin/pip install -e engine
+      - name: What Tauri needs on Linux # https://v2.tauri.app/start/prerequisites/#linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: actions/cache@v6
         with:
           path: |
@@ -67,7 +78,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:

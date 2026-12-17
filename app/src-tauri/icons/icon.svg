@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- A plate with two holes, seen from the front right above, on layout blue. -->
+  <rect x="32" y="32" width="960" height="960" rx="200" fill="#1f4e9e"/>
+  <g stroke="#10294f" stroke-width="20" stroke-linejoin="round">
+    <path fill="#8f9ba8" d="M148 478 L148 594 L498 796 L498 680 Z"/>
+    <path fill="#b3bdc8" d="M498 680 L498 796 L876 578 L876 462 Z"/>
+    <path fill="#edf1f5" d="M148 478 L526 260 L876 462 L498 680 Z"/>
+  </g>
+  <g fill="#1f4e9e" stroke="#10294f" stroke-width="20">
+    <ellipse cx="404" cy="418" rx="78" ry="45"/>
+    <ellipse cx="620" cy="522" rx="78" ry="45"/>
+  </g>
+</svg>
