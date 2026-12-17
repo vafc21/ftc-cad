@@ -815,21 +815,33 @@ input:disabled {
   }
 }
 
+/* Rows such as "Claude, this week ▬ 62% left", with "until Mon 9:00" under the amount. */
 .plans {
   display: grid;
-  gap: 2px;
+  grid-template-columns: fit-content(130px) 40px minmax(0, 1fr);
+  gap: 2px 8px;
   padding-top: 8px;
   border-top: 1px solid var(--rule);
 }
 
+.plans > * {
+  grid-column: 1 / -1;
+}
+
 .plans .usage {
   display: grid;
-  grid-template-columns: 46px 40px 66px minmax(0, 1fr);
+  grid-template-columns: subgrid;
+  gap: 0 8px;
 }
 
 .plans .usage .name {
   overflow: hidden;
+  white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.plans .usage .rest {
+  grid-column: 3;
 }
 
 .plans .usage .wide {

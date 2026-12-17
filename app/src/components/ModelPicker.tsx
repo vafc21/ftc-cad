@@ -115,7 +115,6 @@ export function ModelPicker({ state, workspace, running, dock, message }: Props)
                 </label>
               ))}
             </fieldset>
-            {effort === "max" && <p>Best can take hours.</p>}
             <Models models={models} model={model} effort={effort} workspace={workspace} onPick={pick} />
             {usage && usage.plans.length > 0 && <Plans usage={usage} models={models} />}
           </>
@@ -205,7 +204,7 @@ function Plans({ usage, models }: { usage: Usage; models: Model[] }) {
           <span className="name">{row.label}</span>
           <UsageBar left={row.left} />
           {row.amount !== null && <b>{row.amount}</b>}
-          <span className={row.amount === null ? "wide" : undefined}>{row.rest}</span>
+          {row.rest && <span className={row.amount === null ? "wide" : "rest"}>{row.rest}</span>}
         </p>
       ))}
       <p className="small">

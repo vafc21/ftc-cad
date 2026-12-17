@@ -90,7 +90,7 @@ test("the list shows ranks and scores for the speed, and asks for the usage when
   await rerender(<Dock effort="max" />);
   await expect.element(list).toBeVisible(); // it stays open
   expect(rows()[1]).toEqual(["1", "Claude Fable 5.2", "0.835"]);
-  await expect.element(list.getByText("Best can take hours.")).toBeVisible();
+  expect(list.getByText("Best can take hours.").query()).toBeNull(); // it is at the message, see AssistantPanel
   await rerender(<Dock effort="medium" />);
   await expect.element(list.getByText("There are no scores for Quick.")).toBeVisible();
   expect(rows()[0]).toEqual(["Claude Fable 5.2"]);
@@ -150,7 +150,7 @@ test("while a job runs, another choice is for the next one", async () => {
 test("the list says what is left on all plans", async () => {
   await render(<Dock />);
   await open();
-  for (const text of ["Left on your plans this week", "62% left", "41% left", "88% left"]) {
+  for (const text of ["Left on your plans", "Claude, this week", "62% left", "41% left", "88% left"]) {
     await expect.element(list.getByText(text)).toBeVisible();
   }
   const note = "Anything else you do on these plans counts too. Checked 4 min ago.";

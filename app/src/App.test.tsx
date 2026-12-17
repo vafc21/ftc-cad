@@ -336,7 +336,7 @@ test.for(["light", "dark"] as const)("all texts can be read in the %s theme", as
   await expect.element(page.getByText("Failed.", { exact: true })).toBeVisible();
   check(15);
   await page.getByRole("button", { name: /Model and speed/ }).click();
-  await expect.element(page.getByText("Left on your plans this week")).toBeVisible();
+  await expect.element(page.getByText("Left on your plans")).toBeVisible();
   check(40);
 });
 

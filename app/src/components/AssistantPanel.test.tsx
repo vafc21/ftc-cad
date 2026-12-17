@@ -239,6 +239,17 @@ test("without a model nothing can be sent, and it says so once there is a messag
   expect(server.receivedOf("job.start")).toMatchObject([{ model: "gpt-6.2-sol", effort: "high", message: "hello" }]);
 });
 
+test("Best warns that it can take hours, also when it was picked before", async () => {
+  settings = { ...settings, effort: "max" };
+  await opened();
+  const note = page.getByText("Best can take hours.");
+  await expect.element(note).toBeVisible();
+  expect(document.querySelector(".models:popover-open")).toBeNull(); // without opening the list
+  await page.getByRole("button", { name: /Model and speed/ }).click();
+  await page.getByText("Normal", { exact: true }).click();
+  await expect.element(note).not.toBeInTheDocument();
+});
+
 test("another model can be picked for the next message while a job runs", async () => {
   await opened();
   await send("make a plate");

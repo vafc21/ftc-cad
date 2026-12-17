@@ -118,6 +118,7 @@ function Dock({ session, state, workspace, view }: DockProps) {
           {hint}
         </p>
       )}
+      {state.effort === "max" && <p className="hint quiet">Best can take hours.</p>}
       <div className="send">
         <ModelPicker
           state={state}
