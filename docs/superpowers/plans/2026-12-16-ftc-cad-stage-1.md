@@ -35,6 +35,7 @@
 
 Throwaway scripts, Claude Code 2.1.346 with Haiku 5.5 and Codex 0.164.0 with GPT-6 Luna:
 - Both CLIs read, wrote and got a picture back through one local MCP server, each identified by its own bearer token. Both survived a 75-second tool call. Both continue a conversation.
+- Longer waits, tested later the same day: Claude got its answer after 591 silent seconds with the limits in Task 7 raised, Codex after 400. The full 30 minutes is still to be proven (Task 11).
 - With the flags in Task 7, Claude sees exactly our tools. Codex sees ours plus `apply_patch` (blocked by the read-only sandbox), a clock and three empty resource tools.
 - **Without the `--disable` list, Codex saw 312 tools, including Vlad's ChatGPT account apps.** Disabling `code_mode_host` breaks all tool use, so leave it on.
 - Claude reports a bad model as `"subtype":"success"` with `"is_error":true`. Always check `is_error`.
@@ -338,7 +339,7 @@ Claude command, exactly:
 claude -p --model M --effort E [--resume SID] --output-format stream-json --verbose --include-partial-messages
   --restricted --tools "" --strict-mcp-config --mcp-config /etc/ftccad/claude-mcp.json --allowedTools mcp__cad --permission-prompts none
 ```
-`claude-mcp.json` is `{"mcpServers":{"cad":{"type":"http","url":"http://127.0.0.1:8788/mcp","headers":{"Authorization":"Bearer ${CAD_JOB_TOKEN}"}}}}`. Set `MCP_TOOL_TIMEOUT=2000000`.
+`claude-mcp.json` is `{"mcpServers":{"cad":{"type":"http","url":"http://127.0.0.1:8788/mcp","headers":{"Authorization":"Bearer ${CAD_JOB_TOKEN}"},"timeout":2000000}}}`. Set `MCP_TOOL_TIMEOUT=2000000` and `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=2000000`. Without the last two limits raised, Claude gives up after 300 silent seconds (tested 2026-12-16).
 
 Codex command: `codex exec -s read-only OPTS -`, or `codex exec resume SID OPTS -c sandbox_mode=read-only -`, where OPTS is:
 ```
@@ -446,30 +447,32 @@ WebSocket and HTTP go through the Tauri plugins, so the key never sits in web st
 
 **Files:** Create `deploy/jetson/{install.sh,run-cli,stop-cli,ftccad.sudoers,ftccad-server.service,README.md}`. Create `server/src/ftccad_server/launch.py`. Modify `admin.py` (add `doctor`; `serve` uses the real launcher). Test: `server/tests/test_doctor.py`.
 
-**Interfaces — Produces:** `ftccad-server doctor` (exit 0 only if every check passes) and `def sudo_launcher() -> Launcher` in `launch.py`, which runs `sudo -u ftccad-<cli> --preserve-env=CAD_JOB_TOKEN,MCP_TOOL_TIMEOUT /opt/ftccad/bin/run-cli <job_id> <cli> ...`.
+**Interfaces — Produces:** `ftccad-server doctor` (exit 0 only if every check passes) and `def sudo_launcher() -> Launcher` in `launch.py`, which runs `sudo -u ftccad-<cli> --preserve-env=CAD_JOB_TOKEN,MCP_TOOL_TIMEOUT,CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT /opt/ftccad/bin/run-cli <job_id> <cli> ...`.
 
 Three Linux users with no login password: `ftccad` (server), `ftccad-claude`, `ftccad-codex`. Each CLI starts in an empty folder it cannot write to. The sudoers file allows `ftccad` to run only `run-cli` and `stop-cli` as those two users. `run-cli` records its process id in `/run/ftccad/<job_id>.pid`, then `exec`s the CLI; `stop-cli` ends that process group. The service starts after Tailscale and binds to `tailscale ip -4`.
 
 - [ ] **Step 1: Write failing doctor tests** with stubbed commands: Codex older than 0.177.1 fails; any feature that `codex features list` shows as `true` and that is in neither our disable list nor a written allow-list fails with its name (this catches new features after an update); public host `0.0.0.0` fails; not logged in fails with the exact login command to run.
-- [ ] **Step 2: Implement `doctor`, the launcher and the deploy files.** `doctor --live` also sends one small request per CLI on its smallest model, checking that: our tools work, a 90-second tool call survives, and a request to run a command or read the CLI's own login file gets nothing.
+- [ ] **Step 2: Implement `doctor`, the launcher and the deploy files.** `doctor --live` also sends one small request per CLI on its smallest model, checking that: our tools work, a 6-minute tool call survives, and a request to run a command or read the CLI's own login file gets nothing.
 - [ ] **Step 3: Run the tests.** Expected: PASS. **Commit** `feat(deploy): Jetson install and health check`.
 - [ ] **Step 4: With Vlad's OK, copy to the Jetson and run `install.sh`.** Show Vlad what it will change first.
 - [ ] **Step 5: Vlad does the two logins:** `sudo -u ftccad-claude -i claude` and `sudo -u ftccad-codex -i codex login --device-auth`.
 - [ ] **Step 6: Run `ftccad-server doctor --live` on the Jetson.** Expected: all checks pass.
 - [ ] **Step 7: Run two jobs at once and record peak memory with `systemd-cgtop`.** If less than 1 GB stays free, set `max_jobs` to 1. Write the number in `deploy/jetson/README.md`.
-- [ ] **Step 8: Reboot the Jetson.** Expected: `GET /health` answers from a laptop without anyone logging in.
+- [ ] **Step 8: Make one 30-minute tool call with each CLI.** Expected: both still get the answer. If not, the server must send MCP progress messages while it waits.
+- [ ] **Step 9: Reboot the Jetson.** Expected: `GET /health` answers from a laptop without anyone logging in.
 
 ### Task 12: Windows installer and the real test
 
 **Files:** Modify `app/src-tauri/tauri.conf.json`, `.github/workflows/ci.yml`. Create `docs/stage-1-results.md`.
 
 - [ ] **Step 1: Add an installer build** (NSIS, per-user, no admin rights) to the Windows CI job, uploading the `.exe`. It is unsigned, so Windows will warn once; say so in the README. When a tag `vX.Y.Z` is pushed, the workflow runs all tests, builds the installer, and creates a GitHub Release for that tag with the `.exe` and its SHA-256 attached. It fails if the tag does not match `version` in `tauri.conf.json`, or if any test fails. Only this release job gets `contents: write`. A published tag is never moved or reused; a fix gets a new version.
-- [ ] **Step 2: Push tag `v0.1.0`, download the installer from its GitHub Release onto Vlad's Windows PC**, install it, add the laptop key, and connect.
-- [ ] **Step 3: Run the spec's test with Claude, then with Codex:** "Make a 60 x 40 x 6 mm plate with two 5 mm holes 40 mm apart". Export STEP each time and measure it with the engine. Expected both times: 60 x 40 x 6, two 5.0 mm holes, 40.0 mm apart.
-- [ ] **Step 4: Run the 8 lockdown tests on that PC.** Expected: PASS.
-- [ ] **Step 5: Turn Wi-Fi off for a minute during a job.** Expected: "waiting for laptop", then it finishes.
-- [ ] **Step 6: Turn the Jetson off.** Expected: the open model still turns and exports.
-- [ ] **Step 7: Record results, timings and anything that failed** in `docs/stage-1-results.md` and commit `docs: stage 1 results`.
+- [ ] **Step 2: Pin every engine dependency with hashes** in `engine/requirements-windows.lock`, and make `bundle-engine.ps1` install from it, so a release can be rebuilt with the same parts.
+- [ ] **Step 3: Push tag `v0.1.0`, download the installer from its GitHub Release onto Vlad's Windows PC**, install it, add the laptop key, and connect.
+- [ ] **Step 4: Run the spec's test with Claude, then with Codex:** "Make a 60 x 40 x 6 mm plate with two 5 mm holes 40 mm apart". Export STEP each time and measure it with the engine. Expected both times: 60 x 40 x 6, two 5.0 mm holes, 40.0 mm apart.
+- [ ] **Step 5: Run the 8 lockdown tests on that PC.** Expected: PASS.
+- [ ] **Step 6: Turn Wi-Fi off for a minute during a job.** Expected: "waiting for laptop", then it finishes.
+- [ ] **Step 7: Turn the Jetson off.** Expected: the open model still turns and exports.
+- [ ] **Step 8: Record results, timings and anything that failed** in `docs/stage-1-results.md` and commit `docs: stage 1 results`.
 
 ---
 
