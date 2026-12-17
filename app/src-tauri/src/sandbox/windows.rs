@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_NOT_SUPPORTED, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HLOCAL,
-    INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ACCESS_MODE, ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
@@ -26,12 +26,11 @@ use windows::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
 };
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_FLAGS, ACL, CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
-    DeleteAce, EqualSid, FreeSid, GENERIC_MAPPING, GetAce, INHERIT_ONLY,
+    ACCESS_ALLOWED_ACE, ACE_FLAGS, ACL, CopySid, DACL_SECURITY_INFORMATION, DeleteAce,
+    DeriveCapabilitySidsFromName, EqualSid, FreeSid, GENERIC_MAPPING, GetAce, INHERIT_ONLY,
     InitializeSecurityDescriptor, MapGenericMask, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetFileSecurityW, SetSecurityDescriptorDacl,
-    WinBuiltinAnyPackageSid,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
@@ -52,15 +51,16 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::SystemServices::{
-    ACCESS_ALLOWED_ACE_TYPE, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, SECURITY_DESCRIPTOR_REVISION,
+    ACCESS_ALLOWED_ACE_TYPE, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, SE_GROUP_ENABLED,
+    SECURITY_DESCRIPTOR_REVISION,
 };
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{Error, HSTRING, Owned, PCWSTR, PWSTR, Result};
 
@@ -71,6 +71,8 @@ const READ_AND_RUN: u32 = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
 /// This points them back to the job folder, and then starts the worker as `-m` would.
 const RUN_WORKER: &str = "import os, runpy; os.environ.update(TEMP=os.getcwd(), TMP=os.getcwd()); \
     runpy.run_module('ftccad_engine.worker', run_name='__main__')";
+/// Leaves the worker out of "ALL APPLICATION PACKAGES". Not in the `windows` crate.
+const PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
 /// Everything except changing who has access. With that, a design could lock the user out.
 const FULL: u32 = FILE_ALL_ACCESS.0 & !(WRITE_DAC.0 | WRITE_OWNER.0);
 
@@ -159,14 +161,46 @@ impl Sid {
         Ok(copy)
     }
 
-    /// "ALL APPLICATION PACKAGES".
-    fn all_app_packages() -> Result<Sid> {
-        let mut sid = Sid(Default::default());
-        let buffer = Some(PSID(sid.0.as_mut_ptr().cast()));
-        let mut size = SECURITY_MAX_SID_SIZE;
-        // SAFETY: the buffer has the largest size that a SID can have.
-        unsafe { CreateWellKnownSid(WinBuiltinAnyPackageSid, None, buffer, &mut size)? };
-        Ok(sid)
+    /// "ALL APPLICATION PACKAGES", which the worker opts out of, and "ALL RESTRICTED
+    /// APPLICATION PACKAGES", which it is left with.
+    fn app_packages() -> [Sid; 2] {
+        // In memory: revision 1, two parts, authority 15, and then the parts (2 and 1 or 2).
+        [1, 2].map(|group| {
+            let mut sid = Sid(Default::default());
+            sid.0[..4].copy_from_slice(&[0x0000_0201, 0x0F00_0000, 2, group]);
+            sid
+        })
+    }
+
+    /// A named right that an app package can be given.
+    fn capability(name: &str) -> Result<Sid> {
+        let (mut groups, mut sids) = (ptr::null_mut(), ptr::null_mut());
+        let (mut group_count, mut count) = (0, 0);
+        let mut copy = Sid(Default::default());
+        // SAFETY: Windows allocates two lists of SIDs. Each SID and each list is freed once,
+        // and the first capability is copied before that.
+        unsafe {
+            DeriveCapabilitySidsFromName(
+                &HSTRING::from(name),
+                &mut groups,
+                &mut group_count,
+                &mut sids,
+                &mut count,
+            )?;
+            let copied = CopySid(
+                SECURITY_MAX_SID_SIZE,
+                PSID(copy.0.as_mut_ptr().cast()),
+                *sids,
+            );
+            for (list, count) in [(groups, group_count), (sids, count)] {
+                for index in 0..count as usize {
+                    LocalFree(Some(HLOCAL((*list.add(index)).0)));
+                }
+                LocalFree(Some(HLOCAL(list.cast())));
+            }
+            copied?;
+        }
+        Ok(copy)
     }
 
     /// For Windows functions that only read it. Valid for as long as `self`.
@@ -226,34 +260,48 @@ fn remove_access(path: &Path, sid: &Sid) -> Result<()> {
 /// nothing about the files that are there.
 fn share_engine(folder: &Path) -> Result<()> {
     let name = HSTRING::from(folder);
-    let all_packages = Sid::all_app_packages()?;
-    let entries = AccessList::of(&name)?.entries(&all_packages, READ_AND_RUN)?;
-    if entries.contains(&NO_INHERITANCE) && entries.iter().any(reaches_contents) {
+    let groups = Sid::app_packages();
+    let list = AccessList::of(&name)?;
+    let mut finished = true;
+    for group in &groups {
+        let entries = list.entries(group, READ_AND_RUN)?;
+        finished &= entries.contains(&NO_INHERITANCE) && entries.iter().any(reaches_contents);
+    }
+    if finished {
         return Ok(());
     }
-    share_contents(folder, &all_packages)?;
+    share_contents(folder, &groups)?;
     let new_files = SUB_CONTAINERS_AND_OBJECTS_INHERIT | INHERIT_ONLY;
-    AccessList::of(&name)?
-        .with(&all_packages, READ_AND_RUN, SET_ACCESS, new_files)?
-        .with(&all_packages, READ_AND_RUN, GRANT_ACCESS, NO_INHERITANCE)?
-        .set_on(&name)
+    let mut list = list;
+    for group in &groups {
+        list = list
+            .with(group, READ_AND_RUN, SET_ACCESS, new_files)?
+            .with(group, READ_AND_RUN, GRANT_ACCESS, NO_INHERITANCE)?;
+    }
+    list.set_on(&name)
 }
 
 /// Looks at every file. Windows can pass a folder's entry on to the contents by itself, but that
 /// left them closed when the folder already had an entry, so it would not repair anything.
-fn share_contents(folder: &Path, sid: &Sid) -> Result<()> {
+fn share_contents(folder: &Path, groups: &[Sid]) -> Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let mut flags = NO_INHERITANCE;
         if entry.file_type()?.is_dir() {
-            share_contents(&entry.path(), sid)?;
+            share_contents(&entry.path(), groups)?;
             flags = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
         }
         let name = HSTRING::from(entry.path().as_path());
-        let list = AccessList::of(&name)?;
-        if !list.entries(sid, READ_AND_RUN)?.iter().any(is_for_itself) {
-            list.with(sid, READ_AND_RUN, GRANT_ACCESS, flags)?
-                .set_on(&name)?;
+        let mut list = AccessList::of(&name)?;
+        let mut changed = false;
+        for group in groups {
+            if !list.entries(group, READ_AND_RUN)?.iter().any(is_for_itself) {
+                list = list.with(group, READ_AND_RUN, GRANT_ACCESS, flags)?;
+                changed = true;
+            }
+        }
+        if changed {
+            list.set_on(&name)?;
         }
     }
     Ok(())
@@ -474,17 +522,41 @@ fn start_process(
     job: &OwnedHandle,
     pipes: &WorkerPipes,
 ) -> Result<OwnedHandle> {
+    // TEMPORARY switches for tests/probe.rs
+    let switch = |name: &str| std::env::var(name).unwrap_or_default();
+    let lpac = !switch("FTC_PROBE_LPAC").is_empty();
+    let rights = switch("FTC_PROBE_CAPS")
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(Sid::capability)
+        .collect::<Result<Vec<_>>>()?;
+    let mut rights: Vec<_> = rights
+        .iter()
+        .map(|right| SID_AND_ATTRIBUTES {
+            Sid: right.pointer(),
+            Attributes: SE_GROUP_ENABLED as u32,
+        })
+        .collect();
     let capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: profile.pointer(),
+        Capabilities: rights.as_mut_ptr(),
+        CapabilityCount: rights.len() as u32,
         ..Default::default()
     };
+    let opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let jobs = [handle(job)];
     let inherited = [
         handle(&pipes.stdin),
         handle(&pipes.stdout),
         handle(&pipes.stderr),
     ];
-    let mut attributes = Attributes::new(3)?;
+    let mut attributes = Attributes::new(4)?;
+    if lpac {
+        attributes.set(
+            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+            &opt_out,
+        )?;
+    }
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?; // in the job before any code runs
     attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?; // nothing else is inherited
@@ -503,7 +575,8 @@ fn start_process(
     let mut command_line = OsString::from("\"");
     command_line.push(python);
     command_line.push("\" -I -B -c \"");
-    command_line.push(RUN_WORKER);
+    let code = switch("FTC_PROBE_CODE");
+    command_line.push(if code.is_empty() { RUN_WORKER } else { &code });
     command_line.push("\"");
     let mut command_line: Vec<u16> = command_line.encode_wide().chain([0]).collect();
     let environment = environment(job_dir)?;
@@ -715,7 +788,6 @@ mod tests {
     fn repeated_starts_do_not_grow_the_access_lists() {
         let folder = tempfile::TempDir::new().unwrap();
         let profile = Sid::of_project("test-access-lists").unwrap();
-        let all_packages = Sid::all_app_packages().unwrap();
         let start = || {
             open_job_dir(folder.path(), &profile).unwrap();
             share_engine(folder.path()).unwrap();
@@ -723,7 +795,9 @@ mod tests {
         };
         let after_first = start();
         assert_eq!(entries(folder.path(), &profile, FULL).len(), 1);
-        assert_eq!(entries(folder.path(), &all_packages, READ_AND_RUN).len(), 2);
+        for group in &Sid::app_packages() {
+            assert_eq!(entries(folder.path(), group, READ_AND_RUN).len(), 2);
+        }
         assert_eq!((start(), start()), (after_first, after_first));
         // SAFETY: plain call with a valid string.
         unsafe { DeleteAppContainerProfile(&HSTRING::from("FtcCad.test-access-lists")).unwrap() };
@@ -731,12 +805,14 @@ mod tests {
 
     #[test]
     fn a_half_set_engine_folder_is_repaired() {
-        let all_packages = Sid::all_app_packages().unwrap();
+        let groups = Sid::app_packages();
         let is_open = |path: &Path| {
-            let entries = entries(path, &all_packages, READ_AND_RUN);
-            entries.iter().any(is_for_itself)
+            groups.iter().all(|group| {
+                let entries = entries(path, group, READ_AND_RUN);
+                entries.iter().any(is_for_itself)
+            })
         };
-        // One folder has an entry that its contents should have too, but do not.
+        // One folder has entries that its contents should have too, but do not.
         for half_set in ["", "Lib"] {
             let folder = tempfile::TempDir::new().unwrap();
             let (inside, file) = (folder.path().join("Lib"), folder.path().join(r"Lib\os.py"));
@@ -744,9 +820,11 @@ mod tests {
             fs::write(&file, "").unwrap();
             let name = HSTRING::from(folder.path().join(half_set).as_path());
             let both = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-            let list = AccessList::of(&name).unwrap();
-            let list = list.with(&all_packages, READ_AND_RUN, GRANT_ACCESS, both);
-            list.unwrap().set_on(&name).unwrap();
+            for group in &groups {
+                let list = AccessList::of(&name).unwrap();
+                let list = list.with(group, READ_AND_RUN, GRANT_ACCESS, both);
+                list.unwrap().set_on(&name).unwrap();
+            }
             assert!(is_open(&folder.path().join(half_set)) && !is_open(&file));
 
             share_engine(folder.path()).unwrap();

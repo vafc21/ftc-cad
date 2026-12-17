@@ -64,4 +64,12 @@ jobs:
       - name: App and lock-down tests
         if: ${{ !cancelled() }}
         working-directory: app/src-tauri
-        run: cargo test --locked --no-fail-fast -- --test-threads=1 --show-output
+        run: cargo test --locked --no-fail-fast -- --include-ignored --test-threads=1 --show-output
+      - name: TEMPORARY lock-down tests in the stricter AppContainer
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        working-directory: app/src-tauri
+        env:
+          FTC_PROBE_LPAC: "1"
+          FTC_PROBE_CAPS: registryRead,lpacCom,lpacCryptoServices,lpacInstrumentation
+        run: cargo test --locked --test lockdown -- --include-ignored --test-threads=1 --show-output

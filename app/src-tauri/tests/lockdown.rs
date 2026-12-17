@@ -326,6 +326,136 @@ fn folders_in(folder: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// A virtual disk with an NTFS, a FAT32 and an exFAT drive, taken away when this is dropped.
+struct MemoryStick {
+    file: PathBuf,
+    drives: Vec<PathBuf>,
+    _folder: TempDir,
+}
+
+impl MemoryStick {
+    fn attach() -> MemoryStick {
+        let folder = TempDir::new().unwrap();
+        let file = folder.path().join("stick.vhd");
+        let mut commands = format!(
+            "create vdisk file=\"{}\" maximum=300\nattach vdisk\n",
+            file.display()
+        );
+        let free = ('F'..='Z').filter(|letter| !Path::new(&format!(r"{letter}:\")).exists());
+        let mut drives = Vec::new();
+        for (letter, system) in free.zip(["ntfs", "fat32", "exfat"]) {
+            commands += &format!(
+                "create partition primary size=90\nformat fs={system} quick\nassign letter={letter}\n"
+            );
+            drives.push(format!(r"{letter}:\").into());
+        }
+        let stick = MemoryStick {
+            file,
+            drives,
+            _folder: folder,
+        };
+        assert!(
+            stick.diskpart(&commands),
+            "diskpart needs administrator rights"
+        );
+        stick
+    }
+
+    fn diskpart(&self, commands: &str) -> bool {
+        let script = self.file.with_extension("txt");
+        fs::write(&script, commands).unwrap();
+        let output = Command::new("diskpart")
+            .arg("/s")
+            .arg(&script)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+        }
+        output.status.success()
+    }
+}
+
+impl Drop for MemoryStick {
+    fn drop(&mut self) {
+        self.diskpart(&format!(
+            "select vdisk file=\"{}\"\ndetach vdisk\n",
+            self.file.display()
+        ));
+    }
+}
+
+/// Most memory sticks use FAT32 or exFAT, which cannot store who may use a file.
+#[test]
+#[ignore = "needs administrator rights, to attach a virtual disk"]
+fn memory_sticks_are_closed() {
+    let stick = MemoryStick::attach();
+    let project = Project::new("stick");
+    for drive in &stick.drives {
+        println!("drive {drive:?}");
+        let (file, new_file) = (drive.join("private.txt"), drive.join("new.txt"));
+        fs::write(&file, "private").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "private");
+        assert!(fs::read_dir(drive).unwrap().count() > 0);
+        assert_denied(&project.blocked("import os", &format!("os.listdir({})", py(drive))));
+        assert_denied(&project.blocked("pass", &format!(r#"open({}, "a").write("x")"#, py(&file))));
+        assert_denied(&project.blocked(
+            "pass",
+            &format!(r#"open({}, "w").write("x")"#, py(&new_file)),
+        ));
+        assert_denied(&project.blocked("import os", &format!("os.remove({})", py(&file))));
+        assert_denied(&project.blocked("pass", &format!("open({}).read()", py(&file))));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "private");
+        assert!(!new_file.exists());
+    }
+}
+
+/// A value among the user's saved environment variables, where API keys are often kept.
+struct SavedSecret;
+
+impl SavedSecret {
+    const NAME: &str = "FTCCAD_LOCKDOWN_TEST";
+
+    fn reg(arguments: &[&str]) {
+        let output = Command::new("reg").args(arguments).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn save() -> SavedSecret {
+        Self::reg(&[
+            "add",
+            r"HKCU\Environment",
+            "/v",
+            Self::NAME,
+            "/d",
+            "private",
+            "/f",
+        ]);
+        SavedSecret
+    }
+}
+
+impl Drop for SavedSecret {
+    fn drop(&mut self) {
+        Self::reg(&["delete", r"HKCU\Environment", "/v", Self::NAME, "/f"]);
+    }
+}
+
+#[test]
+fn saved_secrets_are_unreadable() {
+    let _secret = SavedSecret::save();
+    let project = Project::new("secrets");
+    let read = format!(
+        "value = winreg.QueryValueEx(winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment'), '{}')",
+        SavedSecret::NAME
+    );
+    assert!(unlocked("import winreg", &format!("{read}; print(value)")).contains("private"));
+    assert_denied(&project.blocked("import winreg", &read));
+    let list = "winreg.EnumKey(winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Software'), 0)";
+    unlocked("import winreg", list);
+    assert_denied(&project.blocked("import winreg", list));
+}
+
 #[test]
 fn cannot_start_programs() {
     let output = Command::new("cmd")
