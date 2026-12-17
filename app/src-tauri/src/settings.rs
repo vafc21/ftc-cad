@@ -95,7 +95,7 @@ impl Settings {
         Loaded {
             url: server,
             key,
-            keeps_key: KeyStore::SURVIVES_A_RESTART,
+            keeps_key: self.keys.survives_a_restart(),
             key_problem,
             choices,
         }
@@ -270,64 +270,63 @@ fn is_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The Windows Credential Manager.
-#[cfg(windows)]
+/// The Windows Credential Manager. Where the app is only worked on, the key is not kept, and the
+/// computer's own key store is left alone. Tests keep it in memory too, except the one that tests the
+/// Credential Manager itself.
 pub struct KeyStore {
-    service: &'static str,
-}
-
-#[cfg(windows)]
-impl KeyStore {
-    const SURVIVES_A_RESTART: bool = true;
-
-    pub fn new(service: &'static str) -> KeyStore {
-        KeyStore { service }
-    }
-
-    fn entry(&self) -> keyring::Result<keyring::Entry> {
-        keyring::Entry::new(self.service, "server key")
-    }
-
-    /// The errors of `keyring` are not passed on, because one kind holds what was read.
-    fn read(&self) -> Result<Option<String>, &'static str> {
-        match self.entry().and_then(|entry| entry.get_password()) {
-            Ok(key) if is_key(&key) => Ok(Some(key)),
-            Ok(_) | Err(keyring::Error::BadEncoding(_)) => Err(DAMAGED_KEY),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(REFUSED_KEY),
-        }
-    }
-
-    fn save(&self, key: &str) -> Result<(), &'static str> {
-        self.entry()
-            .and_then(|entry| entry.set_password(key))
-            .map_err(|_| "Windows could not save the key. Try again.")
-    }
-}
-
-/// Where the app is only worked on, the key is not kept, and the computer's own key store is left
-/// alone.
-#[cfg(not(windows))]
-pub struct KeyStore {
-    key: Mutex<Option<String>>,
+    /// The Credential Manager's name for the key. `None`: in memory only.
+    #[cfg(windows)]
+    service: Option<&'static str>,
+    memory: Mutex<Option<String>>,
     #[cfg(test)]
     fails: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(not(windows))]
 impl KeyStore {
-    const SURVIVES_A_RESTART: bool = false;
-
-    pub fn new(_service: &'static str) -> KeyStore {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    pub fn new(service: &'static str) -> KeyStore {
         KeyStore {
-            key: Mutex::default(),
+            #[cfg(windows)]
+            service: Some(service),
+            ..KeyStore::in_memory()
+        }
+    }
+
+    pub fn in_memory() -> KeyStore {
+        KeyStore {
+            #[cfg(windows)]
+            service: None,
+            memory: Mutex::default(),
             #[cfg(test)]
             fails: Default::default(),
         }
     }
 
+    fn survives_a_restart(&self) -> bool {
+        #[cfg(windows)]
+        return self.service.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
+    #[cfg(windows)]
+    fn entry(&self) -> Option<keyring::Result<keyring::Entry>> {
+        self.service
+            .map(|service| keyring::Entry::new(service, "server key"))
+    }
+
+    /// The errors of `keyring` are not passed on, because one kind holds what was read.
     fn read(&self) -> Result<Option<String>, &'static str> {
-        Ok(lock(&self.key).clone())
+        #[cfg(windows)]
+        if let Some(entry) = self.entry() {
+            return match entry.and_then(|entry| entry.get_password()) {
+                Ok(key) if is_key(&key) => Ok(Some(key)),
+                Ok(_) | Err(keyring::Error::BadEncoding(_)) => Err(DAMAGED_KEY),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(_) => Err(REFUSED_KEY),
+            };
+        }
+        Ok(lock(&self.memory).clone())
     }
 
     fn save(&self, key: &str) -> Result<(), &'static str> {
@@ -335,7 +334,13 @@ impl KeyStore {
         if self.fails.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("The key could not be saved.");
         }
-        *lock(&self.key) = Some(key.into());
+        #[cfg(windows)]
+        if let Some(entry) = self.entry() {
+            return entry
+                .and_then(|entry| entry.set_password(key))
+                .map_err(|_| "Windows could not save the key. Try again.");
+        }
+        *lock(&self.memory) = Some(key.into());
         Ok(())
     }
 
@@ -397,7 +402,7 @@ mod tests {
 
     fn settings(folder: &TempDir) -> Settings {
         let file = folder.path().join("config").join("settings.json");
-        Settings::new(file, KeyStore::new("FTC CAD test: settings"))
+        Settings::new(file, KeyStore::in_memory())
     }
 
     #[test]
@@ -596,7 +601,6 @@ mod tests {
         assert_eq!(settings.load().choices, Choices::default());
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn a_key_that_cant_be_stored_leaves_the_address_as_it_was() {
         let folder = TempDir::new().unwrap();
@@ -617,6 +621,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn the_key_stays_in_memory() {
+        assert!(!KeyStore::new("FTC CAD test: memory").survives_a_restart());
         let folder = TempDir::new().unwrap();
         let first = settings(&folder);
         assert!(!first.load().keeps_key);
@@ -644,7 +649,11 @@ mod tests {
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = KeyStore::new(NAME).entry().unwrap().delete_credential();
+                let _ = KeyStore::new(NAME)
+                    .entry()
+                    .unwrap()
+                    .unwrap()
+                    .delete_credential();
             }
         }
         let _cleanup = Cleanup;
@@ -664,6 +673,7 @@ mod tests {
 
         KeyStore::new(NAME)
             .entry()
+            .unwrap()
             .unwrap()
             .delete_credential()
             .unwrap();
