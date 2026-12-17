@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import json
+import logging
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from importlib import resources
@@ -15,7 +17,7 @@ from mcp.types import ImageContent, TextContent
 
 from ftccad_server.hub import Hub
 from ftccad_server.protocol import Picture, Report, ToolCall, ToolError, ToolResult
-from ftccad_server.tools import JobContext, ToolServer
+from ftccad_server.tools import JobContext, ToolServer, _Job, _job
 
 LAPTOP = "desk"
 PNG = b"\x89PNG\r\n\x1a\n" + b"not really a picture"
@@ -82,7 +84,7 @@ class Rig:
                 await session.initialize()
                 yield session
 
-    async def post(self, headers):
+    async def post(self, headers, host=None):
         async with httpx2.AsyncClient() as client:
             return await client.post(
                 self.url, headers={"Accept": "application/json, text/event-stream", **headers},
@@ -356,3 +358,153 @@ def test_the_guide_example_is_the_engines_plate():
     assert namespace["PLATE"] in guide
     assert len(guide.splitlines()) <= 70
     assert guide.count("```") == 2
+
+
+async def _send_in_two_parts(rig, token, tool, arguments, between):
+    """Post a tool call whose body arrives in two parts; `between` runs after the headers
+    (and so after the token check) and before the rest of the body."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": tool, "arguments": arguments}}).encode()
+    port = int(rig.url.split(":")[2].split("/")[0])
+    checked = asyncio.Event()
+    find = rig.tools._find
+
+    def noting(token_):
+        found = find(token_)
+        checked.set()
+        return found
+
+    rig.tools._find = noting
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    head = (f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n"
+            f"Connection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n").encode()
+    writer.write(head + body[:5])
+    await writer.drain()
+    await checked.wait()        # the server has accepted the token and is waiting for the body
+    between()
+    writer.write(body[5:])
+    await writer.drain()
+    response = await reader.read()
+    writer.close()
+    return response.decode()
+
+
+async def test_a_write_that_lands_after_close_changes_nothing(rig):
+    ctx, token = rig.open()
+    ctx.verified_source = "verified"
+    response = await _send_in_two_parts(rig, token, "write_design", {"source": "# too late\n"},
+                                        lambda: rig.tools.close(token))
+    assert "stopped" in response.lower()
+    assert ctx.draft == OLD and ctx.verified_source == "verified"
+
+
+async def test_a_read_that_lands_after_close_tells_the_ai_to_stop(rig):
+    ctx, token = rig.open()
+    response = await _send_in_two_parts(rig, token, "read_design", {}, lambda: rig.tools.close(token))
+    assert "stopped" in response.lower() and OLD.strip() not in response
+
+
+async def test_a_run_that_finishes_after_close_changes_nothing(rig, monkeypatch):
+    ctx, token = rig.open()
+    original = ToolServer._ask
+
+    async def closed_meanwhile(self, job, tool, source):
+        result = await original(self, job, tool, source)
+        self.close(token)
+        return result
+
+    monkeypatch.setattr(ToolServer, "_ask", closed_meanwhile)
+    async with rig.session(token) as session:
+        await session.list_tools()
+        result = await session.call_tool("run_design", {})
+    assert "stopped" in text_of(result).lower()
+    assert ctx.verified_source is None and ctx.report is None
+
+
+async def test_every_tool_runs_on_the_event_loops_thread(rig):
+    threads = []
+
+    class Spy(JobContext):
+        @property
+        def draft(self):
+            threads.append(threading.get_ident())
+            return self._draft
+
+        @draft.setter
+        def draft(self, value):
+            threads.append(threading.get_ident())
+            self._draft = value
+
+    ctx = Spy(job_id=str(uuid.uuid4()), project_id=str(uuid.uuid4()), laptop_id=LAPTOP,
+              base_source=OLD, draft=OLD, verified_source=None, report=None, on_wait=make_context().on_wait)
+    threads.clear()
+    token = rig.tools.open(ctx)
+    async with rig.session(token) as session:
+        await session.call_tool("read_design", {})
+        await session.call_tool("write_design", {"source": "# x\n"})
+        await session.call_tool("run_design", {})
+    assert len(threads) >= 3 and set(threads) == {threading.get_ident()}
+
+
+async def test_half_an_emoji_is_cleaned_before_it_is_saved_and_run(rig):
+    # The JSON parser already refuses half an emoji over HTTP, so the tool is called directly.
+    ctx = make_context()
+    job = _Job(ctx)
+    reset = _job.set(job)
+    try:
+        server = rig.tools._build()
+        await server.call_tool("write_design", {"source": "# \ud83d half\n"})
+    finally:
+        _job.reset(reset)
+    assert ctx.draft == "# \ufffd half\n"
+    token = rig.tools.open(ctx)
+    async with rig.session(token) as session:
+        await session.call_tool("run_design", {})
+    assert ctx.verified_source == ctx.draft == rig.laptop.calls[-1].source
+    ctx.draft.encode("utf-8")
+
+
+async def test_text_tools_send_the_source_once(rig):
+    _, token = rig.open(make_context("# some design text\n"))
+    async with rig.session(token) as session:
+        for name in ("read_design", "write_design", "run_design"):
+            tool = next(t for t in (await session.list_tools()).tools if t.name == name)
+            assert tool.output_schema is None
+        result = await session.call_tool("read_design", {})
+        assert result.structured_content is None
+
+
+def test_building_a_tool_server_leaves_the_root_logger_alone():
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    root.handlers[:] = []
+    root.setLevel(logging.WARNING)
+    try:
+        ToolServer(Hub()).asgi_app()
+        assert root.handlers == [] and root.level == logging.WARNING
+    finally:
+        root.handlers[:] = handlers
+        root.setLevel(level)
+
+
+async def test_a_foreign_host_or_origin_is_refused_even_with_a_valid_token(rig):
+    _, token = rig.open()
+    good = {"Authorization": f"Bearer {token}"}
+    assert (await rig.post(good)).status_code == 200
+    assert (await rig.post({**good, "Host": "evil.example"})).status_code in (400, 403, 421)
+    assert (await rig.post({**good, "Origin": "http://evil.example"})).status_code in (400, 403)
+
+
+async def test_an_unexpected_error_gives_the_ai_short_text_without_the_message(rig, monkeypatch):
+    _, token = rig.open()
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("secret detail C:\\path\\to\\thing")
+
+    monkeypatch.setattr(rig.hub, "call_tool", broken)
+    async with rig.session(token) as session:
+        result = await session.call_tool("run_design", {})
+        text = "".join(c.text for c in result.content if isinstance(c, TextContent))
+        assert "secret detail" not in text and "RuntimeError" not in text and "Traceback" not in text
+        assert 0 < len(text) < 200

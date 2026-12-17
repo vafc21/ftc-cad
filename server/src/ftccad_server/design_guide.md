@@ -38,11 +38,14 @@ reading or writing files, no other programs. It is stopped after 2 minutes.
 
 ## The report from `run_design`
 JSON with the sizes, the overall size, each part (name, size, volume, valid), the holes, the pose names
-and the number of connections. `holes` lists only complete round holes. A hole crossed by another hole
-or a slot is left out, so that does not mean it is missing.
+and the number of connections. `holes` lists only complete round holes, so it is not a full count:
+- A hole that another cut breaks into may be missing from the list.
+- A hole that passes through two walls is listed once per wall.
+- A slot across the middle of a hole can make it two entries.
+So compare positions and diameters, not just the count.
 
-If `run_design` returns an error, it names the line. Fix that line and run again. If the laptop cannot
-be reached, stop and say so.
+If `run_design` returns an error, it names the line when the line is known. Otherwise the message says
+what is wrong. Fix it and run again. If the laptop cannot be reached, stop and say so.
 
 ## Your answer
 Finish with one or two plain sentences for a student: what you changed and what the sizes are.

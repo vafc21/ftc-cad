@@ -14,12 +14,12 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat, 
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-def _clean(text: str) -> str:
+def clean_text(text: str) -> str:
     """Half an emoji cannot be written out as UTF-8; it becomes U+FFFD."""
     return text if text.isascii() else _LONE_SURROGATE.sub("\ufffd", text)
 
 
-Text = Annotated[str, AfterValidator(_clean)]   # every string field of every message
+Text = Annotated[str, AfterValidator(clean_text)]   # every string field of every message
 UUID4 = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 Uuid4 = Annotated[str, Field(pattern=UUID4)]
 Vec3 = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]

@@ -14,11 +14,11 @@ import base64
 import binascii
 import hmac
 import json
+import logging
 import secrets
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from importlib import resources
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ContentBlock, ImageContent, TextContent
@@ -26,7 +26,7 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .hub import Hub, LaptopGone
-from .protocol import ToolError, ToolName, ToolResult
+from .protocol import ToolError, ToolName, ToolResult, clean_text
 
 MAX_SOURCE = 200_000          # characters in a draft
 VIEWS = ("iso", "front", "top", "right")
@@ -129,22 +129,35 @@ class ToolServer:
     # ---- the tools ----
 
     def _build(self) -> MCPServer:
-        server = MCPServer("ftccad")
+        root = logging.getLogger()
+        handlers, level = root.handlers[:], root.level
+        try:
+            server = MCPServer("ftccad")   # sets up logging for the whole program, which is not its job
+        finally:
+            root.handlers[:] = handlers
+            root.setLevel(level)
 
-        @server.tool(description="Returns the design file as it is now. Call it first: the student may have changed it.")
-        def read_design() -> str:
-            return _job.get().ctx.draft
-
-        @server.tool(description="Saves a whole new design file as the draft; it does not run it. Run it with run_design next.")
-        def write_design(source: str) -> str:
+        @server.tool(structured_output=False,
+                     description="Returns the design file as it is now. Call it first: the student may have changed it.")
+        async def read_design() -> str:
             job = _job.get()
+            return STOPPED_TEXT if job.closed else job.ctx.draft
+
+        @server.tool(structured_output=False,
+                     description="Saves a whole new design file as the draft; it does not run it. Run it with run_design next.")
+        async def write_design(source: str) -> str:
+            job = _job.get()
+            if job.closed:
+                return STOPPED_TEXT
+            source = clean_text(source)
             if len(source) > MAX_SOURCE:
                 return f"The design is too long (more than {MAX_SOURCE:,} characters). Nothing was saved. Make it shorter."
             job.ctx.draft = source
             job.ctx.verified_source = None
             return "Saved. Now run the design with run_design."
 
-        @server.tool(description="Runs the draft on the student's laptop and returns its measurements as JSON "
+        @server.tool(structured_output=False,
+                     description="Runs the draft on the student's laptop and returns its measurements as JSON "
                                  "(sizes, parts, holes, poses), or the error and its line.")
         async def run_design() -> str:
             job = _job.get()
@@ -152,6 +165,8 @@ class ToolServer:
             result = await self._ask(job, "run_design", source)
             if isinstance(result, str):
                 return result
+            if job.closed:
+                return STOPPED_TEXT
             if not result.ok or result.report is None:
                 return self._failure(result)
             report = result.report.model_dump()

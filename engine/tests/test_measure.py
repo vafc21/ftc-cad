@@ -1,5 +1,5 @@
 import pytest
-from build123d import (Axis, Box, Cylinder, GeomType, Pos, Solid, export_step,
+from build123d import (Align, Axis, Box, Cylinder, GeomType, Pos, Rotation, Solid, export_step,
                        import_step)
 from OCP.ShapeUpgrade import ShapeUpgrade_ShapeDivideAngle
 
@@ -92,3 +92,27 @@ def test_sideways_hole_axis_is_reported():
     p = Box(30, 30, 10) - Cylinder(2, 40).rotate(Axis.Y, 90)
     (h,) = measure(design_of(p=p))["holes"]
     assert h["axis"] == [1, 0, 0] and h["depth"] == 30.0
+
+
+# The AI's design guide (server/src/ftccad_server/design_guide.md) tells the AI these two facts.
+
+def test_one_hole_through_two_walls_is_listed_once_per_wall():
+    channel = Box(40, 20, 3, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    for y in (-8.5, 8.5):
+        channel += Pos(0, y, 0) * Box(40, 3, 20, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    channel -= Pos(0, 0, 12) * Rotation(90, 0, 0) * Cylinder(2, 40)
+    holes = measure(design_of(channel=channel))["holes"]
+    assert [(h["diameter"], h["center"], h["depth"]) for h in holes] == [
+        (4.0, [0.0, -8.5, 12.0], 3.0), (4.0, [0.0, 8.5, 12.0], 3.0)]
+
+
+def test_a_slot_across_the_middle_of_a_hole_gives_two_entries():
+    block = Box(40, 40, 10) - Cylinder(2.5, 20) - Box(60, 8, 2)
+    holes = measure(design_of(block=block))["holes"]
+    assert [(h["diameter"], h["center"], h["depth"]) for h in holes] == [
+        (5.0, [0.0, 0.0, -3.0], 4.0), (5.0, [0.0, 0.0, 3.0], 4.0)]
+
+
+def test_a_slot_through_the_whole_hole_leaves_it_out():
+    block = Box(40, 40, 10) - Cylinder(2.5, 20) - Box(60, 8, 20)
+    assert measure(design_of(block=block))["holes"] == []
