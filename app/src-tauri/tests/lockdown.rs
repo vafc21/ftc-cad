@@ -1,0 +1,289 @@
+//! Proves the wall between AI-written designs and the user's computer, with the real engine.
+//!
+//! Every blocked action is also done from this test program, which is not locked down, to show
+//! that only the lock-down stops it. `blocked` checks that the design failed at that very line.
+#![cfg(windows)]
+
+use std::fs;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use ftccad_app::sandbox::{Limits, SandboxError, WorkerCommand, spawn};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Security::Isolation::DeleteAppContainerProfile;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::core::HSTRING;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// A 60 x 40 x 6 plate whose `build` first runs `setup`, then `action` (one line each).
+fn design(setup: &str, action: &str) -> String {
+    format!(
+        r#"from build123d import *
+SIZES = {{}}
+CONNECTIONS = []
+POSES = {{"start": {{}}, "extended": {{}}}}
+def build(s):
+    {setup}
+    {action}
+    return {{"plate": Box(60, 40, 6)}}
+"#
+    )
+}
+const ACTION_LINE: i64 = 7;
+
+fn plate() -> String {
+    design("pass", "pass")
+}
+
+/// A path or text as a Python literal.
+fn py(text: impl AsRef<Path>) -> String {
+    json!(text.as_ref().to_str().unwrap()).to_string()
+}
+
+fn engine_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"resources\engine");
+    assert!(dir.join("python.exe").exists(), "There is no bundled engine. Run app/scripts/bundle-engine.ps1 first.");
+    dir
+}
+
+/// A project with its own job folder and lock-down profile; both are removed at the end.
+struct Project {
+    id: String,
+    engine_dir: PathBuf,
+    job_dir: PathBuf,
+    _folder: TempDir,
+}
+
+impl Project {
+    fn new(name: &str) -> Project {
+        Project::in_folder(name, "job")
+    }
+
+    fn in_folder(name: &str, job_folder: &str) -> Project {
+        let folder = TempDir::new().unwrap();
+        let job_dir = folder.path().join(job_folder);
+        fs::create_dir_all(&job_dir).unwrap();
+        Project { id: format!("test-{name}"), engine_dir: engine_dir(), job_dir, _folder: folder }
+    }
+
+    fn run(&self, source: &str, limits: Limits) -> Result<Value, SandboxError> {
+        let cmd = WorkerCommand {
+            python: self.engine_dir.join("python.exe"),
+            engine_dir: self.engine_dir.clone(),
+            project_id: self.id.clone(),
+            job_dir: self.job_dir.clone(),
+        };
+        let request = json!({"op": "run", "source": source, "sizes": null, "out_dir": self.job_dir});
+        let started = Instant::now();
+        let mut worker = spawn(&cmd, limits)?;
+        let log = worker.log();
+        let spawned = started.elapsed();
+        let result = worker.wait_ready().and_then(|()| {
+            println!("{}: started in {spawned:.1?}, ready after {:.1?}", self.id, started.elapsed());
+            worker.request(&request.to_string())
+        });
+        println!("{}: {result:?}\n{}", self.id, log.text());
+        result.map(|reply| serde_json::from_str(&reply).expect("the reply is JSON"))
+    }
+
+    /// The design runs to the end, so `action` worked.
+    fn allowed(&self, setup: &str, action: &str) {
+        let reply = self.run(&design(setup, action), Limits::default()).unwrap();
+        assert_eq!(reply["ok"], json!(true), "{action} failed: {reply}");
+    }
+
+    /// `action` itself fails inside the design. Returns Python's error.
+    fn blocked(&self, setup: &str, action: &str) -> String {
+        let reply = self.run(&design(setup, action), Limits::default()).unwrap();
+        assert_eq!(reply["ok"], json!(false), "{action} was not blocked");
+        assert_eq!(reply["error"]["kind"], json!("build"), "{reply}");
+        assert_eq!(reply["error"]["line"], json!(ACTION_LINE), "{action} was never tried: {reply}");
+        reply["error"]["message"].as_str().unwrap().to_string()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        // SAFETY: plain call with a valid string.
+        let _ = unsafe { DeleteAppContainerProfile(&HSTRING::from(format!("FtcCad.{}", self.id))) };
+    }
+}
+
+/// Windows said "access denied", in either of the two ways Python reports it.
+fn assert_denied(message: &str) {
+    let denied = ["PermissionError: [Errno 13]", "PermissionError: [WinError 5]"];
+    assert!(denied.iter().any(|prefix| message.starts_with(prefix)), "unexpected failure: {message}");
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE").unwrap().into()
+}
+
+#[test]
+fn plate_runs_and_reports_60_40_6() {
+    let project = Project::new("plate");
+    let reply = project.run(&plate(), Limits::default()).unwrap();
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(reply["report"]["total_size"], json!([60.0, 40.0, 6.0]));
+    let model = fs::read(project.job_dir.join("model.glb")).unwrap();
+    assert!(model.starts_with(b"glTF"));
+}
+
+#[test]
+fn internet_is_blocked() {
+    let connect = |address: SocketAddr| TcpStream::connect_timeout(&address, Duration::from_secs(10));
+    let internet: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    connect(internet).expect("this test needs a computer with internet");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = listener.local_addr().unwrap();
+    connect(local).unwrap();
+    listener.accept().unwrap();
+
+    let project = Project::new("internet");
+    for address in [internet, local] {
+        let action = format!("socket.create_connection(({:?}, {}), timeout=10)", address.ip().to_string(), address.port());
+        let message = project.blocked("import socket", &action);
+        assert!(message.starts_with("PermissionError: [WinError 10013]"), "{address}: {message}");
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "the design got through");
+}
+
+#[test]
+fn user_files_are_unreadable() {
+    let other = Project::new("other");
+    other.allowed("import os", r#"open("secret.txt", "w").write("other project")"#);
+    let others_file = other.job_dir.join("secret.txt");
+    let users_file = tempfile::Builder::new().prefix("ftccad-lockdown-").tempfile_in(home()).unwrap();
+    fs::write(users_file.path(), "private").unwrap();
+    assert_eq!(fs::read_to_string(users_file.path()).unwrap(), "private");
+    assert_eq!(fs::read_to_string(&others_file).unwrap(), "other project");
+
+    let project = Project::new("reader");
+    project.allowed("pass", r#"open("own.txt", "w").write("x"); open("own.txt").read()"#);
+    for file in [users_file.path(), &others_file] {
+        assert_denied(&project.blocked("pass", &format!("open({}).read()", py(file))));
+    }
+    assert_denied(&project.blocked("import os", &format!("os.listdir({})", py(home()))));
+}
+
+#[test]
+fn writing_outside_job_dir_fails() {
+    let project = Project::new("writer");
+    let engine_file = project.engine_dir.join(r"Lib\site-packages\ftccad_engine\worker.py");
+    let engine_source = fs::read(&engine_file).unwrap();
+    for folder in [home(), project.engine_dir.clone()] {
+        let file = folder.join(format!("ftccad-lockdown-{}.txt", std::process::id()));
+        fs::write(&file, "x").unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_denied(&project.blocked("pass", &format!(r#"open({}, "w").write("x")"#, py(&file))));
+        assert!(!file.exists());
+    }
+    fs::OpenOptions::new().append(true).open(&engine_file).unwrap();
+    assert_denied(&project.blocked("pass", &format!(r##"open({}, "a").write("# changed")"##, py(&engine_file))));
+    assert_eq!(fs::read(&engine_file).unwrap(), engine_source);
+}
+
+#[test]
+fn cannot_start_programs() {
+    let output = Command::new("cmd").args(["/c", "echo hi"]).output().unwrap();
+    assert_eq!(output.stdout, b"hi\r\n");
+    let project = Project::new("programs");
+    let message = project.blocked("import subprocess", r#"subprocess.run(["cmd", "/c", "echo hi"], check=True)"#);
+    assert!(message.starts_with("OSError: [WinError 1816]"), "unexpected failure: {message}");
+}
+
+#[test]
+fn endless_loop_times_out() {
+    let project = Project::new("loop");
+    let limits = Limits { wall_time: Duration::from_secs(5), ..Limits::default() };
+    let source = design(r#"import os; open("pid.txt", "w").write(str(os.getpid()))"#, "while True: pass");
+    let started = Instant::now();
+    let result = project.run(&source, limits);
+    assert!(matches!(result, Err(SandboxError::TimedOut)), "{result:?}");
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    let pid = fs::read_to_string(project.job_dir.join("pid.txt")).unwrap().parse().unwrap();
+    assert!(is_gone(pid), "the design is still running");
+}
+
+fn is_gone(pid: u32) -> bool {
+    // SAFETY: plain calls; the handle is valid until it is closed here.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return true };
+        let ended = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+        CloseHandle(process).unwrap();
+        ended
+    }
+}
+
+#[test]
+fn memory_hog_is_stopped() {
+    let mut memory: Vec<u8> = Vec::new();
+    memory.try_reserve_exact(6 * GIB as usize).expect("this test needs 6 GiB of free memory");
+    drop(memory);
+
+    let project = Project::new("memory");
+    let limits = || Limits { memory_bytes: GIB, ..Limits::default() };
+    let hog = "hog = [bytearray(256 * 1024 ** 2) for _ in range(24)]";
+    let reply = project.run(&design("pass", hog), limits()).unwrap();
+    assert_eq!(reply["error"]["kind"], json!("build"), "{reply}");
+    assert_eq!(reply["error"]["line"], json!(ACTION_LINE), "{reply}");
+    assert!(reply["error"]["message"].as_str().unwrap().starts_with("MemoryError"), "{reply}");
+
+    // A design that dies from it, as CAD code in C++ does, is reported as out of memory.
+    let dies = format!("exec('try: {hog}\\nexcept MemoryError: os._exit(1)')");
+    let result = project.run(&design("import os", &dies), limits());
+    assert!(matches!(result, Err(SandboxError::OutOfMemory)), "{result:?}");
+}
+
+#[test]
+fn odd_folder_names_work() {
+    let assert_plate = |project: &Project| {
+        let reply = project.run(&plate(), Limits::default()).unwrap();
+        assert_eq!(reply["report"]["total_size"], json!([60.0, 40.0, 6.0]), "{reply}");
+        assert!(project.job_dir.join("model.glb").exists());
+    };
+    // The engine is installed under the user's folder too.
+    let odd = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let odd_engine = odd.path().join(r"vlad. é test\engine");
+    link_tree(&engine_dir(), &odd_engine);
+    let mut project = Project::in_folder("odd", r"vlad. é test\job");
+    project.engine_dir = odd_engine;
+    assert_plate(&project);
+
+    // Windows leaves out a dot at the end of a name, so "vlad." is the folder "vlad".
+    let mut project = Project::in_folder("odd", r"vlad.\job");
+    assert!(project.job_dir.ends_with(r"vlad.\job"));
+    assert_plate(&project);
+    // The \\?\ form of the same folder, which fs::canonicalize returns.
+    project.job_dir = fs::canonicalize(&project.job_dir).unwrap();
+    assert!(project.job_dir.ends_with(r"vlad\job"));
+    assert_plate(&project);
+
+    // Only the \\?\ form can make a folder that really ends in a dot. Other programs cannot
+    // open it, or they open its neighbour instead, so it is refused.
+    project.job_dir.set_file_name("real dot.");
+    fs::create_dir(&project.job_dir).unwrap();
+    let result = project.run(&plate(), Limits::default());
+    assert!(matches!(result, Err(SandboxError::Start(_))), "{result:?}");
+}
+
+/// Copies a folder tree with hard links, which is quick and takes no space.
+fn link_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            link_tree(&entry.path(), &target);
+        } else {
+            fs::hard_link(entry.path(), target).unwrap();
+        }
+    }
+}

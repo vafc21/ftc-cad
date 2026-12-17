@@ -1,0 +1,232 @@
+//! Runs AI-written designs in a separate process that cannot reach the user's
+//! files, the network or other programs. The worker speaks the one-shot line
+//! protocol of `engine/src/ftccad_engine/worker.py`.
+//!
+//! Everything the worker sends is untrusted: a design can forge its reply. Treat
+//! the reply as text to show or parse, and never open a path taken from it.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+#[cfg(not(windows))]
+mod dev;
+#[cfg(not(windows))]
+use self::dev as platform;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use self::windows as platform;
+
+/// Isolated from the user's Python settings, and no bytecode files: `engine_dir` is read-only.
+const WORKER_ARGS: [&str; 4] = ["-I", "-B", "-m", "ftccad_engine.worker"];
+const READY_LIMIT: Duration = Duration::from_secs(60);
+/// How long a worker that is ending, or was killed, gets to disappear.
+const EXIT_LIMIT: Duration = Duration::from_secs(5);
+const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LOG_BYTES: usize = 64 * 1024;
+
+pub struct WorkerCommand {
+    /// `resources/engine/python.exe` of the bundled engine.
+    pub python: PathBuf,
+    /// `resources/engine`. Designs can read it and cannot change it.
+    pub engine_dir: PathBuf,
+    /// 1 to 40 letters, digits and dashes. Each project has its own lock-down profile.
+    pub project_id: String,
+    /// The only folder the design can write to; it is also its temp and home folder. It must
+    /// exist. Files put in it before the project's first worker stay hidden from designs.
+    pub job_dir: PathBuf,
+}
+
+pub struct Limits {
+    pub memory_bytes: u64,
+    /// For `request` only; starting up has its own limit.
+    pub wall_time: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { memory_bytes: 4 * 1024 * 1024 * 1024, wall_time: Duration::from_secs(120) }
+    }
+}
+
+/// `Display` is for the user; the fields are details for the log.
+#[derive(Debug)]
+pub enum SandboxError {
+    /// This computer cannot lock designs down, so they must not run.
+    Unavailable(String),
+    Start(String),
+    TimedOut,
+    OutOfMemory,
+    /// The worker ended, or broke the protocol, without a usable reply.
+    Crashed(Option<i32>),
+}
+
+impl fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            SandboxError::Unavailable(_) => "Designs can't run safely on this computer.",
+            SandboxError::Start(_) => "The CAD engine couldn't start.",
+            SandboxError::TimedOut => "The design took too long and was stopped.",
+            SandboxError::OutOfMemory => "The design needed too much memory and was stopped.",
+            SandboxError::Crashed(_) => "The CAD engine stopped unexpectedly.",
+        })
+    }
+}
+
+impl std::error::Error for SandboxError {}
+
+/// The worker's ends of its three pipes.
+struct WorkerPipes {
+    stdin: PipeReader,
+    stdout: PipeWriter,
+    stderr: PipeWriter,
+}
+
+/// Starts a locked-down worker. Call `wait_ready`, then `request` once.
+pub fn spawn(cmd: &WorkerCommand, limits: Limits) -> Result<LockedWorker, SandboxError> {
+    if !is_project_id(&cmd.project_id) {
+        return Err(SandboxError::Start(format!("bad project id {:?}", cmd.project_id)));
+    }
+    let pipe = || io::pipe().map_err(|error| SandboxError::Start(format!("pipe: {error}")));
+    let (worker_stdin, stdin) = pipe()?;
+    let (stdout, worker_stdout) = pipe()?;
+    let (stderr, worker_stderr) = pipe()?;
+    let pipes = WorkerPipes { stdin: worker_stdin, stdout: worker_stdout, stderr: worker_stderr };
+    let process = platform::start(cmd, &limits, pipes)?;
+
+    let (line_sender, lines) = sync_channel(1); // bounded: a design can print forever
+    thread::spawn(move || read_lines(stdout, line_sender));
+    let log = WorkerLog::default();
+    let (log_sender, log_end) = sync_channel(0);
+    let log_writer = log.clone();
+    thread::spawn(move || {
+        log_writer.fill_from(stderr);
+        drop(log_sender); // tells `stop` that the log is complete
+    });
+    Ok(LockedWorker {
+        process,
+        stdin: Some(stdin),
+        lines,
+        log,
+        log_end,
+        wall_time: limits.wall_time,
+        ready: false,
+    })
+}
+
+/// The id becomes part of a profile name and of folder names.
+fn is_project_id(id: &str) -> bool {
+    (1..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A worker process. Dropping it ends the process and waits until it is gone.
+pub struct LockedWorker {
+    process: platform::Process,
+    stdin: Option<PipeWriter>,
+    lines: Receiver<Option<String>>,
+    log: WorkerLog,
+    log_end: Receiver<()>,
+    wall_time: Duration,
+    ready: bool,
+}
+
+impl LockedWorker {
+    /// Waits until the engine has loaded, for at most 60 s.
+    pub fn wait_ready(&mut self) -> Result<(), SandboxError> {
+        if self.ready {
+            return Ok(());
+        }
+        let line = self.next_line(READY_LIMIT)?;
+        if line.split_whitespace().collect::<String>() != r#"{"ready":true}"# {
+            self.stop();
+            return Err(SandboxError::Crashed(None));
+        }
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Sends one JSON request and returns the reply line, which is untrusted. The process is
+    /// gone before this returns, so the design cannot change files that the app then reads.
+    pub fn request(mut self, json: &str) -> Result<String, SandboxError> {
+        self.wait_ready()?;
+        // Line breaks in JSON are only ever spacing, and the worker reads one line.
+        let line = json.replace(['\r', '\n'], " ") + "\n";
+        // On its own thread because writing blocks while the worker is not reading. If it
+        // fails, the worker is gone and the missing reply says so.
+        let stdin = self.stdin.take();
+        thread::spawn(move || stdin.map(|mut pipe| pipe.write_all(line.as_bytes())));
+        self.next_line(self.wall_time)
+    }
+
+    /// What the worker printed (the last 64 KiB), for the app's log. Never show it to the user.
+    pub fn log(&self) -> WorkerLog {
+        self.log.clone()
+    }
+
+    fn next_line(&mut self, limit: Duration) -> Result<String, SandboxError> {
+        let error = match self.lines.recv_timeout(limit) {
+            Ok(Some(line)) => return Ok(line),
+            Err(RecvTimeoutError::Timeout) => SandboxError::TimedOut,
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                let code = self.process.wait(EXIT_LIMIT);
+                if self.process.hit_memory_limit() {
+                    SandboxError::OutOfMemory
+                } else {
+                    SandboxError::Crashed(code)
+                }
+            }
+        };
+        self.stop();
+        Err(error)
+    }
+
+    /// Ends the process and completes the log.
+    fn stop(&mut self) {
+        self.process.kill();
+        let _ = self.log_end.recv_timeout(EXIT_LIMIT);
+    }
+}
+
+/// Sends each line of the worker, then `None` once no usable line can follow: the pipe ended,
+/// or a line was too long or not UTF-8.
+fn read_lines(pipe: PipeReader, lines: SyncSender<Option<String>>) {
+    let mut pipe = BufReader::new(pipe);
+    loop {
+        let mut bytes = Vec::new();
+        let read = pipe.by_ref().take(MAX_LINE_BYTES + 1).read_until(b'\n', &mut bytes);
+        let complete = read.is_ok() && bytes.pop() == Some(b'\n');
+        let line = if complete { String::from_utf8(bytes).ok() } else { None };
+        let usable = line.is_some();
+        if lines.send(line).is_err() || !usable {
+            return;
+        }
+    }
+}
+
+/// The end of what a worker printed. It stays readable after `request` used the worker up.
+#[derive(Clone, Default)]
+pub struct WorkerLog(Arc<Mutex<VecDeque<u8>>>);
+
+impl WorkerLog {
+    pub fn text(&self) -> String {
+        let mut bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(bytes.make_contiguous()).into_owned()
+    }
+
+    /// Reads until the pipe ends, because a worker whose output is not read gets stuck.
+    fn fill_from(&self, mut pipe: PipeReader) {
+        let mut chunk = [0; 8192];
+        while let Ok(count @ 1..) = pipe.read(&mut chunk) {
+            let mut bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            bytes.extend(&chunk[..count]);
+            let excess = bytes.len().saturating_sub(MAX_LOG_BYTES);
+            bytes.drain(..excess);
+        }
+    }
+}
