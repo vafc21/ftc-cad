@@ -251,6 +251,14 @@ test.for(["light", "dark"] as const)("all texts can be read in the %s theme", as
       const ratio = contrast(getComputedStyle(element).color, backgroundOf(element));
       expect(ratio, `${element.textContent} in ${theme}`).toBeGreaterThanOrEqual(4.5);
     }
+    const fields = [...document.querySelectorAll("input, textarea, select")];
+    expect(fields.length).toBeGreaterThan(3);
+    for (const field of fields) {
+      for (const part of [undefined, "::placeholder"]) {
+        const ratio = contrast(getComputedStyle(field, part).color, backgroundOf(field));
+        expect(ratio, `${field.outerHTML} ${part} in ${theme}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   };
   await proposed();
   server.projects[0].versions.push("claw from elsewhere");
