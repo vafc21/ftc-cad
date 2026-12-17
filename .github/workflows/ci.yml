@@ -60,16 +60,8 @@ jobs:
           $python = "..\app\src-tauri\resources\engine\python.exe"
           & $python -m pip install --target $env:PYTHONPATH pytest
           & $python -m pytest -p no:cacheprovider
-      # One at a time: each test starts the engine, and their output stays readable.
+      # One at a time, because each test loads the whole engine.
       - name: App and lock-down tests
         if: ${{ !cancelled() }}
         working-directory: app/src-tauri
-        run: cargo test --locked --no-fail-fast -- --test-threads=1 --nocapture
-      - name: TEMPORARY is the network still blocked with the Windows Firewall off
-        if: ${{ !cancelled() }}
-        working-directory: app/src-tauri
-        run: |
-          Get-NetFirewallProfile | Select-Object Name, Enabled
-          Set-NetFirewallProfile -All -Enabled False
-          Get-NetFirewallProfile | Select-Object Name, Enabled
-          cargo test --locked --test lockdown internet -- --nocapture
+        run: cargo test --locked --no-fail-fast -- --test-threads=1 --show-output

@@ -34,7 +34,8 @@ pub struct WorkerCommand {
     pub python: PathBuf,
     /// `resources/engine`. Designs can read it and cannot change it.
     pub engine_dir: PathBuf,
-    /// 1 to 40 letters, digits and dashes. Each project has its own lock-down profile.
+    /// 1 to 40 letters, digits and dashes. Each project has its own lock-down profile, and
+    /// Windows ignores case in its name, so ids must differ in more than that.
     pub project_id: String,
     /// The only folder the design can write to; it is also its temp and home folder. It must
     /// exist. Files put in it before the project's first worker stay hidden from designs.
