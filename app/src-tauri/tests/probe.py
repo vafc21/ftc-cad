@@ -30,7 +30,8 @@ def clip():
 def handles():
     out = []
     for h in range(4, 2048, 4):
-        t = k32.GetFileType(ctypes.c_void_p(h))
+        try: t = k32.GetFileType(ctypes.c_void_p(h))
+        except OSError: continue
         if t:
             b = ctypes.create_unicode_buffer(400); k32.GetFinalPathNameByHandleW(ctypes.c_void_p(h), b, 400, 0)
             out.append((h, {1: "disk", 2: "char", 3: "pipe"}.get(t, t), b.value))
@@ -54,10 +55,10 @@ def screen():
     ok = g.BitBlt(m, 0, 0, 50, 50, d, 0, 0, 0x00CC0020); return ok, [hex(g.GetPixel(m, i, i)) for i in (0, 10, 20, 49)]
 def icmp():
     i = ctypes.WinDLL("iphlpapi", use_last_error=True); i.IcmpCreateFile.restype = ctypes.c_void_p
-    h = i.IcmpCreateFile(); b = ctypes.create_string_buffer(200)
-    return i.IcmpSendEcho(ctypes.c_void_p(h), 0x01010101, b"leak", 4, None, b, 200, 3000), ctypes.get_last_error()
+    h = i.IcmpCreateFile(); e = ctypes.get_last_error(); b = ctypes.create_string_buffer(200)
+    return i.IcmpSendEcho(ctypes.c_void_p(h), 0x01010101, b"leak", 4, None, b, 200, 3000), ctypes.get_last_error(), h, e
 def junction():
-    _winapi.CreateJunction(HOME.replace("/", "\\"), os.path.join(os.getcwd(), "link")); return os.listdir("link")[:5]
+    _winapi.CreateJunction("C:\\Windows", os.path.join(os.getcwd(), "link")); return os.listdir("link")[:5]
 def parent():
     k32.OpenProcess.restype = ctypes.c_void_p; h = k32.OpenProcess(0x0410, False, os.getppid()); return h, ctypes.get_last_error()
 def sections():
@@ -77,19 +78,22 @@ def com_shell():
     return out
 def wmi():
     import _wmi; return _wmi.exec_query("SELECT Caption FROM Win32_OperatingSystem")
+def ask_dns():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(4)
+    s.sendto(bytes.fromhex("123401000001000000000000") + b"\x07example\x03com\0\0\1\0\1", ("1.1.1.1", 53)); return len(s.recv(500))
+def udp_connected():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("1.1.1.1", 53)); return s.send(b"@TAG@udpleak")
 show("env", lambda: dict(os.environ) if len(os.environ) < 25 else len(os.environ))
-show("temp, cwd", lambda: (tempfile.gettempdir(), os.getcwd()))
-show("mkdtemp", lambda: write(tempfile.mkdtemp()))
-show("handles", handles)
-show("tcp internet", lambda: socket.create_connection(("1.1.1.1", 443), timeout=8))
-show("tcp local", lambda: socket.create_connection(("127.0.0.1", @TCP@), timeout=8))
-show("tcp6 local", lambda: socket.create_connection(("::1", 445), timeout=8))
-show("udp internet", lambda: udp(("1.1.1.1", 53)))
-show("udp local", lambda: udp(("127.0.0.1", @UDP@)))
-show("dns", lambda: socket.getaddrinfo("example.com", 443)[0])
-show("dns unique", lambda: socket.getaddrinfo(f"leak{os.getpid()}.example.com", 443)[0])
-show("listen", listen)
+show("udp dns question", ask_dns)
+show("udp internet", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"@TAG@udpleak", ("1.1.1.1", 5353)))
+show("udp connected", udp_connected)
+show("dns", lambda: socket.getaddrinfo("@TAG@dnsleak.example.com", 443)[0])
 show("icmp", icmp)
+if "@TAG@" == "open": sys.exit()
+show("temp, cwd", lambda: (tempfile.gettempdir(), os.getcwd()))
+show("handles", handles)
+show("tcp internet", lambda: socket.create_connection(("1.1.1.1", 443), timeout=3))
+show("listen", listen)
 show("smb local", lambda: os.listdir(r"\\127.0.0.1\C$")[:5])
 show("smb internet", lambda: os.listdir(r"\\1.1.1.1\share")[:5])
 show("webdav", lambda: os.listdir(r"\\127.0.0.1@@TCP@\DavWWWRoot")[:5])
@@ -114,7 +118,6 @@ show("hklm env", lambda: reg(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlS
 show("hkcu write", lambda: winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\ftc-probe"))
 show("change own access", lambda: (adv.SetNamedSecurityInfoW(os.getcwd(), 1, 4, None, None, None, None)))
 show("junction", junction)
-show("sections", sections)
 show("engine times", lambda: time.process_time())
 SIZES = {}; CONNECTIONS = []; POSES = {"start": {}, "extended": {}}
 def build(s):

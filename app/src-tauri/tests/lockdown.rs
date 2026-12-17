@@ -146,11 +146,13 @@ fn internet_is_blocked() {
     listener.accept().unwrap();
 
     let project = Project::new("internet");
-    for address in [internet, local] {
-        let action = format!("socket.create_connection(({:?}, {}), timeout=10)", address.ip().to_string(), address.port());
-        let message = project.blocked("import socket", &action);
-        assert!(message.starts_with("PermissionError: [WinError 10013]"), "{address}: {message}");
-    }
+    let action =
+        |to: SocketAddr| format!("socket.create_connection(({:?}, {}), timeout=5)", to.ip().to_string(), to.port());
+    let message = project.blocked("import socket", &action(internet));
+    assert!(message.starts_with("PermissionError: [WinError 10013]"), "unexpected failure: {message}");
+    // Windows drops the packets to this computer itself without telling the sender.
+    let message = project.blocked("import socket", &action(local));
+    assert!(message.starts_with("TimeoutError"), "unexpected failure: {message}");
     listener.set_nonblocking(true).unwrap();
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "the design got through");
 }
@@ -176,6 +178,8 @@ fn user_files_are_unreadable() {
 #[test]
 fn writing_outside_job_dir_fails() {
     let project = Project::new("writer");
+    project.allowed("import os, tempfile", "assert os.path.samefile(tempfile.gettempdir(), os.getcwd())");
+    project.allowed("import tempfile", r#"tempfile.TemporaryFile().write(b"x")"#);
     let engine_file = project.engine_dir.join(r"Lib\site-packages\ftccad_engine\worker.py");
     let engine_source = fs::read(&engine_file).unwrap();
     for folder in [home(), project.engine_dir.clone()] {

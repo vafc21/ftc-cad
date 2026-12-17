@@ -6,7 +6,7 @@ use std::process::{Child, Command};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use super::{EXIT_LIMIT, Limits, SandboxError, WORKER_ARGS, WorkerCommand, WorkerPipes};
+use super::{EXIT_LIMIT, Limits, SandboxError, WorkerCommand, WorkerPipes};
 
 const SWITCH: &str = "FTCCAD_DEV_UNSAFE";
 
@@ -19,7 +19,7 @@ pub fn start(cmd: &WorkerCommand, _limits: &Limits, pipes: WorkerPipes) -> Resul
         )));
     }
     Command::new(&cmd.python)
-        .args(WORKER_ARGS)
+        .args(["-I", "-B", "-m", "ftccad_engine.worker"])
         .current_dir(&cmd.job_dir)
         .env_clear()
         .env("HOME", &cmd.job_dir)

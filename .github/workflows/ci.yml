@@ -65,3 +65,9 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: app/src-tauri
         run: cargo test --locked --no-fail-fast -- --test-threads=1 --nocapture
+      - name: TEMPORARY probe of a stricter AppContainer
+        if: ${{ !cancelled() }}
+        working-directory: app/src-tauri
+        env:
+          FTC_PROBE_LPAC: "1"
+        run: cargo test --locked --test probe -- --nocapture

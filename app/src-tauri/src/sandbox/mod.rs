@@ -23,8 +23,6 @@ mod windows;
 #[cfg(windows)]
 use self::windows as platform;
 
-/// Isolated from the user's Python settings, and no bytecode files: `engine_dir` is read-only.
-const WORKER_ARGS: [&str; 4] = ["-I", "-B", "-m", "ftccad_engine.worker"];
 const READY_LIMIT: Duration = Duration::from_secs(60);
 /// How long a worker that is ending, or was killed, gets to disappear.
 const EXIT_LIMIT: Duration = Duration::from_secs(5);

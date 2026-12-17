@@ -34,9 +34,12 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 use windows::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS,
+    JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
+    JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_UI_RESTRICTIONS,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS, JobObjectAssociateCompletionPortInformation,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::SystemServices::{
@@ -50,9 +53,13 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{Error, HSTRING, Owned, PCWSTR, PWSTR, Result};
 
-use super::{EXIT_LIMIT, Limits, SandboxError, WORKER_ARGS, WorkerCommand, WorkerPipes};
+use super::{EXIT_LIMIT, Limits, SandboxError, WorkerCommand, WorkerPipes};
 
 const READ_AND_RUN: u32 = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
+/// Windows gives an AppContainer process its own TEMP and TMP, in a folder that does not exist.
+/// This points them back to the job folder, and then starts the worker as `-m` would.
+const RUN_WORKER: &str = "import os, runpy; os.environ.update(TEMP=os.getcwd(), TMP=os.getcwd()); \
+    runpy.run_module('ftccad_engine.worker', run_name='__main__')";
 /// Everything except changing who has access. With that, a design could lock the user out.
 const FULL: u32 = FILE_ALL_ACCESS.0 & !(WRITE_DAC.0 | WRITE_OWNER.0);
 
@@ -268,9 +275,20 @@ fn limited_job(limits: &Limits) -> Result<(OwnedHandle, OwnedHandle)> {
             OwnedHandle::from_raw_handle(CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1)?.0),
         )
     };
+    let screen = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES
+            | JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_DESKTOP
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    };
     let messages =
         JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: ptr::null_mut(), CompletionPort: handle(&port) };
     set_job(&job, JobObjectExtendedLimitInformation, &job_limits)?;
+    set_job(&job, JobObjectBasicUIRestrictions, &screen)?;
     set_job(&job, JobObjectAssociateCompletionPortInformation, &messages)?;
     Ok((job, port))
 }
@@ -298,7 +316,12 @@ fn start_process(
         // SAFETY: the pipe is open for as long as `pipes` is borrowed.
         unsafe { SetHandleInformation(pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
     }
-    let mut attributes = Attributes::new(3)?;
+    let lpac = std::env::var_os("FTC_PROBE_LPAC").is_some(); // TEMPORARY, for tests/probe.rs
+    let opt_out = 1u32;
+    let mut attributes = Attributes::new(if lpac { 4 } else { 3 })?;
+    if lpac {
+        attributes.set(windows::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, &opt_out)?;
+    }
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?; // in the job before any code runs
     attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?; // nothing else is inherited
@@ -310,10 +333,12 @@ fn start_process(
     startup.StartupInfo.hStdOutput = inherited[1];
     startup.StartupInfo.hStdError = inherited[2];
 
+    // -I: without the user's Python settings. -B: no bytecode files, the engine is read-only.
     let mut command_line = OsString::from("\"");
     command_line.push(python);
-    command_line.push("\" ");
-    command_line.push(WORKER_ARGS.join(" "));
+    command_line.push("\" -I -B -c \"");
+    command_line.push(RUN_WORKER);
+    command_line.push("\"");
     let mut command_line: Vec<u16> = command_line.encode_wide().chain([0]).collect();
     let environment = environment(job_dir)?;
     // DETACHED_PROCESS: no console, so no window.
