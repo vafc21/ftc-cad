@@ -15,27 +15,29 @@ use std::ptr;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_NOT_SUPPORTED, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL,
+    ERROR_ALREADY_EXISTS, ERROR_NOT_SUPPORTED, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HLOCAL,
     INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW,
-    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_W,
+    ACCESS_MODE, ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+    SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_W,
 };
 use windows::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
 };
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
-    EqualSid, FreeSid, GENERIC_MAPPING, GetAce, INHERIT_ONLY_ACE, InitializeSecurityDescriptor,
-    MapGenericMask, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    SetFileSecurityW, SetSecurityDescriptorDacl, WinBuiltinAnyPackageSid,
+    ACCESS_ALLOWED_ACE, ACE_FLAGS, ACL, CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+    DeleteAce, EqualSid, FreeSid, GENERIC_MAPPING, GetAce, INHERIT_ONLY,
+    InitializeSecurityDescriptor, MapGenericMask, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetFileSecurityW, SetSecurityDescriptorDacl,
+    WinBuiltinAnyPackageSid,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
     WRITE_OWNER,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 use windows::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
@@ -82,14 +84,12 @@ pub fn start(
     let python = classic_path(&cmd.python)?;
     let engine_dir = classic_path(&cmd.engine_dir)?;
     let job_dir = classic_path(&cmd.job_dir)?;
-    if fs::symlink_metadata(&job_dir).is_ok_and(|data| data.is_symlink()) {
-        // Opening it to the design would open the place it leads to.
-        return Err(SandboxError::Start("the job folder is a link".into()));
-    }
-    let profile = Profile::open(&cmd.project_id)
+    refuse_link(&job_dir)?;
+    let profile = Sid::of_project(&cmd.project_id)
         .map_err(|error| SandboxError::Unavailable(format!("AppContainer profile: {error}")))?;
+    close_profile_folder(&profile).map_err(failed("permissions of the profile folder"))?;
     share_engine(&engine_dir).map_err(failed("permissions of the engine folder"))?;
-    open_job_dir(&job_dir, profile.0).map_err(failed("permissions of the job folder"))?;
+    open_job_dir(&job_dir, &profile).map_err(failed("permissions of the job folder"))?;
     let (job, memory_messages) = limited_job(limits).map_err(failed("job object"))?;
     let process =
         start_process(&python, &job_dir, &profile, &job, &pipes).map_err(failed("process"))?;
@@ -122,178 +122,272 @@ fn classic_path(path: &Path) -> std::result::Result<PathBuf, SandboxError> {
     Ok(classic)
 }
 
-/// The identity of one project's AppContainer.
-struct Profile(PSID);
+/// Opening a link to the design would open the place it leads to.
+fn refuse_link(folder: &Path) -> std::result::Result<(), SandboxError> {
+    let reason = match fs::symlink_metadata(folder) {
+        Ok(data) if !data.is_symlink() => return Ok(()),
+        Ok(_) => "is a link".to_string(),
+        Err(error) => error.to_string(),
+    };
+    Err(SandboxError::Start(format!(
+        "{}: {reason}",
+        folder.display()
+    )))
+}
 
-impl Profile {
-    fn open(project_id: &str) -> Result<Profile> {
+/// The identity of an app package, or of all of them.
+struct Sid([u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()]);
+
+impl Sid {
+    /// The AppContainer profile of one project. Windows makes it on first use.
+    fn of_project(project_id: &str) -> Result<Sid> {
         let name = HSTRING::from(format!("FtcCad.{project_id}"));
-        // SAFETY: the strings are valid, and the returned SID is freed once, in `drop`.
+        let mut copy = Sid(Default::default());
+        // SAFETY: the strings are valid. Both functions return a SID that is freed once, with
+        // FreeSid, after copying it into a buffer of the largest size that a SID can have.
         unsafe {
-            match CreateAppContainerProfile(&name, &name, &name, None) {
+            let sid = match CreateAppContainerProfile(&name, &name, &name, None) {
                 Err(error) if error.code() == ERROR_ALREADY_EXISTS.to_hresult() => {
                     DeriveAppContainerSidFromAppContainerName(&name)
                 }
                 result => result,
-            }
-            .map(Profile)
+            }?;
+            let copied = CopySid(SECURITY_MAX_SID_SIZE, PSID(copy.0.as_mut_ptr().cast()), sid);
+            FreeSid(sid);
+            copied?;
         }
+        Ok(copy)
+    }
+
+    /// "ALL APPLICATION PACKAGES".
+    fn all_app_packages() -> Result<Sid> {
+        let mut sid = Sid(Default::default());
+        let buffer = Some(PSID(sid.0.as_mut_ptr().cast()));
+        let mut size = SECURITY_MAX_SID_SIZE;
+        // SAFETY: the buffer has the largest size that a SID can have.
+        unsafe { CreateWellKnownSid(WinBuiltinAnyPackageSid, None, buffer, &mut size)? };
+        Ok(sid)
+    }
+
+    /// For Windows functions that only read it. Valid for as long as `self`.
+    fn pointer(&self) -> PSID {
+        PSID(self.0.as_ptr().cast_mut().cast())
     }
 }
 
-impl Drop for Profile {
-    fn drop(&mut self) {
-        // SAFETY: both functions in `open` return a SID that the caller frees with FreeSid.
-        unsafe { FreeSid(self.0) };
+/// Windows gives every profile a folder of its own that it can write to. Designs must not have
+/// one outside `job_dir`, so this takes the profile's access away before any design has run.
+/// The folder itself stays, because it belongs to the registered profile.
+fn close_profile_folder(profile: &Sid) -> Result<()> {
+    let mut text = PWSTR::null();
+    // SAFETY: both strings come from Windows, end in zero, and are freed once, in the way that
+    // Windows asks for, after their last use.
+    let folder = unsafe {
+        ConvertSidToStringSidW(profile.pointer(), &mut text)?;
+        let _text = Owned::new(HLOCAL(text.0.cast()));
+        let path = GetAppContainerFolderPath(PCWSTR(text.0))?;
+        let folder = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast_const().cast()));
+        folder
+    };
+    // `folder` is `Packages\<name>\AC`, or is missing if someone deleted it. Designs cannot
+    // make it again.
+    match folder.parent() {
+        Some(package) if package.exists() => remove_access(package, profile),
+        _ => Ok(()),
     }
+}
+
+/// Removes what `sid` may do with this folder and with everything in it.
+fn remove_access(path: &Path, sid: &Sid) -> Result<()> {
+    let data = fs::symlink_metadata(path)?;
+    if data.is_symlink() {
+        return Ok(()); // never change the place that a link leads to
+    }
+    let name = HSTRING::from(path);
+    let list = AccessList::of(&name)?;
+    if list.remove(sid)? {
+        list.set_on(&name)?;
+    }
+    if data.is_dir() {
+        for entry in fs::read_dir(path)? {
+            remove_access(&entry?.path(), sid)?;
+        }
+    }
+    Ok(())
 }
 
 /// Lets all app packages read and run the engine. This also changes the files already there,
 /// which takes a while, but only the first time.
+///
+/// First the folder gets an entry that only its contents inherit. When they all have it, the
+/// folder gets an entry for itself. So that second entry means that the work was finished, and
+/// the next start repairs one that was cut off.
 fn share_engine(folder: &Path) -> Result<()> {
     let folder = HSTRING::from(folder);
-    let mut all_packages = all_app_packages()?;
-    // SAFETY: `all_packages` holds a valid SID, and `list` lives until the call is done.
-    unsafe {
-        if let Some(list) = AccessList::with(
-            &folder,
-            PSID(all_packages.as_mut_ptr().cast()),
-            READ_AND_RUN,
-        )? {
-            let (kind, what) = (SE_FILE_OBJECT, DACL_SECURITY_INFORMATION);
-            SetNamedSecurityInfoW(&folder, kind, what, None, None, Some(list.acl()), None).ok()?;
-        }
+    let all_packages = Sid::all_app_packages()?;
+    let list = AccessList::of(&folder)?;
+    let entries = list.entries(&all_packages, READ_AND_RUN)?;
+    if entries.contains(&NO_INHERITANCE) && entries.iter().any(reaches_contents) {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// The SID of "ALL APPLICATION PACKAGES".
-fn all_app_packages() -> Result<[u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()]> {
-    let mut sid = [0; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
-    let mut size = SECURITY_MAX_SID_SIZE;
-    // SAFETY: the buffer has the largest size that a SID can have.
-    unsafe {
-        CreateWellKnownSid(
-            WinBuiltinAnyPackageSid,
-            None,
-            Some(PSID(sid.as_mut_ptr().cast())),
-            &mut size,
-        )?
-    };
-    Ok(sid)
+    let contents = SUB_CONTAINERS_AND_OBJECTS_INHERIT | INHERIT_ONLY;
+    let list = list.with(&all_packages, READ_AND_RUN, SET_ACCESS, contents)?;
+    let (kind, what) = (SE_FILE_OBJECT, DACL_SECURITY_INFORMATION);
+    // SAFETY: the pointer in `list` is valid for as long as `list`.
+    unsafe { SetNamedSecurityInfoW(&folder, kind, what, None, None, Some(list.acl), None).ok()? };
+    AccessList::of(&folder)?
+        .with(&all_packages, READ_AND_RUN, GRANT_ACCESS, NO_INHERITANCE)?
+        .set_on(&folder)
 }
 
 /// Gives this project's profile its job folder. Only the folder itself is changed and new files
 /// inherit it: walking through the files could follow a link that an earlier design left there.
-fn open_job_dir(folder: &Path, profile: PSID) -> Result<()> {
+fn open_job_dir(folder: &Path, profile: &Sid) -> Result<()> {
     let folder = HSTRING::from(folder);
-    // SAFETY: `descriptor` only points to `list`, and both live until the call is done.
-    unsafe {
-        if let Some(list) = AccessList::with(&folder, profile, FULL)? {
-            let mut descriptor = SECURITY_DESCRIPTOR::default();
-            let pointer = PSECURITY_DESCRIPTOR((&raw mut descriptor).cast());
-            InitializeSecurityDescriptor(pointer, SECURITY_DESCRIPTOR_REVISION)?;
-            SetSecurityDescriptorDacl(pointer, true, Some(list.acl()), false)?;
-            SetFileSecurityW(&folder, DACL_SECURITY_INFORMATION, pointer).ok()?;
-        }
+    let list = AccessList::of(&folder)?;
+    let entries = list.entries(profile, FULL)?;
+    let here = entries.iter().any(|flags| !flags.contains(INHERIT_ONLY));
+    if here && entries.iter().any(reaches_contents) {
+        return Ok(());
     }
-    Ok(())
+    let here_and_contents = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    list.with(profile, FULL, GRANT_ACCESS, here_and_contents)?
+        .set_on(&folder)
 }
 
-/// An access list allocated by Windows.
-struct AccessList(Owned<HLOCAL>);
+/// Whether new files and folders inside inherit an entry with these flags.
+fn reaches_contents(flags: &ACE_FLAGS) -> bool {
+    flags.contains(SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+}
+
+/// Says who may do what with a file or folder.
+struct AccessList {
+    /// Points into `_memory`.
+    acl: *mut ACL,
+    _memory: Owned<HLOCAL>,
+}
 
 impl AccessList {
-    fn acl(&self) -> *const ACL {
-        self.0.0.cast()
+    fn of(path: &HSTRING) -> Result<AccessList> {
+        let mut acl: *mut ACL = ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let (kind, what) = (SE_FILE_OBJECT, DACL_SECURITY_INFORMATION);
+        let result = Some(&raw mut acl);
+        // SAFETY: Windows fills in both pointers. `acl` points into `descriptor`, which the
+        // returned value owns.
+        let memory = unsafe {
+            GetNamedSecurityInfoW(path, kind, what, None, None, result, None, &mut descriptor)
+                .ok()?;
+            Owned::new(HLOCAL(descriptor.0))
+        };
+        if acl.is_null() {
+            let reason = "this folder has no access list";
+            return Err(Error::new(ERROR_NOT_SUPPORTED.to_hresult(), reason));
+        }
+        Ok(AccessList {
+            acl,
+            _memory: memory,
+        })
     }
 
-    /// The folder's access list with `access` added for `sid`, also for new files and folders
-    /// in it. `None` if it already says so, which keeps repeated starts from adding anything.
-    ///
-    /// # Safety
-    /// `sid` must point to a valid SID.
-    unsafe fn with(folder: &HSTRING, sid: PSID, access: u32) -> Result<Option<AccessList>> {
-        let mut current: *mut ACL = ptr::null_mut();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: `current` points into `descriptor`, which is freed when this returns. Windows
-        // copies `sid` and `current` into the new list, which the returned value frees.
+    /// A copy of the list with one more entry. `SET_ACCESS` replaces what `sid` had.
+    fn with(
+        &self,
+        sid: &Sid,
+        access: u32,
+        mode: ACCESS_MODE,
+        flags: ACE_FLAGS,
+    ) -> Result<AccessList> {
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: access,
+            grfAccessMode: mode,
+            grfInheritance: flags,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                ptstrName: PWSTR(sid.pointer().0.cast()),
+                ..Default::default()
+            },
+        };
+        let mut acl: *mut ACL = ptr::null_mut();
+        // SAFETY: Windows copies `self.acl` and `sid` into a new list, which is owned here.
         unsafe {
-            GetNamedSecurityInfoW(
-                folder,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                Some(&mut current),
-                None,
-                &mut descriptor,
-            )
-            .ok()?;
-            let _descriptor = Owned::new(HLOCAL(descriptor.0));
-            if current.is_null() {
-                return Err(Error::new(
-                    ERROR_NOT_SUPPORTED.to_hresult(),
-                    "this folder has no access list",
+            SetEntriesInAclW(Some(&[entry]), Some(self.acl), &mut acl).ok()?;
+            Ok(AccessList {
+                acl,
+                _memory: Owned::new(HLOCAL(acl.cast())),
+            })
+        }
+    }
+
+    /// Puts the list on this file or folder alone. What is already in a folder is not changed.
+    fn set_on(&self, path: &HSTRING) -> Result<()> {
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let pointer = PSECURITY_DESCRIPTOR((&raw mut descriptor).cast());
+        // SAFETY: `descriptor` only points to `self.acl`, and both outlive the calls.
+        unsafe {
+            InitializeSecurityDescriptor(pointer, SECURITY_DESCRIPTOR_REVISION)?;
+            SetSecurityDescriptorDacl(pointer, true, Some(self.acl), false)?;
+            SetFileSecurityW(path, DACL_SECURITY_INFORMATION, pointer).ok()
+        }
+    }
+
+    /// The inheritance flags of each entry that gives `sid` at least this access.
+    fn entries(&self, sid: &Sid, access: u32) -> Result<Vec<ACE_FLAGS>> {
+        let generic = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ.0,
+            GenericWrite: FILE_GENERIC_WRITE.0,
+            GenericExecute: FILE_GENERIC_EXECUTE.0,
+            GenericAll: FILE_ALL_ACCESS.0,
+        };
+        let mut found = Vec::new();
+        for index in 0..self.len() {
+            let Some((mut mask, flags)) = self.entry_of(index, sid)? else {
+                continue;
+            };
+            // SAFETY: both are valid locals.
+            unsafe { MapGenericMask(&mut mask, &generic) };
+            if mask & access == access {
+                found.push(ACE_FLAGS(
+                    flags.0 & (SUB_CONTAINERS_AND_OBJECTS_INHERIT | INHERIT_ONLY).0,
                 ));
             }
-            if allows(current, sid, access)? {
-                return Ok(None);
-            }
-            let entry = EXPLICIT_ACCESS_W {
-                grfAccessPermissions: access,
-                grfAccessMode: GRANT_ACCESS,
-                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                Trustee: TRUSTEE_W {
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    ptstrName: PWSTR(sid.0.cast()),
-                    ..Default::default()
-                },
-            };
-            let mut list: *mut ACL = ptr::null_mut();
-            SetEntriesInAclW(Some(&[entry]), Some(current), &mut list).ok()?;
-            Ok(Some(AccessList(Owned::new(HLOCAL(list.cast())))))
         }
+        Ok(found)
     }
-}
 
-/// Whether `list` gives `sid` this access to the folder itself and to new files and folders in
-/// it. These can be two entries, as in Program Files.
-///
-/// # Safety
-/// `list` and `sid` must point to a valid access list and SID.
-unsafe fn allows(list: *const ACL, sid: PSID, access: u32) -> Result<bool> {
-    let generic = GENERIC_MAPPING {
-        GenericRead: FILE_GENERIC_READ.0,
-        GenericWrite: FILE_GENERIC_WRITE.0,
-        GenericExecute: FILE_GENERIC_EXECUTE.0,
-        GenericAll: FILE_ALL_ACCESS.0,
-    };
-    let inherited = OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0;
-    let (mut here, mut inside) = (false, false);
-    // SAFETY: the index stays below the list's own count, and every entry of the checked type
-    // has the layout of ACCESS_ALLOWED_ACE with its SID starting at `SidStart`.
-    unsafe {
-        for index in 0..u32::from((*list).AceCount) {
-            let mut entry: *mut c_void = ptr::null_mut();
-            GetAce(list, index, &mut entry)?;
+    /// Takes out every entry that gives `sid` something. Returns whether there were any.
+    fn remove(&self, sid: &Sid) -> Result<bool> {
+        let before = self.len();
+        for index in (0..before).rev() {
+            if self.entry_of(index, sid)?.is_some() {
+                // SAFETY: the list is valid and owned by `self`, and `index` is below its length.
+                unsafe { DeleteAce(self.acl, index)? };
+            }
+        }
+        Ok(self.len() < before)
+    }
+
+    fn len(&self) -> u32 {
+        // SAFETY: `acl` is valid for as long as `self`.
+        unsafe { (*self.acl).AceCount.into() }
+    }
+
+    /// The access and flags of one entry, if it gives something to `sid`.
+    fn entry_of(&self, index: u32, sid: &Sid) -> Result<Option<(u32, ACE_FLAGS)>> {
+        let mut entry: *mut c_void = ptr::null_mut();
+        // SAFETY: GetAce checks the index. Every entry of the checked type has the layout of
+        // ACCESS_ALLOWED_ACE, with its SID starting at `SidStart`.
+        unsafe {
+            GetAce(self.acl, index, &mut entry)?;
             let entry: *const ACCESS_ALLOWED_ACE = entry.cast();
             let header = (*entry).Header;
-            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
-                continue;
-            }
             let entry_sid = PSID((&raw const (*entry).SidStart).cast_mut().cast());
-            let mut mask = (*entry).Mask;
-            MapGenericMask(&mut mask, &generic);
-            if EqualSid(entry_sid, sid).is_err() || mask & access != access {
-                continue;
-            }
-            let flags = u32::from(header.AceFlags);
-            here |= flags & INHERIT_ONLY_ACE.0 == 0;
-            inside |= flags & inherited == inherited;
+            let matches = u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+                && EqualSid(entry_sid, sid.pointer()).is_ok();
+            Ok(matches.then(|| ((*entry).Mask, ACE_FLAGS(header.AceFlags.into()))))
         }
     }
-    Ok(here && inside)
 }
 
 /// A job with our limits, and the port that receives its "out of memory" messages.
@@ -354,12 +448,12 @@ fn handle(owner: &impl AsRawHandle) -> HANDLE {
 fn start_process(
     python: &Path,
     job_dir: &Path,
-    profile: &Profile,
+    profile: &Sid,
     job: &OwnedHandle,
     pipes: &WorkerPipes,
 ) -> Result<OwnedHandle> {
     let capabilities = SECURITY_CAPABILITIES {
-        AppContainerSid: profile.0,
+        AppContainerSid: profile.pointer(),
         ..Default::default()
     };
     let jobs = [handle(job)];
@@ -368,10 +462,6 @@ fn start_process(
         handle(&pipes.stdout),
         handle(&pipes.stderr),
     ];
-    for pipe in inherited {
-        // SAFETY: the pipe is open for as long as `pipes` is borrowed.
-        unsafe { SetHandleInformation(pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
-    }
     let mut attributes = Attributes::new(3)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?; // in the job before any code runs
@@ -398,9 +488,12 @@ fn start_process(
     // DETACHED_PROCESS: no console, so no window.
     let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS;
     let mut started = PROCESS_INFORMATION::default();
+    // Other threads of the app may start programs of their own, which would also get any handle
+    // that can be inherited at that moment. So these can be only while the worker is created.
+    set_inheritable(&inherited, true)?;
     // SAFETY: every pointer refers to a local that outlives the call; the command line is
-    // writable and both it and the environment end in zero. The two new handles are owned here.
-    unsafe {
+    // writable and both it and the environment end in zero.
+    let created = unsafe {
         CreateProcessW(
             &HSTRING::from(python),
             Some(PWSTR(command_line.as_mut_ptr())),
@@ -410,12 +503,30 @@ fn start_process(
             flags,
             Some(environment.as_ptr().cast()),
             &HSTRING::from(job_dir),
-            &startup.StartupInfo,
+            ptr::from_ref(&startup).cast(), // the whole structure, as the flag above promises
             &mut started,
-        )?;
+        )
+    };
+    let _ = set_inheritable(&inherited, false); // they are closed right after this anyway
+    created?;
+    // SAFETY: both handles are new and owned here alone.
+    unsafe {
         drop(OwnedHandle::from_raw_handle(started.hThread.0));
         Ok(OwnedHandle::from_raw_handle(started.hProcess.0))
     }
+}
+
+fn set_inheritable(handles: &[HANDLE], on: bool) -> Result<()> {
+    let flags = if on {
+        HANDLE_FLAG_INHERIT
+    } else {
+        HANDLE_FLAGS(0)
+    };
+    for &handle in handles {
+        // SAFETY: this changes a flag of a handle; Windows refuses a handle that is not open.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, flags)? };
+    }
+    Ok(())
 }
 
 /// The worker's whole environment: what Windows and Python need, and nothing of the app's own,
@@ -565,51 +676,70 @@ impl Drop for Process {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Security::Isolation::DeleteAppContainerProfile;
+
     use super::*;
+
+    fn entries(folder: &Path, sid: &Sid, access: u32) -> Vec<ACE_FLAGS> {
+        let list = AccessList::of(&HSTRING::from(folder)).unwrap();
+        list.entries(sid, access).unwrap()
+    }
+
+    fn length(folder: &Path) -> u32 {
+        AccessList::of(&HSTRING::from(folder)).unwrap().len()
+    }
 
     #[test]
     fn repeated_starts_do_not_grow_the_access_lists() {
         let folder = tempfile::TempDir::new().unwrap();
-        let path = HSTRING::from(folder.path());
-        let profile = Profile::open("test-access-lists").unwrap();
-        // SAFETY: the profile's SID is valid.
-        let missing = || {
-            unsafe { AccessList::with(&path, profile.0, FULL) }
-                .unwrap()
-                .is_some()
+        let profile = Sid::of_project("test-access-lists").unwrap();
+        let all_packages = Sid::all_app_packages().unwrap();
+        let start = || {
+            open_job_dir(folder.path(), &profile).unwrap();
+            share_engine(folder.path()).unwrap();
+            length(folder.path())
         };
-        assert!(missing());
-        open_job_dir(folder.path(), profile.0).unwrap();
-        assert!(!missing());
-        share_engine(folder.path()).unwrap();
-        assert!(!missing());
+        let after_first = start();
+        assert_eq!(entries(folder.path(), &profile, FULL).len(), 1);
+        assert_eq!(entries(folder.path(), &all_packages, READ_AND_RUN).len(), 2);
+        assert_eq!((start(), start()), (after_first, after_first));
+        // SAFETY: plain call with a valid string.
+        unsafe { DeleteAppContainerProfile(&HSTRING::from("FtcCad.test-access-lists")).unwrap() };
     }
 
     #[test]
     fn a_half_set_engine_folder_is_repaired() {
-        let folder = tempfile::TempDir::new().unwrap();
-        let inside = folder.path().join("Lib");
-        fs::create_dir(&inside).unwrap();
-        let mut sid = all_app_packages().unwrap();
-        let all_packages = PSID(sid.as_mut_ptr().cast());
-        // The folder has its entry, but the change never got to what is inside.
-        open_job_dir(folder.path(), all_packages).unwrap();
-        let missing = |folder: &Path| {
-            let folder = HSTRING::from(folder);
-            // SAFETY: the SID is valid.
-            unsafe { AccessList::with(&folder, all_packages, READ_AND_RUN) }
+        let all_packages = Sid::all_app_packages().unwrap();
+        let contents = SUB_CONTAINERS_AND_OBJECTS_INHERIT | INHERIT_ONLY;
+        // The folder has one of these entries, but the change never got to what is inside.
+        for flags in [SUB_CONTAINERS_AND_OBJECTS_INHERIT, contents] {
+            let folder = tempfile::TempDir::new().unwrap();
+            let (inside, file) = (folder.path().join("Lib"), folder.path().join("Lib/os.py"));
+            fs::create_dir(&inside).unwrap();
+            fs::write(&file, "").unwrap();
+            let name = HSTRING::from(folder.path());
+            let list = AccessList::of(&name).unwrap();
+            list.with(&all_packages, READ_AND_RUN, GRANT_ACCESS, flags)
                 .unwrap()
-                .is_some()
-        };
-        assert!(!missing(folder.path()) && missing(&inside));
-        share_engine(folder.path()).unwrap();
-        assert!(!missing(&inside), "the engine stays broken");
+                .set_on(&name)
+                .unwrap();
+            assert!(entries(&inside, &all_packages, READ_AND_RUN).is_empty());
+
+            share_engine(folder.path()).unwrap();
+            for path in [folder.path(), &inside, &file] {
+                let usable = entries(path, &all_packages, READ_AND_RUN)
+                    .iter()
+                    .any(|flags| !flags.contains(INHERIT_ONLY));
+                assert!(usable, "{path:?} stays closed");
+            }
+        }
     }
 
     #[test]
-    fn a_link_is_refused_as_job_folder() {
+    fn a_link_or_missing_folder_is_refused_as_job_folder() {
         let folder = tempfile::TempDir::new().unwrap();
         let (target, link) = (folder.path().join("target"), folder.path().join("link"));
+        assert!(refuse_link(&target).is_err());
         fs::create_dir(&target).unwrap();
         let made = std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
@@ -617,6 +747,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
+        refuse_link(&target).unwrap();
         let cmd = WorkerCommand {
             python: target.clone(),
             engine_dir: target.clone(),
@@ -625,7 +756,7 @@ mod tests {
         };
         let result = crate::sandbox::spawn(&cmd, Limits::default()).map(|_| ());
         assert!(
-            matches!(&result, Err(SandboxError::Start(reason)) if reason.contains("link")),
+            matches!(&result, Err(SandboxError::Start(reason)) if reason.contains("is a link")),
             "{result:?}"
         );
     }
@@ -633,16 +764,9 @@ mod tests {
     #[test]
     fn program_files_needs_no_change() {
         // So an engine installed there works without administrator rights.
-        let folder = HSTRING::from(std::env::var_os("ProgramFiles").unwrap().as_os_str());
-        let mut all_packages = all_app_packages().unwrap();
-        // SAFETY: the SID is valid.
-        let list = unsafe {
-            AccessList::with(
-                &folder,
-                PSID(all_packages.as_mut_ptr().cast()),
-                READ_AND_RUN,
-            )
-        };
-        assert!(list.unwrap().is_none());
+        let folder = PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
+        let before = length(&folder);
+        share_engine(&folder).unwrap();
+        assert_eq!(length(&folder), before);
     }
 }

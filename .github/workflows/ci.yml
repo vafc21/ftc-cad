@@ -66,3 +66,15 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: app/src-tauri
         run: cargo test --locked --no-fail-fast -- --include-ignored --test-threads=1 --show-output
+      - name: TEMPORARY the profile folder test without its fix must fail
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        working-directory: app/src-tauri
+        run: |
+          $file = "src\sandbox\windows.rs"
+          $old = Get-Content $file
+          $new = $old | Where-Object { $_ -notmatch "close_profile_folder\(&profile\)" }
+          "lines removed: $($old.Count - $new.Count)"
+          Set-Content $file $new
+          Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Packages\ftccad.*"
+          cargo test --locked --test lockdown the_profiles_own_folder -- --nocapture

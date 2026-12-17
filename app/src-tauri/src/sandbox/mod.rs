@@ -4,6 +4,10 @@
 //!
 //! Everything the worker sends is untrusted: a design can forge its reply. Treat
 //! the reply as text to show or parse, and never open a path taken from it.
+//!
+//! Known gaps: a design can use every file on a drive without access lists (FAT32 and exFAT,
+//! so most memory sticks), can read the user's saved environment variables and the screen, and
+//! can leave data in its profile's registry key and in Windows' folders for error reports.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -37,8 +41,9 @@ pub struct WorkerCommand {
     /// 1 to 40 letters, digits and dashes. Each project has its own lock-down profile, and
     /// Windows ignores case in its name, so ids must differ in more than that.
     pub project_id: String,
-    /// The only folder the design can write to; it is also its temp and home folder. It must
-    /// exist. Files put in it before the project's first worker stay hidden from designs.
+    /// The only folder that is opened to the design for writing; it is also its temp and home
+    /// folder. It must exist. Files put in it before the project's first worker stay hidden
+    /// from designs.
     pub job_dir: PathBuf,
 }
 
@@ -160,8 +165,9 @@ impl LockedWorker {
         Ok(())
     }
 
-    /// Sends one JSON request and returns the reply line, which is untrusted. The process is
-    /// gone before this returns, so the design cannot change files that the app then reads.
+    /// Sends one JSON request and returns the reply line, which is untrusted. When this returns,
+    /// the log is complete and the process is gone, so the design cannot change files that the
+    /// app then reads.
     pub fn request(mut self, json: &str) -> Result<String, SandboxError> {
         self.wait_ready()?;
         // Line breaks in JSON are only ever spacing, and the worker reads one line.
@@ -170,7 +176,9 @@ impl LockedWorker {
         // fails, the worker is gone and the missing reply says so.
         let stdin = self.stdin.take();
         thread::spawn(move || stdin.map(|mut pipe| pipe.write_all(line.as_bytes())));
-        self.next_line(self.wall_time)
+        let reply = self.next_line(self.wall_time)?;
+        self.stop();
+        Ok(reply)
     }
 
     /// What the worker printed (the last 64 KiB), for the app's log. Never show it to the user.

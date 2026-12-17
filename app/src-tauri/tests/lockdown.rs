@@ -326,7 +326,7 @@ fn folders_in(folder: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// A virtual disk with a FAT32 and an exFAT drive. It is taken away when this is dropped.
+/// A virtual disk with an NTFS, a FAT32 and an exFAT drive, taken away when this is dropped.
 struct MemoryStick {
     file: PathBuf,
     drives: Vec<PathBuf>,
@@ -337,25 +337,31 @@ impl MemoryStick {
     fn attach() -> MemoryStick {
         let folder = TempDir::new().unwrap();
         let file = folder.path().join("stick.vhd");
-        let mut free = ('F'..='Z').filter(|letter| !Path::new(&format!(r"{letter}:\")).exists());
-        let (fat32, exfat) = (free.next().unwrap(), free.next().unwrap());
+        let mut commands = format!(
+            "create vdisk file=\"{}\" maximum=300\nattach vdisk\n",
+            file.display()
+        );
+        let free = ('F'..='Z').filter(|letter| !Path::new(&format!(r"{letter}:\")).exists());
+        let mut drives = Vec::new();
+        for (letter, system) in free.zip(["ntfs", "fat32", "exfat"]) {
+            commands += &format!(
+                "create partition primary size=90\nformat fs={system} quick\nassign letter={letter}\n"
+            );
+            drives.push(format!(r"{letter}:\").into());
+        }
         let stick = MemoryStick {
-            drives: [fat32, exfat]
-                .map(|letter| format!(r"{letter}:\").into())
-                .into(),
             file,
+            drives,
             _folder: folder,
         };
-        stick.diskpart(&format!(
-            "create vdisk file=\"{}\" maximum=200\nattach vdisk\n\
-             create partition primary size=90\nformat fs=fat32 quick\nassign letter={fat32}\n\
-             create partition primary\nformat fs=exfat quick\nassign letter={exfat}\n",
-            stick.file.display()
-        ));
+        assert!(
+            stick.diskpart(&commands),
+            "diskpart needs administrator rights"
+        );
         stick
     }
 
-    fn diskpart(&self, commands: &str) {
+    fn diskpart(&self, commands: &str) -> bool {
         let script = self.file.with_extension("txt");
         fs::write(&script, commands).unwrap();
         let output = Command::new("diskpart")
@@ -363,49 +369,42 @@ impl MemoryStick {
             .arg(&script)
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "diskpart needs administrator rights: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        if !output.status.success() {
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+        }
+        output.status.success()
     }
 }
 
 impl Drop for MemoryStick {
     fn drop(&mut self) {
-        let select = format!(
+        self.diskpart(&format!(
             "select vdisk file=\"{}\"\ndetach vdisk\n",
             self.file.display()
-        );
-        self.diskpart(&select);
+        ));
     }
 }
 
-/// Memory sticks and cards use FAT32 or exFAT, which cannot store who may use a file.
+/// Most memory sticks use FAT32 or exFAT, which cannot store who may use a file.
 #[test]
 #[ignore = "needs administrator rights, to attach a virtual disk"]
 fn memory_sticks_are_closed() {
     let stick = MemoryStick::attach();
     let project = Project::new("stick");
     for drive in &stick.drives {
+        println!("drive {drive:?}");
         let (file, new_file) = (drive.join("private.txt"), drive.join("new.txt"));
         fs::write(&file, "private").unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "private");
-        assert_eq!(
-            fs::read_dir(drive)
-                .unwrap()
-                .filter(|e| e.as_ref().unwrap().file_name() == "private.txt")
-                .count(),
-            1
-        );
-        assert_denied(&project.blocked("pass", &format!("open({}).read()", py(&file))));
+        assert!(fs::read_dir(drive).unwrap().count() > 0);
+        assert_denied(&project.blocked("import os", &format!("os.listdir({})", py(drive))));
         assert_denied(&project.blocked("pass", &format!(r#"open({}, "a").write("x")"#, py(&file))));
         assert_denied(&project.blocked(
             "pass",
             &format!(r#"open({}, "w").write("x")"#, py(&new_file)),
         ));
         assert_denied(&project.blocked("import os", &format!("os.remove({})", py(&file))));
-        assert_denied(&project.blocked("import os", &format!("os.listdir({})", py(drive))));
+        assert_denied(&project.blocked("pass", &format!("open({}).read()", py(&file))));
         assert_eq!(fs::read_to_string(&file).unwrap(), "private");
         assert!(!new_file.exists());
     }
