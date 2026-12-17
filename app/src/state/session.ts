@@ -297,7 +297,8 @@ function withMessage(session: SessionState, message: JobStateMessage | JobPropos
   }
   if (session.proposal) return session;
   const { source, report, base_version: baseVersion } = message;
-  // After a reconnect the end of a job comes before its change, so that it may already count as read.
+  // Servers before 7f3ded1 sent the end of a job before its change after a reconnect, so that it may
+  // already count as read.
   return withJob({ ...session, proposal: { source, report, baseVersion, isKeeping: false } }, { settled: undefined });
 }
 

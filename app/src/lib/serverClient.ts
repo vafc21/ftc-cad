@@ -50,6 +50,8 @@ export class ServerError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** It is worth asking again: there was no answer, the server had a problem, or the answer made no sense. */
+    readonly isPassing = status === 0 || status >= 500,
   ) {
     super(message);
   }
@@ -254,7 +256,11 @@ export class ServerClient {
       const said = object<{ error: string }>({ error: text })(data) ? data.error.slice(0, MAX_ERROR) : PROBLEM;
       throw new ServerError(status, said);
     }
-    if (!check(data)) throw new ServerError(status, NONSENSE);
+    if (!check(data)) {
+      // Without its content, which could be anything.
+      console.error(`The server's answer to ${body ? "POST" : "GET"} ${path} has another shape.`);
+      throw new ServerError(status, NONSENSE, true);
+    }
     return data;
   }
 
@@ -308,7 +314,14 @@ export class ServerClient {
     if (this.#connection?.id !== undefined) this.#expectWithin(SILENCE_MS); // pings count too
     if (type !== "Text" || typeof data !== "string") return;
     const parsed = parseServerMessage(data);
-    if (parsed) this.#tell(parsed);
+    if (parsed) return this.#tell(parsed);
+    const unread = (parseJson(data) ?? {}) as { type?: unknown; call_id?: unknown };
+    console.error(`The server sent a message that this app can't read: ${String(unread.type).slice(0, 40)}`);
+    const { call_id } = unread;
+    if (unread.type === "tool.call" && uuid(call_id)) {
+      const message = "The app can't read this call. Update the app and the server.";
+      this.send({ type: "tool.result", call_id, ok: false, error: { kind: "bad_call", message, line: null } });
+    }
   }
 
   /** The connection counts as dead if nothing comes for this long. */

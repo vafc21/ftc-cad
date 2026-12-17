@@ -64,7 +64,7 @@ const JOB_RUNS = "This project already has a job running.";
 const ANSWER_MS = 30_000;
 /** After a reconnect the server first sends all that it has. If a message got there, its job is among it. */
 const REPLAY_MS = 10_000;
-/** After a reconnect `done` comes before the change, so an answer without one is not read at once. */
+/** A change can come some time after `done`, so an answer without one is not read at once. */
 const READ_MS = 10_000;
 const RETRY_MS = 5_000;
 /** How long the start waits for the last project before the example is shown. */
@@ -283,9 +283,9 @@ export class Workspace {
   }
 
   /** Unless it would fail again. Without a connection, the next one does it. */
-  #refreshLater({ status }: ServerError): void {
+  #refreshLater({ isPassing }: ServerError): void {
     clearTimeout(this.#timers.retry);
-    if (this.#client?.status !== "on" || (status !== 0 && status < 500)) return;
+    if (this.#client?.status !== "on" || !isPassing) return;
     this.#timers.retry = setTimeout(() => void this.#refresh(), RETRY_MS);
   }
 
@@ -571,8 +571,8 @@ export class Workspace {
   #watchReading(): void {
     const session = openSession(this.#state);
     const job = session?.job;
-    // After a reconnect the change comes after `done`. So if the connection was away since, the change
-    // may be missing until the server has told all of it again.
+    // If the connection was away since, the change may be missing until the server has told all of it
+    // again. Servers before 7f3ded1 also sent it after `done` then.
     const mayLackChange = job?.state === "done" && !this.#ended.has(job.id);
     const isUnread = job && isFinal(job.state) && !job.settled && !session.proposal && !mayLackChange;
     if (isUnread && this.#reading === job.id) return;

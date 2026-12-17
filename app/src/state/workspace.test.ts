@@ -46,6 +46,7 @@ afterEach(() => {
   workspace.stop();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const seconds = (count: number) => vi.advanceTimersByTimeAsync(count * 1000);
@@ -200,6 +201,16 @@ test("as long as there is no list of models, it says so", async () => {
   await started();
   await workspace.open(CLAW);
   expect(whyNotSend(workspace.getState())).toBe("The list of models has not arrived yet.");
+});
+
+test("a list of models that can't be read is asked for again", async () => {
+  vi.spyOn(console, "error").mockReturnValue();
+  server.models = [{ id: "opus" }];
+  await started();
+  expect(workspace.getState().models).toEqual([]);
+  server.models = MODELS;
+  await seconds(5);
+  expect(workspace.getState().models).toHaveLength(MODELS.length);
 });
 
 test("a last project that is gone does not block the start", async () => {

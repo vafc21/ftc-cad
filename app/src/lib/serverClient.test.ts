@@ -42,6 +42,7 @@ afterEach(() => {
   client.close();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const seconds = (count: number) => vi.advanceTimersByTimeAsync(count * 1000);
@@ -52,6 +53,7 @@ async function connected() {
 }
 
 test("it connects with the key and passes messages on, without those that it can't read", async () => {
+  const log = vi.spyOn(console, "error").mockReturnValue();
   expect(client.status).toBe("off");
   await connected();
   server.send(running, { type: "job.news" } as any, { ...running, state: 5 } as any, {
@@ -61,6 +63,27 @@ test("it connects with the key and passes messages on, without those that it can
   });
   server.sendRaw({ type: "Binary", data: [1] });
   expect(messages).toEqual([running, { type: "job.text", job_id: JOB, text: ODD }]);
+  // What it could not read is in the log, without what it said.
+  expect(log.mock.calls).toEqual([
+    ["The server sent a message that this app can't read: job.news"],
+    ["The server sent a message that this app can't read: job.state"],
+  ]);
+});
+
+test("a tool call that can't be read is answered, or the assistant would wait forever", async () => {
+  vi.spyOn(console, "error").mockReturnValue();
+  await connected();
+  server.send({ type: "tool.call", call_id: CALL, job_id: JOB, source: 5 } as any);
+  expect(server.received).toEqual([
+    {
+      type: "tool.result",
+      call_id: CALL,
+      ok: false,
+      error: { kind: "bad_call", message: "The app can't read this call. Update the app and the server.", line: null },
+    },
+  ]);
+  server.send({ type: "tool.call", call_id: "x" } as any); // nothing to answer to
+  expect(server.received).toHaveLength(1);
 });
 
 test("messages that come before the connection has its number are not lost", async () => {
@@ -415,10 +438,12 @@ test.for([
   ["nonsense", { status: 200, body: "{" }, 200, "The server's answer makes no sense to this app."],
   ["another shape", json(200, [{ id: 5 }]), 200, "The server's answer makes no sense to this app."],
 ] as const)("%s is told in plain words", async ([, answer, status, message]) => {
+  const log = vi.spyOn(console, "error").mockReturnValue();
   server.intercept = () => answer;
   const error = await client.models().catch((error) => error);
   expect(error).toBeInstanceOf(ServerError);
   expect(error).toMatchObject({ status, message });
+  if (status === 200) expect(log).toHaveBeenCalledExactlyOnceWith("The server's answer to GET /models has another shape.");
 });
 
 test("a request that nobody answers ends after 20 seconds", async () => {
