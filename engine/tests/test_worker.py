@@ -120,6 +120,30 @@ def test_print_in_design_does_not_break_reply(worker, tmp_path):
     assert reply["ok"] is True
 
 
+def test_what_a_design_prints_is_in_the_log_when_the_reply_arrives(worker, tmp_path):
+    # The app ends the worker as soon as it has the reply, so later output would be lost.
+    source = PLATE + '\nprint("no line end", end="")\n'
+    w = worker()
+    assert json.loads(w.read_line()) == {"ready": True}
+    w.send_raw(json.dumps(run_request(source, tmp_path)).encode() + b"\n")
+    assert json.loads(w.read_line())["ok"] is True
+    w.proc.kill()
+    assert b"no line end" in w.proc.stderr.read()
+
+
+def test_what_a_design_prints_is_in_the_log_when_it_is_stopped(worker, tmp_path):
+    w = worker()
+    assert json.loads(w.read_line()) == {"ready": True}
+    source = PLATE + '\nprint("before the loop")\nwhile True: pass\n'
+    w.send_raw(json.dumps(run_request(source, tmp_path)).encode() + b"\n")
+    assert b"before the loop" in w.proc.stderr.readline()
+
+
+def test_design_that_closes_its_output_still_gets_a_reply(worker, tmp_path):
+    reply = worker().request(run_request(PLATE + "\nimport sys\nsys.stdout.close()\n", tmp_path))
+    assert reply["ok"] is True
+
+
 def test_design_cannot_hijack_stdout_or_leave_threads(worker, tmp_path):
     source = PLATE + '''
 import atexit, os, sys, threading, time

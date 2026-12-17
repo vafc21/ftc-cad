@@ -30,6 +30,15 @@ def _log_traceback() -> None:
     _log(traceback.format_exc())
 
 
+def _flush_output() -> None:
+    """Hand over what the design printed. It may have closed or replaced these streams."""
+    for stream in (sys.stdout, sys.__stdout__, sys.stderr, sys.__stderr__):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
 def _send(stream, reply: dict) -> None:
     try:
         text = json.dumps(reply, ensure_ascii=False, allow_nan=False)
@@ -100,8 +109,10 @@ def _write(export, shape, path: str) -> None:
 def main() -> int:
     reply_fd = os.dup(1)
     os.dup2(2, 1)
-    for stream in (sys.stdout, sys.stderr):  # design prints must not fail on odd characters
-        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    # Design prints must not fail on odd characters, and each line goes out at once, so that the
+    # log also has the output of a design that is stopped.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace", line_buffering=True)
     reply = open(reply_fd, "w", encoding="utf-8", errors="replace", newline="\n")
     requests = io.TextIOWrapper(os.fdopen(os.dup(0), "rb"), encoding="utf-8", newline=None)
 
@@ -126,6 +137,7 @@ def main() -> int:
     except BaseException:  # design code can raise anything, even KeyboardInterrupt
         _log_traceback()
         result = _error("internal", INTERNAL_MESSAGE)
+    _flush_output()  # first, because the app ends this process when it has the reply
     _send(reply, result)
     return 0
 
@@ -137,9 +149,5 @@ if __name__ == "__main__":
     except BaseException:
         _log_traceback()
     finally:
-        for stream in (sys.stderr, sys.__stderr__):
-            try:
-                stream.flush()
-            except Exception:
-                pass
+        _flush_output()
         os._exit(code)  # a leftover design thread or atexit hook must not keep us alive or print
