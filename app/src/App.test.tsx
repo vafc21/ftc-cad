@@ -5,7 +5,7 @@ import { render } from "vitest-browser-react";
 import { App } from "./App";
 import type { EngineError, Report } from "./lib/engine";
 import plate from "./lib/plate.py?raw";
-import { answer, changed, plateGlb } from "./testing";
+import { answer, changed, frames, plateGlb } from "./testing";
 
 /** The Rust side of the app. */
 const runDesign = vi.fn();
@@ -96,15 +96,23 @@ test("a design that fails keeps the last good model, with its numbers and export
 });
 
 test("only the newest design counts when several run", async () => {
-  const runs = [Promise.withResolvers<ArrayBuffer>(), Promise.withResolvers<ArrayBuffer>()];
-  runDesign.mockReturnValueOnce(runs[0].promise).mockReturnValueOnce(runs[1].promise);
-  const project = { id: "claw", name: "Claw", source: "old" };
+  const runs = [1, 2, 3].map(() => Promise.withResolvers<ArrayBuffer>());
+  for (const run of runs) runDesign.mockReturnValueOnce(run.promise);
+  const project = { id: "claw", name: "Claw", source: "first" };
   const { rerender } = await render(<App project={project} />);
-  await rerender(<App project={{ ...project, source: "new" }} />);
+  await rerender(<App project={{ ...project, source: "second" }} />);
+  await rerender(<App project={{ ...project, source: "third" }} />);
   runs[0].reject(failure);
-  runs[1].resolve(plateAnswer(await plateGlb()));
+  await frames(5);
+  expect(page.getByRole("alert").query()).toBeNull();
+  await expect.element(page.getByText("Starting the CAD engine")).toBeVisible();
+
+  const glb = await plateGlb();
+  runs[2].resolve(plateAnswer(glb));
   await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
-  await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+  runs[1].resolve(answer(JSON.stringify({ ...report, total_size: [1, 2, 3] }), glb));
+  await frames(5);
+  await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
 });
 
 test("a model that can't be drawn says so", async () => {

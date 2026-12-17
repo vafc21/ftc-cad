@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { commands } from "vitest/browser";
 import { Viewer } from "./Viewer";
@@ -96,6 +97,12 @@ test("of two loads at once, the last one is shown", async () => {
   await viewer.load(plate);
   await frames(2);
   const image = canvas.toDataURL();
+  // The first file takes longer to read.
+  const read = GLTFLoader.prototype.parseAsync;
+  vi.spyOn(GLTFLoader.prototype, "parseAsync").mockImplementationOnce(async function (this: GLTFLoader, ...file) {
+    await frames(5);
+    return read.apply(this, file);
+  });
   const [first, last] = await Promise.all([viewer.load(large), viewer.load(plate)]);
   expect(sizeOf(first)[0]).toBeCloseTo(120, 2);
   expect(sizeOf(last)[0]).toBeCloseTo(60, 2);

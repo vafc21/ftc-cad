@@ -4,6 +4,7 @@
 //! The app opens only paths that it chose itself, refuses links, and takes only the known
 //! fields out of the reply.
 
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -58,10 +59,19 @@ pub struct Hole {
     pub depth: f64,
 }
 
-#[derive(Debug)]
 pub struct Model {
     pub report: Report,
     pub glb: Vec<u8>,
+}
+
+impl fmt::Debug for Model {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let glb = format_args!("{} bytes", self.glb.len());
+        f.debug_struct("Model")
+            .field("report", &self.report)
+            .field("glb", &glb)
+            .finish()
+    }
 }
 
 impl Model {
@@ -490,7 +500,8 @@ mod tests {
     #[test]
     fn links_to_folders_are_never_followed() {
         let folder = TempDir::new().unwrap();
-        let path = |name: &str| folder.path().join(name);
+        // Not with slashes: the command that makes junctions takes them for switches.
+        let path = |name: &str| folder.path().join(name.split('/').collect::<PathBuf>());
         fs::create_dir_all(path("precious/run-1")).unwrap();
         fs::write(path("precious/run-1/model.glb"), "keep").unwrap();
         assert!(read_result(&path("precious/run-1/model.glb")).is_ok());

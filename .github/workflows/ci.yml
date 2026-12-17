@@ -27,6 +27,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Compiling Tauri takes minutes, so the compiled libraries are kept. Without these extras they are
+# much smaller and quicker to make.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 jobs:
   engine:
     runs-on: ubuntu-latest
@@ -71,6 +77,9 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
+            app/src-tauri/target/debug/.fingerprint
+            app/src-tauri/target/debug/build
+            app/src-tauri/target/debug/deps
           key: cargo-linux-${{ hashFiles('app/src-tauri/Cargo.lock') }}
       - name: App tests
         working-directory: app/src-tauri
@@ -92,6 +101,9 @@ jobs:
           path: |
             ~\.cargo\registry\index
             ~\.cargo\registry\cache
+            app\src-tauri\target\debug\.fingerprint
+            app\src-tauri\target\debug\build
+            app\src-tauri\target\debug\deps
           key: cargo-windows-${{ hashFiles('app/src-tauri/Cargo.lock') }}
       - name: Bundle the engine
         shell: powershell # the one that comes with Windows

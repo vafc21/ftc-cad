@@ -84,7 +84,8 @@ fn python() -> PathBuf {
 /// The plate of engine/tests/designs.py, with `setup` run before it is built.
 fn plate(setup: &str) -> String {
     let plate = include_str!("../../src/lib/plate.py");
-    plate.replace("def build(s):\n", &format!("{setup}\ndef build(s):\n"))
+    assert!(plate.contains("def build(s):"));
+    plate.replace("def build(s):", &format!("{setup}\ndef build(s):"))
 }
 
 #[test]
@@ -315,16 +316,27 @@ mod fakes {
 
         /// The process ids of the workers so far, once there are at least `count`.
         fn starts(&self, count: usize) -> Vec<String> {
-            let begin = Instant::now();
-            loop {
-                let text = fs::read_to_string(self.path("starts")).unwrap_or_default();
-                if text.lines().count() >= count {
-                    return text.lines().map(str::to_string).collect();
-                }
-                assert!(begin.elapsed() < Duration::from_secs(20), "{text:?}");
-                sleep(Duration::from_millis(10));
-            }
+            let read = || fs::read_to_string(self.path("starts")).unwrap_or_default();
+            wait_until("workers to start", || read().lines().count() >= count);
+            read().lines().map(str::to_string).collect()
         }
+    }
+
+    /// Waits for at most 20 s.
+    fn wait_until(what: &str, is_true: impl Fn() -> bool) {
+        let begin = Instant::now();
+        while !is_true() {
+            assert!(
+                begin.elapsed() < Duration::from_secs(20),
+                "waited too long for {what}"
+            );
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn is_running(pid: &str) -> bool {
+        let output = Command::new("kill").args(["-0", pid]).output().unwrap();
+        output.status.success()
     }
 
     /// One line that answers with this JSON.
@@ -481,9 +493,7 @@ mod fakes {
             good_reply()
         ));
         bench.run().unwrap();
-        while !bench.path("died").exists() {
-            sleep(Duration::from_millis(10));
-        }
+        wait_until("the warm worker to end", || bench.path("died").exists());
         sleep(Duration::from_millis(200));
         bench.run().unwrap();
         assert_eq!(bench.log(), "");
@@ -553,13 +563,14 @@ mod fakes {
         bench.run().unwrap();
         let first = bench.starts(2)[1].clone();
         bench.engine.run_design("other", "source", None).unwrap();
-        wait_until_gone(&first);
+        wait_until("the first project's worker to end", || !is_running(&first));
+        bench.run().unwrap(); // back to the first project, whose folder is still there
         let folders = fs::read_to_string(bench.path("folders")).unwrap();
         let names: Vec<_> = folders
             .lines()
             .map(|folder| Path::new(folder).file_name().unwrap().to_str().unwrap())
             .collect();
-        assert_eq!(names, ["fake", "other"]);
+        assert_eq!(names, ["fake", "other", "fake"]);
     }
 
     #[test]
@@ -667,22 +678,5 @@ mod fakes {
             "{log:?}"
         );
         assert!(!log.contains(['\r', '\u{1b}']), "{log:?}");
-    }
-
-    fn wait_until_gone(pid: &str) {
-        let begin = Instant::now();
-        while Command::new("kill")
-            .args(["-0", pid])
-            .output()
-            .unwrap()
-            .status
-            .success()
-        {
-            assert!(
-                begin.elapsed() < Duration::from_secs(20),
-                "{pid} still runs"
-            );
-            sleep(Duration::from_millis(10));
-        }
     }
 }

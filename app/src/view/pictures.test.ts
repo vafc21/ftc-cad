@@ -100,7 +100,7 @@ test("the background is light in the dark theme too", async () => {
   for (const picture of [iso, front]) expect(brightness(picture.at(0, 0))).toBeGreaterThan(230);
 });
 
-test("the visible view is not disturbed, however often pictures are taken", async () => {
+test("the visible view is not disturbed, and the pictures' drawing is freed", async () => {
   const canvas = document.createElement("canvas");
   canvas.style.cssText = "width: 400px; height: 300px";
   document.body.append(canvas);
@@ -109,7 +109,12 @@ test("the visible view is not disturbed, however often pictures are taken", asyn
   viewer.onLost = lost;
   const glb = await plateGlb();
   await viewer.load(glb);
-  for (let i = 0; i < 18; i++) await takePictures(glb); // Chrome allows 16 drawings at once
+  const drawings = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+  await takePictures(glb);
+  const contexts = drawings.mock.results.map((result) => result.value).filter(Boolean);
+  expect(contexts.length).toBeGreaterThan(0);
+  // Only a few can exist at once. One too many would end the oldest, which is the visible view.
+  for (const context of contexts) expect(context.isContextLost()).toBe(true);
   expect(canvas.getContext("webgl2")!.isContextLost()).toBe(false);
   expect(lost).not.toHaveBeenCalled();
   viewer.dispose();

@@ -1,5 +1,6 @@
 /* A calm tool: grey surfaces with thin lines between them. The blue is that of the layout fluid
-   that machinists mark parts with. Only the main button and the focus ring have it. */
+   that machinists mark parts with. Only what matters now has it: the main button, the focus
+   ring and the progress bar. */
 :root {
   color-scheme: light dark;
   --surface: #f6f7f8;
