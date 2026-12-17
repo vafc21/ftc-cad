@@ -35,7 +35,7 @@ def _flush_output() -> None:
     for stream in (sys.stdout, sys.__stdout__, sys.stderr, sys.__stderr__):
         try:
             stream.flush()
-        except Exception:
+        except BaseException:  # the design's own stream can raise anything
             pass
 
 

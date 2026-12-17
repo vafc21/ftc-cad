@@ -97,6 +97,9 @@ def _check_layout(namespace: dict) -> None:
     poses = namespace["POSES"]
     if not isinstance(poses, dict) or not all(isinstance(p, dict) for p in poses.values()):
         raise DesignError("format", "POSES must be a dict of pose name to a dict.")
+    for pose in poses:
+        if not isinstance(pose, str):
+            raise DesignError("format", f"POSES entry {pose!r} must have a text name.")
     for pose in ("start", "extended"):
         if pose not in poses:
             raise DesignError("format", f"POSES must contain {pose!r}.")

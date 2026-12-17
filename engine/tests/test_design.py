@@ -84,6 +84,25 @@ def test_non_number_size_is_format_error():
     assert e.value.kind == "format"
 
 
+@pytest.mark.parametrize("name", ["1", "None", "2.5", '("a", "b")'])
+def test_names_that_are_not_text_are_format_errors(name):
+    for source in (
+        PLATE.replace('"extended": {}', f'"extended": {{}}, {name}: {{}}'),
+        PLATE.replace('"hole": 5.0', f'"hole": 5.0, {name}: 1.0'),
+        PLATE.replace('{"plate": plate}', f"{{{name}: plate}}"),
+    ):
+        assert source != PLATE
+        with pytest.raises(DesignError) as e:
+            build_design(source)
+        assert e.value.kind == "format"
+
+
+def test_pose_name_that_is_not_text_is_named_in_the_message():
+    with pytest.raises(DesignError) as e:
+        build_design(PLATE.replace('"extended": {}', '"extended": {}, 1: {}'))
+    assert e.value.message == "POSES entry 1 must have a text name."
+
+
 def test_build_must_return_dict_of_shapes():
     for body in ('    return Box(1, 1, 1)\n', '    return {"a": 5}\n', '    return None\n'):
         with pytest.raises(DesignError) as e:

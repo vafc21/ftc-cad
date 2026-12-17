@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import struct
 import subprocess
@@ -101,6 +102,57 @@ def test_run_writes_glb_and_report(worker, tmp_path):
     assert "plate" in glb_node_names(tmp_path / "model.glb")
 
 
+ODD_BUT_HONEST = '''from build123d import *
+from enum import Enum
+import numpy as np
+class Name(str, Enum):
+    ARM = "arm"
+SIZES = {"width": 60, "angle": -0.0, "big": 1e300, Name.ARM: np.float64(2.5)}
+CONNECTIONS = [{}, {"a": Name.ARM, "b": object()}]
+POSES = {"start": {}, "extended": {1: object()}, Name.ARM: {}}
+def build(s):
+    plate = Box(s["width"], 40, 6) - Cylinder(2.5, 20)
+    loose = Compound(children=[Box(1, 1, 1), Pos(50, 0, 0) * Sphere(2)])
+    return {Name.ARM: plate, "loose é": loose, "": Pos(0, 0, 50) * Box(1e-3, 1e-3, 1e-3)}
+'''
+
+
+def test_every_field_of_an_honest_report_has_the_type_the_app_expects(worker, tmp_path):
+    """The app (app/src-tauri/src/engine.rs) refuses the whole report if one type is wrong."""
+    reply = worker().request(run_request(ODD_BUT_HONEST, tmp_path))
+    assert reply["ok"] is True, reply
+    report = reply["report"]
+
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    def vector(value):
+        return len(value) == 3 and all(map(number, value))
+
+    assert set(report) == {"sizes", "total_size", "parts", "holes", "poses", "connections"}
+    assert all(number(value) for value in report["sizes"].values())
+    assert list(report["sizes"])[-1] == "arm"
+    assert vector(report["total_size"])
+    assert [part["name"] for part in report["parts"]] == ["arm", "loose é", ""]
+    for part in report["parts"]:
+        assert vector(part["size"]) and number(part["volume"]) and type(part["valid"]) is bool
+    assert report["holes"]
+    for hole in report["holes"]:
+        assert type(hole["part"]) is str and number(hole["diameter"]) and number(hole["depth"])
+        assert vector(hole["center"]) and vector(hole["axis"])
+    assert report["poses"] == ["start", "extended", "arm"]
+    assert report["connections"] == 2
+
+
+@pytest.mark.parametrize("source", [
+    "", "\n\n  x = 1", "x = (", "x = '", "def f(:\n", "x = 1\n\ty = 2", "\0", "(" * 300, "\\",
+    "return 1", "x = 08", "f'{a b}'", "def f():\n", "nonlocal x", "# coding: nope\nx = (",
+])
+def test_the_line_of_a_syntax_error_is_a_line_number_or_nothing(worker, tmp_path, source):
+    error = worker().request(run_request(source, tmp_path))["error"]
+    assert error["line"] is None or (type(error["line"]) is int and error["line"] >= 0), error
+
+
 def test_run_applies_size_overrides(worker, tmp_path):
     reply = worker().request(run_request(PLATE, tmp_path, {"width": 80}))
     assert reply["report"]["total_size"] == [80, 40, 6]
@@ -141,6 +193,19 @@ def test_what_a_design_prints_is_in_the_log_when_it_is_stopped(worker, tmp_path)
 
 def test_design_that_closes_its_output_still_gets_a_reply(worker, tmp_path):
     reply = worker().request(run_request(PLATE + "\nimport sys\nsys.stdout.close()\n", tmp_path))
+    assert reply["ok"] is True
+
+
+@pytest.mark.parametrize("error", ["SystemExit", "KeyboardInterrupt", "ValueError"])
+def test_output_that_fails_when_flushed_still_gets_a_reply(worker, tmp_path, error):
+    source = PLATE + f'''
+import sys
+class Output:
+    def write(self, text): return len(text)
+    def flush(self): raise {error}
+sys.stdout = sys.stderr = Output()
+'''
+    reply = worker().request(run_request(source, tmp_path))
     assert reply["ok"] is True
 
 
