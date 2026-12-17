@@ -96,6 +96,13 @@ test("a limit that started again since the reading has no number", () => {
   expect(line(both)).toEqual(["Claude", 62, "62% left this week · 10 h ago", "old"]);
 });
 
+test("the times are counted by the server's clock, which can differ from this computer's", () => {
+  // This computer is an hour ahead. By its clock the limit would have started again 30 min ago, by the
+  // server's it starts in 30 min.
+  const usage = claude([limit(95, { resets_at: new Date(NOW - 30 * MINUTE).toISOString() })], 4);
+  expect(line(usage)).toEqual(["Claude", 5, "5% left until 14:40 · 4 min ago", "low"]);
+});
+
 test("what is not known is not a number", () => {
   const unknown = ["Claude", null, "usage not known"];
   expect(line(null)).toEqual(unknown);

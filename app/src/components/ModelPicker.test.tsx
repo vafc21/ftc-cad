@@ -20,16 +20,18 @@ beforeEach(() => {
 });
 
 type Running = { model?: string; effort?: Effort };
-function Dock({ running, ...change }: Partial<typeof state> & { running?: Running }) {
+function Dock({ running, isTall, ...change }: Partial<typeof state> & { running?: Running; isTall?: boolean }) {
   const dock = useRef<HTMLDivElement>(null);
   const message = useRef<HTMLTextAreaElement>(null);
   return (
     <div className="app">
+      <header className="top" />
       <aside className="assistant">
         <div className="chat" />
         <div className="dock" ref={dock}>
           <div className="strip">
             <button type="button">Stop</button>
+            {isTall && <p style={{ height: 220 }}>Change ready, with many lines.</p>}
           </div>
           <textarea aria-label="Message" ref={message} />
           <div className="send">
@@ -165,6 +167,16 @@ test("a server that knows neither ranks nor usage still gives a list", async () 
   await expect.element(list.getByText("The list of models has not arrived yet.")).toBeVisible();
 });
 
+test("in a small window it may cover the top of the block, but never the message", async () => {
+  await page.viewport(911, 480);
+  await render(<Dock isTall />);
+  await open();
+  const box = list.element().getBoundingClientRect();
+  expect(box.bottom).toBeLessThanOrEqual(message.element().getBoundingClientRect().top + 1);
+  expect(box.bottom).toBeGreaterThan(page.getByRole("button", { name: "Stop" }).element().getBoundingClientRect().top);
+  expect(box.height).toBeGreaterThan(200);
+});
+
 test.for([
   [1366, 768],
   [911, 480],
@@ -175,7 +187,7 @@ test.for([
   const box = list.element().getBoundingClientRect();
   const text = message.element().getBoundingClientRect();
   expect(box.bottom).toBeLessThanOrEqual(text.top + 1);
-  expect(box.top).toBeGreaterThanOrEqual(0);
+  expect(box.top).toBeGreaterThanOrEqual(document.querySelector(".assistant")!.getBoundingClientRect().top);
   expect(box.right).toBeLessThanOrEqual(width);
   expect(box.width).toBe(296);
   expect(box.height).toBeGreaterThan(200);

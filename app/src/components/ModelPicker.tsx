@@ -125,13 +125,15 @@ export function ModelPicker({ state, workspace, running, dock, message }: Props)
   );
 }
 
+/** Over the panel, which leaves the top bar free. If there is too little room, it scrolls inside. */
 function placeAbove(list: HTMLElement, dock: HTMLElement, message: HTMLElement): void {
   const { top, right } = dock.getBoundingClientRect();
-  const isCramped = top - 2 * GAP < MIN_HEIGHT;
+  const panel = dock.closest(".assistant")?.getBoundingClientRect().top ?? 0;
+  const isCramped = top - panel - 2 * GAP < MIN_HEIGHT;
   const bottom = isCramped ? message.getBoundingClientRect().top : top - GAP;
   list.style.bottom = `${innerHeight - bottom}px`;
   list.style.right = `${innerWidth - right}px`;
-  list.style.maxHeight = `${bottom - GAP}px`;
+  list.style.maxHeight = `${bottom - panel - GAP}px`;
 }
 
 interface ModelsProps {
