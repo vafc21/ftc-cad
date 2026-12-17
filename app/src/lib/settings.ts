@@ -12,6 +12,8 @@ export interface Settings extends Choices {
   key: string | null;
   /** Whether the key is still there after a restart of the app. */
   keepsKey: boolean;
+  /** Why a saved key can't be used. */
+  keyProblem: string | null;
 }
 
 export const loadSettings = (): Promise<Settings> => invoke("load_settings");

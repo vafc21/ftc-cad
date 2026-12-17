@@ -22,6 +22,11 @@ const MAX_KEY_CHARS: usize = 200;
 const BAD_ADDRESS: &str = "Enter the server's Tailscale address, for example 100.101.102.103.";
 const NO_KEY: &str = "Enter this laptop's key.";
 const BAD_KEY: &str = "That is not a key. Copy the one that add-laptop showed on the server.";
+#[cfg(windows)]
+const DAMAGED_KEY: &str = "The saved key can't be used. Enter the key again in the settings.";
+#[cfg(windows)]
+const REFUSED_KEY: &str =
+    "Windows did not give the app its saved key. Enter the key again in the settings.";
 const NOT_SAVED: &str = "The settings could not be saved. Check that the disk is not full.";
 
 /// What the user chose last. The web side checks whether it still makes sense.
@@ -50,6 +55,8 @@ pub struct Loaded {
     key: Option<String>,
     /// Whether the key is still there after a restart of the app.
     keeps_key: bool,
+    /// Why a saved key can't be used.
+    key_problem: Option<&'static str>,
     #[serde(flatten)]
     choices: Choices,
 }
@@ -81,39 +88,64 @@ impl Settings {
 
     fn load(&self) -> Loaded {
         let Saved { server, choices } = lock(&self.saved).clone();
+        let (key, key_problem) = match self.keys.read() {
+            Ok(key) => (key, None),
+            Err(problem) => (None, Some(problem)),
+        };
         Loaded {
             url: server,
-            key: self.keys.read(),
+            key,
             keeps_key: KeyStore::SURVIVES_A_RESTART,
+            key_problem,
             choices,
         }
     }
 
-    /// Without a key, the one that was saved before stays. The errors are for the user.
+    /// Without a key, the one that was saved before stays. The errors are for the user. Nothing
+    /// changes if a part can't be saved: the file is written first, and put back if the key can't be
+    /// stored.
     fn save_server(&self, address: &str, key: Option<&str>) -> Result<(), String> {
         let url = check_address(address).ok_or(BAD_ADDRESS)?;
-        match key.map(str::trim).filter(|key| !key.is_empty()) {
-            Some(key) if is_key(key) => self.keys.save(key)?,
-            Some(_) => return Err(BAD_KEY.into()),
-            None if self.keys.read().is_none() => return Err(NO_KEY.into()),
-            None => {}
+        let key = key.map(str::trim).filter(|key| !key.is_empty());
+        match key {
+            Some(key) if !is_key(key) => return Err(BAD_KEY.into()),
+            None if !matches!(self.keys.read(), Ok(Some(_))) => return Err(NO_KEY.into()),
+            _ => {}
         }
-        self.change(|saved| saved.server = Some(url))
-            .map_err(|_| NOT_SAVED.into())
+        let mut saved = lock(&self.saved);
+        let before = saved.clone();
+        let after = Saved {
+            server: Some(url),
+            ..before.clone()
+        };
+        self.write(&after).map_err(|_| NOT_SAVED)?;
+        if let Some(key) = key
+            && let Err(problem) = self.keys.save(key)
+        {
+            let _ = self.write(&before);
+            return Err(problem.into());
+        }
+        *saved = after;
+        Ok(())
     }
 
     fn save_choices(&self, choices: Choices) -> io::Result<()> {
-        self.change(|saved| saved.choices = choices)
+        let mut saved = lock(&self.saved);
+        let after = Saved {
+            choices,
+            ..saved.clone()
+        };
+        self.write(&after)?;
+        *saved = after;
+        Ok(())
     }
 
     /// Writes another file first, so that a failure never leaves half a file.
-    fn change(&self, change: impl FnOnce(&mut Saved)) -> io::Result<()> {
-        let mut saved = lock(&self.saved);
-        change(&mut saved);
+    fn write(&self, saved: &Saved) -> io::Result<()> {
         let folder = self.file.parent().ok_or(io::ErrorKind::InvalidInput)?;
         fs::create_dir_all(folder)?;
         let mut file = tempfile::NamedTempFile::new_in(folder)?;
-        file.write_all(&serde_json::to_vec_pretty(&*saved)?)?;
+        file.write_all(&serde_json::to_vec_pretty(saved)?)?;
         file.persist(&self.file)?;
         Ok(())
     }
@@ -256,9 +288,14 @@ impl KeyStore {
         keyring::Entry::new(self.service, "server key")
     }
 
-    /// Errors are not passed on, because one kind holds what was read.
-    fn read(&self) -> Option<String> {
-        self.entry().and_then(|entry| entry.get_password()).ok()
+    /// The errors of `keyring` are not passed on, because one kind holds what was read.
+    fn read(&self) -> Result<Option<String>, &'static str> {
+        match self.entry().and_then(|entry| entry.get_password()) {
+            Ok(key) if is_key(&key) => Ok(Some(key)),
+            Ok(_) | Err(keyring::Error::BadEncoding(_)) => Err(DAMAGED_KEY),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(REFUSED_KEY),
+        }
     }
 
     fn save(&self, key: &str) -> Result<(), &'static str> {
@@ -273,6 +310,8 @@ impl KeyStore {
 #[cfg(not(windows))]
 pub struct KeyStore {
     key: Mutex<Option<String>>,
+    #[cfg(test)]
+    fails: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(not(windows))]
@@ -282,16 +321,27 @@ impl KeyStore {
     pub fn new(_service: &'static str) -> KeyStore {
         KeyStore {
             key: Mutex::default(),
+            #[cfg(test)]
+            fails: Default::default(),
         }
     }
 
-    fn read(&self) -> Option<String> {
-        lock(&self.key).clone()
+    fn read(&self) -> Result<Option<String>, &'static str> {
+        Ok(lock(&self.key).clone())
     }
 
     fn save(&self, key: &str) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if self.fails.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("The key could not be saved.");
+        }
         *lock(&self.key) = Some(key.into());
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn fail_from_now_on(&self) {
+        self.fails.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -523,6 +573,44 @@ mod tests {
             model: Some("gpt \"é\" 🤖".into()),
             effort: Some("max".into()),
         }
+    }
+
+    #[test]
+    fn a_settings_file_that_cant_be_written_leaves_the_key_as_it_was() {
+        let folder = TempDir::new().unwrap();
+        let settings = settings(&folder);
+        settings.save_server("127.0.0.1", Some(KEY)).unwrap();
+        // The file can't be replaced, because a folder is in its place.
+        let file = folder.path().join("config").join("settings.json");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let error = settings
+            .save_server("100.101.102.103", Some("other-key"))
+            .unwrap_err();
+        assert!(error.contains("saved"), "{error}");
+        let loaded = settings.load();
+        assert_eq!(loaded.url.as_deref(), Some("http://127.0.0.1:8787"));
+        assert_eq!(loaded.key.as_deref(), Some(KEY));
+        // Choices too are only taken over once they are written.
+        assert!(settings.save_choices(choices()).is_err());
+        assert_eq!(settings.load().choices, Choices::default());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_key_that_cant_be_stored_leaves_the_address_as_it_was() {
+        let folder = TempDir::new().unwrap();
+        let first = settings(&folder);
+        first.save_server("127.0.0.1", Some(KEY)).unwrap();
+        first.keys.fail_from_now_on();
+        let error = first
+            .save_server("100.101.102.103", Some("other-key"))
+            .unwrap_err();
+        assert!(error.contains("key"), "{error}");
+        assert_eq!(first.load().url.as_deref(), Some("http://127.0.0.1:8787"));
+        assert_eq!(first.load().key.as_deref(), Some(KEY));
+        let after_restart = settings(&folder).load();
+        assert_eq!(after_restart.url.as_deref(), Some("http://127.0.0.1:8787"));
     }
 
     /// The keychain of the computer where the app is only worked on stays untouched.

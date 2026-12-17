@@ -26,6 +26,8 @@ export interface WorkspaceState {
   hasKey: boolean;
   /** Whether the key is still there after a restart of the app. */
   keepsKey: boolean;
+  /** Why a saved key can't be used. */
+  keyProblem: string | null;
   /** "none": there is no address or no key yet. "connecting": the first try is not over. */
   connection: "none" | "connecting" | Status;
   models: Model[];
@@ -102,6 +104,7 @@ export class Workspace {
   #state: WorkspaceState = {
     hasKey: false,
     keepsKey: true,
+    keyProblem: null,
     connection: "none",
     models: [],
     projects: [],
@@ -207,11 +210,11 @@ export class Workspace {
     this.#saveChoices();
   }
 
-  #use({ url, key, keepsKey, lastProject, model, effort }: Settings): void {
+  #use({ url, key, keepsKey, keyProblem, lastProject, model, effort }: Settings): void {
     this.#disconnect();
     this.#key = key;
     this.#lastProject = lastProject;
-    this.#set({ url, hasKey: key !== null, keepsKey, model, effort: isEffort(effort) ? effort : "high" });
+    this.#set({ url, hasKey: key !== null, keepsKey, keyProblem, model, effort: isEffort(effort) ? effort : "high" });
     if (url === null || key === null) return this.#set({ connection: "none", isOpening: false });
     const client = new ServerClient({ url, key });
     this.#client = client;

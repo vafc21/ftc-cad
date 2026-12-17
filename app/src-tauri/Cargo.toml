@@ -21,12 +21,14 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-http = { version = "2", default-features = false }
 tauri-plugin-single-instance = "2"
-tauri-plugin-websocket = { version = "2", default-features = false }
+# Exactly this one: the app calls its commands itself, see src/lib/serverClient.ts.
+tauri-plugin-websocket = { version = "=2.5.1", default-features = false }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "macros"] }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 tauri = { version = "2", features = ["test"] }
+tungstenite = "0.30"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }

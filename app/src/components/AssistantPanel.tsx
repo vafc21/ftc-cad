@@ -24,7 +24,9 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings }
     <aside className="assistant" aria-labelledby="assistant">
       <h2 id="assistant">Assistant</h2>
       {session && <Chat key={session.project.id} session={session} />}
-      {connection !== "on" && <Connection connection={connection} onOpenSettings={onOpenSettings} />}
+      {connection !== "on" && (
+        <Connection connection={connection} keyProblem={state.keyProblem} onOpenSettings={onOpenSettings} />
+      )}
       {!session && !isOpening && (
         <>
           {connection === "on" && <p>Open a project at the top left, or make a new one there.</p>}
@@ -40,13 +42,17 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings }
 /** Why there is no assistant right now. */
 function Connection({
   connection,
+  keyProblem,
   onOpenSettings,
 }: {
   connection: Exclude<WorkspaceState["connection"], "on">;
+  keyProblem: string | null;
   onOpenSettings: () => void;
 }) {
   const text = {
-    none: "The assistant runs on your server. Enter the server's address and this laptop's key to use it.",
+    none:
+      keyProblem ??
+      "The assistant runs on your server. Enter the server's address and this laptop's key to use it.",
     connecting: "Connecting to the server.",
     off: "The server can't be reached. The app keeps trying.",
     no_tailscale: NO_TAILSCALE,

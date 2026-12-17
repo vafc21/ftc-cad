@@ -78,6 +78,7 @@ export const savedSettings = (server: FakeServer): Settings => ({
   url: server.address,
   key: server.key,
   keepsKey: true,
+  keyProblem: null,
   lastProject: CLAW,
   model: "opus",
   effort: "high",

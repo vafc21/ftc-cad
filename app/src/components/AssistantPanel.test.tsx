@@ -395,6 +395,13 @@ test("without a server it says what to do", async () => {
   expect(message.query()).toBeNull();
 });
 
+test("a saved key that can't be used is told", async () => {
+  settings = { ...settings, key: null, keyProblem: "The saved key can't be used. Enter the key again in the settings." };
+  await start();
+  await expect.element(page.getByText("The saved key can't be used. Enter the key again in the settings.")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Open settings" })).toBeVisible();
+});
+
 test("a server that can't be reached, and a key that it doesn't know, are told in words", async () => {
   await opened();
   await message.fill("hello");

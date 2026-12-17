@@ -1002,6 +1002,7 @@ dependencies = [
  "tauri-plugin-websocket",
  "tempfile",
  "time",
+ "tungstenite",
  "windows",
 ]
 
