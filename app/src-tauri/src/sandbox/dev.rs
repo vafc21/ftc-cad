@@ -224,6 +224,34 @@ def build(s):
     }
 
     #[test]
+    fn the_log_is_complete_after_a_normal_reply() {
+        let _switch = set_switch(Some("1"));
+        let job = TempDir::new().unwrap();
+        let script = format!("{READY}read -r line; echo THE END >&2; echo '{{}}'");
+        let worker = fake_worker(&job, &script, LONG);
+        let log = worker.log();
+        // Holding the log keeps its reader busy until after the reply has arrived.
+        let (held, is_held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn({
+            let log = worker.log();
+            move || {
+                let _guard = log.0.lock().unwrap();
+                held.send(()).unwrap();
+                sleep(Duration::from_millis(500));
+                Instant::now()
+            }
+        });
+        is_held.recv().unwrap();
+        assert_eq!(worker.request("{}").unwrap(), "{}");
+        let returned = Instant::now();
+        assert!(
+            returned > holder.join().unwrap(),
+            "request did not wait for the log"
+        );
+        assert_eq!(log.text(), "THE END\n");
+    }
+
+    #[test]
     fn unusable_output_is_a_crash() {
         let _switch = set_switch(Some("1"));
         for (name, script) in [

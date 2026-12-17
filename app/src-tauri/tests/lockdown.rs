@@ -16,7 +16,8 @@ use ftccad_app::sandbox::{Limits, SandboxError, WorkerCommand, spawn};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Isolation::DeleteAppContainerProfile;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -135,6 +136,18 @@ impl Drop for Project {
     }
 }
 
+/// Runs the same Python lines in a new folder without the lock-down. Returns what they print.
+fn unlocked(setup: &str, action: &str) -> String {
+    let folder = TempDir::new().unwrap();
+    let output = Command::new(engine_dir().join("python.exe"))
+        .args(["-I", "-B", "-c", &format!("{setup}\n{action}")])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{action} fails anyway: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
 /// Windows said "access denied", in either of the two ways Python reports it.
 fn assert_denied(message: &str) {
     let denied = [
@@ -239,6 +252,7 @@ fn user_files_are_unreadable() {
     for file in [users_file.path(), &others_file] {
         assert_denied(&project.blocked("pass", &format!("open({}).read()", py(file))));
     }
+    assert!(fs::read_dir(home()).unwrap().count() > 0);
     assert_denied(&project.blocked("import os", &format!("os.listdir({})", py(home()))));
 }
 
@@ -273,8 +287,128 @@ fn writing_outside_job_dir_fails() {
     // It cannot change who may use its own folder either, which could lock the user out.
     let open_to_everyone = "import ctypes, os; error = ctypes.windll.advapi32.SetNamedSecurityInfoW(\
                             os.getcwd(), 1, 4, None, None, None, None)";
-    let message = project.blocked(open_to_everyone, "assert error == 0, error");
+    let action = "assert error == 0, error";
+    unlocked(open_to_everyone, action);
+    let message = project.blocked(open_to_everyone, action);
     assert_eq!(message, "AssertionError: 5"); // 5 is "access denied"
+}
+
+/// Windows gives each profile a folder of its own. It is outside `job_dir`, where nobody would
+/// look, and it would stay there for the project's next designs.
+#[test]
+fn the_profiles_own_folder_is_closed() {
+    let project = Project::new("folder");
+    project.allowed("pass", "pass"); // makes the profile
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    let own = local.join(r"Packages\FtcCad.test-folder");
+    let folders = folders_in(&own);
+    assert!(folders.contains(&own.join("AC")), "{folders:?}");
+    for folder in folders {
+        let file = folder.join("design.txt");
+        let write = format!(r#"open({}, "w").write("x")"#, py(&file));
+        fs::write(&file, "x").unwrap();
+        assert_denied(&project.blocked("pass", &format!("open({}).read()", py(&file))));
+        fs::remove_file(&file).unwrap();
+        assert_denied(&project.blocked("pass", &write));
+        assert!(!file.exists());
+    }
+}
+
+/// The folder and all folders below it.
+fn folders_in(folder: &Path) -> Vec<PathBuf> {
+    let mut found = vec![folder.to_path_buf()];
+    for entry in fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(folders_in(&entry.path()));
+        }
+    }
+    found
+}
+
+/// A virtual disk with a FAT32 and an exFAT drive. It is taken away when this is dropped.
+struct MemoryStick {
+    file: PathBuf,
+    drives: Vec<PathBuf>,
+    _folder: TempDir,
+}
+
+impl MemoryStick {
+    fn attach() -> MemoryStick {
+        let folder = TempDir::new().unwrap();
+        let file = folder.path().join("stick.vhd");
+        let mut free = ('F'..='Z').filter(|letter| !Path::new(&format!(r"{letter}:\")).exists());
+        let (fat32, exfat) = (free.next().unwrap(), free.next().unwrap());
+        let stick = MemoryStick {
+            drives: [fat32, exfat]
+                .map(|letter| format!(r"{letter}:\").into())
+                .into(),
+            file,
+            _folder: folder,
+        };
+        stick.diskpart(&format!(
+            "create vdisk file=\"{}\" maximum=200\nattach vdisk\n\
+             create partition primary size=90\nformat fs=fat32 quick\nassign letter={fat32}\n\
+             create partition primary\nformat fs=exfat quick\nassign letter={exfat}\n",
+            stick.file.display()
+        ));
+        stick
+    }
+
+    fn diskpart(&self, commands: &str) {
+        let script = self.file.with_extension("txt");
+        fs::write(&script, commands).unwrap();
+        let output = Command::new("diskpart")
+            .arg("/s")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "diskpart needs administrator rights: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+impl Drop for MemoryStick {
+    fn drop(&mut self) {
+        let select = format!(
+            "select vdisk file=\"{}\"\ndetach vdisk\n",
+            self.file.display()
+        );
+        self.diskpart(&select);
+    }
+}
+
+/// Memory sticks and cards use FAT32 or exFAT, which cannot store who may use a file.
+#[test]
+#[ignore = "needs administrator rights, to attach a virtual disk"]
+fn memory_sticks_are_closed() {
+    let stick = MemoryStick::attach();
+    let project = Project::new("stick");
+    for drive in &stick.drives {
+        let (file, new_file) = (drive.join("private.txt"), drive.join("new.txt"));
+        fs::write(&file, "private").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "private");
+        assert_eq!(
+            fs::read_dir(drive)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name() == "private.txt")
+                .count(),
+            1
+        );
+        assert_denied(&project.blocked("pass", &format!("open({}).read()", py(&file))));
+        assert_denied(&project.blocked("pass", &format!(r#"open({}, "a").write("x")"#, py(&file))));
+        assert_denied(&project.blocked(
+            "pass",
+            &format!(r#"open({}, "w").write("x")"#, py(&new_file)),
+        ));
+        assert_denied(&project.blocked("import os", &format!("os.remove({})", py(&file))));
+        assert_denied(&project.blocked("import os", &format!("os.listdir({})", py(drive))));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "private");
+        assert!(!new_file.exists());
+    }
 }
 
 #[test]
@@ -315,17 +449,11 @@ fn the_apps_environment_and_files_are_not_passed_on() {
         "assert ctypes.windll.kernel32.ReadFile(ctypes.c_void_p({}), data, 9, ctypes.byref(count), None), 'no file'",
         handle as usize
     );
-    let unlocked = Command::new(engine_dir().join("python.exe"))
-        .args([
-            "-c",
-            &format!("{setup}\n{read}\nprint(data.value, 'PATH' in os.environ)"),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&unlocked.stdout).trim(),
-        "b'private' True"
+    let printed = unlocked(
+        setup,
+        &format!("{read}\nprint(data.value, 'PATH' in os.environ)"),
     );
+    assert_eq!(printed.trim(), "b'private' True");
 
     let project = Project::new("inherit");
     let message = project.blocked(setup, &read);
@@ -349,14 +477,7 @@ fn other_windows_are_hidden() {
                  callback = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(\
                  lambda window, _: titles.append(user.GetWindowTextLengthW(ctypes.c_void_p(window))) or 1)";
     let action = "user.EnumWindows(callback, None); assert any(titles), 'no titles'";
-    let unlocked = Command::new(engine_dir().join("python.exe"))
-        .args(["-c", &format!("{setup}\n{action}")])
-        .status()
-        .unwrap();
-    assert!(
-        unlocked.success(),
-        "this test needs a desktop with at least one window"
-    );
+    unlocked(setup, action); // this test needs a desktop with at least one window
     let message = Project::new("windows").blocked(setup, action);
     assert!(
         message.starts_with("AssertionError: no titles"),
@@ -389,8 +510,10 @@ fn endless_loop_times_out() {
 fn is_gone(pid: u32) -> bool {
     // SAFETY: plain calls; the handle is valid until it is closed here.
     unsafe {
-        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
-            return true;
+        let process = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(process) => process,
+            // This is how Windows says that there is no such process.
+            Err(error) => return error.code() == ERROR_INVALID_PARAMETER.to_hresult(),
         };
         let ended = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
         CloseHandle(process).unwrap();

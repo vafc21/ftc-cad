@@ -586,6 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn a_half_set_engine_folder_is_repaired() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let inside = folder.path().join("Lib");
+        fs::create_dir(&inside).unwrap();
+        let mut sid = all_app_packages().unwrap();
+        let all_packages = PSID(sid.as_mut_ptr().cast());
+        // The folder has its entry, but the change never got to what is inside.
+        open_job_dir(folder.path(), all_packages).unwrap();
+        let missing = |folder: &Path| {
+            let folder = HSTRING::from(folder);
+            // SAFETY: the SID is valid.
+            unsafe { AccessList::with(&folder, all_packages, READ_AND_RUN) }
+                .unwrap()
+                .is_some()
+        };
+        assert!(!missing(folder.path()) && missing(&inside));
+        share_engine(folder.path()).unwrap();
+        assert!(!missing(&inside), "the engine stays broken");
+    }
+
+    #[test]
     fn a_link_is_refused_as_job_folder() {
         let folder = tempfile::TempDir::new().unwrap();
         let (target, link) = (folder.path().join("target"), folder.path().join("link"));
