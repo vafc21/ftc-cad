@@ -1,7 +1,7 @@
 import os, sys, time, socket
 def send(text, port):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    return s.sendto(text.encode() * 3, ("1.1.1.1", port))
+    return s.sendto(text.encode(), ("1.1.1.1", port)), s.getsockname()
 for i in range(10):
     for port in (53, 5353, 443):
         try: r = send("@TAG@udpleak", port)

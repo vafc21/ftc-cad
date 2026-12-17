@@ -49,7 +49,10 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { memory_bytes: 4 * 1024 * 1024 * 1024, wall_time: Duration::from_secs(120) }
+        Limits {
+            memory_bytes: 4 * 1024 * 1024 * 1024,
+            wall_time: Duration::from_secs(120),
+        }
     }
 }
 
@@ -89,13 +92,20 @@ struct WorkerPipes {
 /// Starts a locked-down worker. Call `wait_ready`, then `request` once.
 pub fn spawn(cmd: &WorkerCommand, limits: Limits) -> Result<LockedWorker, SandboxError> {
     if !is_project_id(&cmd.project_id) {
-        return Err(SandboxError::Start(format!("bad project id {:?}", cmd.project_id)));
+        return Err(SandboxError::Start(format!(
+            "bad project id {:?}",
+            cmd.project_id
+        )));
     }
     let pipe = || io::pipe().map_err(|error| SandboxError::Start(format!("pipe: {error}")));
     let (worker_stdin, stdin) = pipe()?;
     let (stdout, worker_stdout) = pipe()?;
     let (stderr, worker_stderr) = pipe()?;
-    let pipes = WorkerPipes { stdin: worker_stdin, stdout: worker_stdout, stderr: worker_stderr };
+    let pipes = WorkerPipes {
+        stdin: worker_stdin,
+        stdout: worker_stdout,
+        stderr: worker_stderr,
+    };
     let process = platform::start(cmd, &limits, pipes)?;
 
     let (line_sender, lines) = sync_channel(1); // bounded: a design can print forever
@@ -197,9 +207,16 @@ fn read_lines(pipe: PipeReader, lines: SyncSender<Option<String>>) {
     let mut pipe = BufReader::new(pipe);
     loop {
         let mut bytes = Vec::new();
-        let read = pipe.by_ref().take(MAX_LINE_BYTES + 1).read_until(b'\n', &mut bytes);
+        let read = pipe
+            .by_ref()
+            .take(MAX_LINE_BYTES + 1)
+            .read_until(b'\n', &mut bytes);
         let complete = read.is_ok() && bytes.pop() == Some(b'\n');
-        let line = if complete { String::from_utf8(bytes).ok() } else { None };
+        let line = if complete {
+            String::from_utf8(bytes).ok()
+        } else {
+            None
+        };
         let usable = line.is_some();
         if lines.send(line).is_err() || !usable {
             return;

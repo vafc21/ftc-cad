@@ -15,32 +15,38 @@ use std::ptr;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_NOT_SUPPORTED, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, INVALID_HANDLE_VALUE,
-    SetHandleInformation, WAIT_OBJECT_0,
+    ERROR_ALREADY_EXISTS, ERROR_NOT_SUPPORTED, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL,
+    INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-    TRUSTEE_IS_SID, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW,
+    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_W,
 };
-use windows::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
+use windows::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+};
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid,
-    GENERIC_MAPPING, GetAce, INHERIT_ONLY_ACE, InitializeSecurityDescriptor, MapGenericMask, OBJECT_INHERIT_ACE,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetFileSecurityW, SetSecurityDescriptorDacl, WinBuiltinAnyPackageSid,
+    ACCESS_ALLOWED_ACE, ACL, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+    EqualSid, FreeSid, GENERIC_MAPPING, GetAce, INHERIT_ONLY_ACE, InitializeSecurityDescriptor,
+    MapGenericMask, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
+    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    SetFileSecurityW, SetSecurityDescriptorDacl, WinBuiltinAnyPackageSid,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC, WRITE_OWNER,
+    FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
+    WRITE_OWNER,
 };
 use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 use windows::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
     JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP,
-    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS,
-    JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
-    JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_UI_RESTRICTIONS,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS, JobObjectAssociateCompletionPortInformation,
-    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
+    JobObjectAssociateCompletionPortInformation, JobObjectBasicUIRestrictions,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::SystemServices::{
@@ -48,9 +54,11 @@ use windows::Win32::System::SystemServices::{
 };
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 use windows::core::{Error, HSTRING, Owned, PCWSTR, PWSTR, Result};
 
@@ -69,17 +77,27 @@ pub fn start(
     limits: &Limits,
     pipes: WorkerPipes,
 ) -> std::result::Result<Process, SandboxError> {
-    let failed = |step: &'static str| move |error: Error| SandboxError::Start(format!("{step}: {error}"));
+    let failed =
+        |step: &'static str| move |error: Error| SandboxError::Start(format!("{step}: {error}"));
     let python = classic_path(&cmd.python)?;
     let engine_dir = classic_path(&cmd.engine_dir)?;
     let job_dir = classic_path(&cmd.job_dir)?;
+    if fs::symlink_metadata(&job_dir).is_ok_and(|data| data.is_symlink()) {
+        // Opening it to the design would open the place it leads to.
+        return Err(SandboxError::Start("the job folder is a link".into()));
+    }
     let profile = Profile::open(&cmd.project_id)
         .map_err(|error| SandboxError::Unavailable(format!("AppContainer profile: {error}")))?;
     share_engine(&engine_dir).map_err(failed("permissions of the engine folder"))?;
     open_job_dir(&job_dir, profile.0).map_err(failed("permissions of the job folder"))?;
     let (job, memory_messages) = limited_job(limits).map_err(failed("job object"))?;
-    let process = start_process(&python, &job_dir, &profile, &job, &pipes).map_err(failed("process"))?;
-    Ok(Process { job, memory_messages, process })
+    let process =
+        start_process(&python, &job_dir, &profile, &job, &pipes).map_err(failed("process"))?;
+    Ok(Process {
+        job,
+        memory_messages,
+        process,
+    })
 }
 
 /// The path in the form that Python and other programs understand: from a drive letter and
@@ -137,9 +155,13 @@ fn share_engine(folder: &Path) -> Result<()> {
     let mut all_packages = all_app_packages()?;
     // SAFETY: `all_packages` holds a valid SID, and `list` lives until the call is done.
     unsafe {
-        if let Some(list) = AccessList::with(&folder, PSID(all_packages.as_mut_ptr().cast()), READ_AND_RUN)? {
-            let dacl = Some(list.0.0 as *const ACL);
-            SetNamedSecurityInfoW(&folder, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, dacl, None).ok()?;
+        if let Some(list) = AccessList::with(
+            &folder,
+            PSID(all_packages.as_mut_ptr().cast()),
+            READ_AND_RUN,
+        )? {
+            let (kind, what) = (SE_FILE_OBJECT, DACL_SECURITY_INFORMATION);
+            SetNamedSecurityInfoW(&folder, kind, what, None, None, Some(list.acl()), None).ok()?;
         }
     }
     Ok(())
@@ -150,7 +172,14 @@ fn all_app_packages() -> Result<[u32; SECURITY_MAX_SID_SIZE as usize / size_of::
     let mut sid = [0; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
     let mut size = SECURITY_MAX_SID_SIZE;
     // SAFETY: the buffer has the largest size that a SID can have.
-    unsafe { CreateWellKnownSid(WinBuiltinAnyPackageSid, None, Some(PSID(sid.as_mut_ptr().cast())), &mut size)? };
+    unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAnyPackageSid,
+            None,
+            Some(PSID(sid.as_mut_ptr().cast())),
+            &mut size,
+        )?
+    };
     Ok(sid)
 }
 
@@ -164,7 +193,7 @@ fn open_job_dir(folder: &Path, profile: PSID) -> Result<()> {
             let mut descriptor = SECURITY_DESCRIPTOR::default();
             let pointer = PSECURITY_DESCRIPTOR((&raw mut descriptor).cast());
             InitializeSecurityDescriptor(pointer, SECURITY_DESCRIPTOR_REVISION)?;
-            SetSecurityDescriptorDacl(pointer, true, Some(list.0.0 as *const ACL), false)?;
+            SetSecurityDescriptorDacl(pointer, true, Some(list.acl()), false)?;
             SetFileSecurityW(&folder, DACL_SECURITY_INFORMATION, pointer).ok()?;
         }
     }
@@ -175,6 +204,10 @@ fn open_job_dir(folder: &Path, profile: PSID) -> Result<()> {
 struct AccessList(Owned<HLOCAL>);
 
 impl AccessList {
+    fn acl(&self) -> *const ACL {
+        self.0.0.cast()
+    }
+
     /// The folder's access list with `access` added for `sid`, also for new files and folders
     /// in it. `None` if it already says so, which keeps repeated starts from adding anything.
     ///
@@ -199,7 +232,10 @@ impl AccessList {
             .ok()?;
             let _descriptor = Owned::new(HLOCAL(descriptor.0));
             if current.is_null() {
-                return Err(Error::new(ERROR_NOT_SUPPORTED.to_hresult(), "this folder has no access list"));
+                return Err(Error::new(
+                    ERROR_NOT_SUPPORTED.to_hresult(),
+                    "this folder has no access list",
+                ));
             }
             if allows(current, sid, access)? {
                 return Ok(None);
@@ -273,7 +309,9 @@ fn limited_job(limits: &Limits) -> Result<(OwnedHandle, OwnedHandle)> {
     let (job, port) = unsafe {
         (
             OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0),
-            OwnedHandle::from_raw_handle(CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1)?.0),
+            OwnedHandle::from_raw_handle(
+                CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1)?.0,
+            ),
         )
     };
     // Without these, a design could read the titles of the user's open windows.
@@ -287,8 +325,10 @@ fn limited_job(limits: &Limits) -> Result<(OwnedHandle, OwnedHandle)> {
             | JOB_OBJECT_UILIMIT_DESKTOP
             | JOB_OBJECT_UILIMIT_EXITWINDOWS,
     };
-    let messages =
-        JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: ptr::null_mut(), CompletionPort: handle(&port) };
+    let messages = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+        CompletionKey: ptr::null_mut(),
+        CompletionPort: handle(&port),
+    };
     set_job(&job, JobObjectExtendedLimitInformation, &job_limits)?;
     set_job(&job, JobObjectBasicUIRestrictions, &desktop_limits)?;
     set_job(&job, JobObjectAssociateCompletionPortInformation, &messages)?;
@@ -297,7 +337,14 @@ fn limited_job(limits: &Limits) -> Result<(OwnedHandle, OwnedHandle)> {
 
 fn set_job<T>(job: &OwnedHandle, class: JOBOBJECTINFOCLASS, value: &T) -> Result<()> {
     // SAFETY: `value` is valid for its own size. Windows checks that the size fits the class.
-    unsafe { SetInformationJobObject(handle(job), class, ptr::from_ref(value).cast(), size_of::<T>() as u32) }
+    unsafe {
+        SetInformationJobObject(
+            handle(job),
+            class,
+            ptr::from_ref(value).cast(),
+            size_of::<T>() as u32,
+        )
+    }
 }
 
 fn handle(owner: &impl AsRawHandle) -> HANDLE {
@@ -311,9 +358,16 @@ fn start_process(
     job: &OwnedHandle,
     pipes: &WorkerPipes,
 ) -> Result<OwnedHandle> {
-    let capabilities = SECURITY_CAPABILITIES { AppContainerSid: profile.0, ..Default::default() };
+    let capabilities = SECURITY_CAPABILITIES {
+        AppContainerSid: profile.0,
+        ..Default::default()
+    };
     let jobs = [handle(job)];
-    let inherited = [handle(&pipes.stdin), handle(&pipes.stdout), handle(&pipes.stderr)];
+    let inherited = [
+        handle(&pipes.stdin),
+        handle(&pipes.stdout),
+        handle(&pipes.stderr),
+    ];
     for pipe in inherited {
         // SAFETY: the pipe is open for as long as `pipes` is borrowed.
         unsafe { SetHandleInformation(pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
@@ -323,7 +377,10 @@ fn start_process(
     attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?; // in the job before any code runs
     attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?; // nothing else is inherited
 
-    let mut startup = STARTUPINFOEXW { lpAttributeList: attributes.list(), ..Default::default() };
+    let mut startup = STARTUPINFOEXW {
+        lpAttributeList: attributes.list(),
+        ..Default::default()
+    };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = inherited[0];
@@ -384,7 +441,12 @@ fn environment(job_dir: &Path) -> Result<Vec<u16>> {
     ];
     let mut block = Vec::new();
     for (name, value) in variables {
-        block.extend(name.encode_utf16().chain([u16::from(b'=')]).chain(value.encode_wide()).chain([0]));
+        block.extend(
+            name.encode_utf16()
+                .chain([u16::from(b'=')])
+                .chain(value.encode_wide())
+                .chain([0]),
+        );
     }
     block.push(0);
     Ok(block)
@@ -406,7 +468,10 @@ impl<'a> Attributes<'a> {
             let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
             let list = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
             InitializeProcThreadAttributeList(Some(list), count, None, &mut size)?;
-            Ok(Attributes { buffer, values: PhantomData })
+            Ok(Attributes {
+                buffer,
+                values: PhantomData,
+            })
         }
     }
 
@@ -418,7 +483,15 @@ impl<'a> Attributes<'a> {
         // SAFETY: the list was initialized in `new`, and `value` outlives it.
         unsafe {
             let pointer = ptr::from_ref(value).cast();
-            UpdateProcThreadAttribute(self.list(), 0, attribute as usize, Some(pointer), size_of::<T>(), None, None)
+            UpdateProcThreadAttribute(
+                self.list(),
+                0,
+                attribute as usize,
+                Some(pointer),
+                size_of::<T>(),
+                None,
+                None,
+            )
         }
     }
 }
@@ -444,7 +517,8 @@ impl Process {
         let mut code = 0;
         // SAFETY: the process handle is open for as long as `self` lives.
         unsafe {
-            if WaitForSingleObject(handle(&self.process), limit.as_millis() as u32) != WAIT_OBJECT_0 {
+            if WaitForSingleObject(handle(&self.process), limit.as_millis() as u32) != WAIT_OBJECT_0
+            {
                 return None;
             }
             GetExitCodeProcess(handle(&self.process), &mut code).ok()?;
@@ -458,7 +532,14 @@ impl Process {
         // SAFETY: the port is open for as long as `self` lives. For job messages `data` is a
         // process id and not a pointer; it is not used.
         unsafe {
-            while GetQueuedCompletionStatus(handle(&self.memory_messages), &mut message, &mut key, &mut data, 0).is_ok()
+            while GetQueuedCompletionStatus(
+                handle(&self.memory_messages),
+                &mut message,
+                &mut key,
+                &mut data,
+                0,
+            )
+            .is_ok()
             {
                 if message == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT {
                     return true;
@@ -492,7 +573,11 @@ mod tests {
         let path = HSTRING::from(folder.path());
         let profile = Profile::open("test-access-lists").unwrap();
         // SAFETY: the profile's SID is valid.
-        let missing = || unsafe { AccessList::with(&path, profile.0, FULL) }.unwrap().is_some();
+        let missing = || {
+            unsafe { AccessList::with(&path, profile.0, FULL) }
+                .unwrap()
+                .is_some()
+        };
         assert!(missing());
         open_job_dir(folder.path(), profile.0).unwrap();
         assert!(!missing());
@@ -501,12 +586,42 @@ mod tests {
     }
 
     #[test]
+    fn a_link_is_refused_as_job_folder() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let (target, link) = (folder.path().join("target"), folder.path().join("link"));
+        fs::create_dir(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let cmd = WorkerCommand {
+            python: target.clone(),
+            engine_dir: target.clone(),
+            project_id: "test-link".into(),
+            job_dir: link,
+        };
+        let result = crate::sandbox::spawn(&cmd, Limits::default()).map(|_| ());
+        assert!(
+            matches!(&result, Err(SandboxError::Start(reason)) if reason.contains("link")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn program_files_needs_no_change() {
         // So an engine installed there works without administrator rights.
         let folder = HSTRING::from(std::env::var_os("ProgramFiles").unwrap().as_os_str());
         let mut all_packages = all_app_packages().unwrap();
         // SAFETY: the SID is valid.
-        let list = unsafe { AccessList::with(&folder, PSID(all_packages.as_mut_ptr().cast()), READ_AND_RUN) };
+        let list = unsafe {
+            AccessList::with(
+                &folder,
+                PSID(all_packages.as_mut_ptr().cast()),
+                READ_AND_RUN,
+            )
+        };
         assert!(list.unwrap().is_none());
     }
 }
