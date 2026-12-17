@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { type ModelRow, modelTable } from "../lib/models";
 import type { Effort } from "../lib/protocol";
 import type { Model } from "../lib/serverClient";
-import { type Usage, planRows } from "../lib/usage";
+import { type Usage, planRows, summaryOf } from "../lib/usage";
 import type { Workspace, WorkspaceState } from "../state/workspace";
 import { UsageBar, usageClass } from "./UsageLine";
 import { useMinutes } from "./useMinutes";
@@ -57,7 +57,7 @@ export function ModelPicker({ state, workspace, running, dock, message }: Props)
   }
 
   function close() {
-    list.current!.hidePopover();
+    if (list.current!.matches(":popover-open")) list.current!.hidePopover();
     message.current!.focus();
   }
 
@@ -67,6 +67,10 @@ export function ModelPicker({ state, workspace, running, dock, message }: Props)
   }
 
   function pickWithEnter(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault(); // closed here, so that the focus goes back to the message
+      return close();
+    }
     if (event.key !== "Enter") return;
     event.preventDefault();
     const { name, value } = event.target as HTMLInputElement;
@@ -115,8 +119,13 @@ export function ModelPicker({ state, workspace, running, dock, message }: Props)
                 </label>
               ))}
             </fieldset>
+            <Summary usage={usage} models={models} />
             <Models models={models} model={model} effort={effort} workspace={workspace} onPick={pick} />
-            {usage && usage.plans.length > 0 && <Plans usage={usage} models={models} />}
+            {usage && usage.plans.length > 0 ? (
+              <Plans usage={usage} models={models} />
+            ) : (
+              <p className="plans quiet">Left on your plans: usage not known</p>
+            )}
           </>
         )}
       </div>
@@ -124,15 +133,27 @@ export function ModelPicker({ state, workspace, running, dock, message }: Props)
   );
 }
 
-/** Over the panel, which leaves the top bar free. If there is too little room, it scrolls inside. */
+/**
+ * Over the panel, which leaves the top bar free. If there is too little room, it scrolls inside: then
+ * it is "cramped", which shows what is left at the top and fades the bottom edge.
+ */
 function placeAbove(list: HTMLElement, dock: HTMLElement, message: HTMLElement): void {
   const { top, right } = dock.getBoundingClientRect();
   const panel = dock.closest(".assistant")?.getBoundingClientRect().top ?? 0;
-  const isCramped = top - panel - 2 * GAP < MIN_HEIGHT;
-  const bottom = isCramped ? message.getBoundingClientRect().top : top - GAP;
+  const isLow = top - panel - 2 * GAP < MIN_HEIGHT;
+  const bottom = isLow ? message.getBoundingClientRect().top : top - GAP;
   list.style.bottom = `${innerHeight - bottom}px`;
   list.style.right = `${innerWidth - right}px`;
   list.style.maxHeight = `${bottom - panel - GAP}px`;
+  list.classList.remove("cramped");
+  list.classList.toggle("cramped", list.scrollHeight > list.clientHeight + 1);
+}
+
+/** Read out in full below, so only for the eye. */
+function Summary({ usage, models }: { usage: Usage | null; models: Model[] }) {
+  const now = useMinutes(usage);
+  const text = summaryOf(usage, models, now);
+  return text && <p className="summary small" aria-hidden="true">{text}</p>;
 }
 
 interface ModelsProps {

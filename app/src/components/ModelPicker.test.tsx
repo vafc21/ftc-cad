@@ -129,6 +129,12 @@ test("Enter on a model picks it when there was none, and Escape only closes", as
   await userEvent.keyboard("{Escape}");
   expect(list.query()).toBeNull();
   expect(choose).not.toHaveBeenCalled();
+  await expect.element(message).toHaveFocus();
+  await message.click();
+  await userEvent.keyboard("{Tab}{Enter}");
+  await expect.element(list).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(message).toHaveFocus();
   await open();
   await userEvent.keyboard("{Enter}");
   expect(choose).toHaveBeenCalledExactlyOnceWith({ model: "gpt-6.3-astra" });
@@ -162,7 +168,8 @@ test("a server that knows neither ranks nor usage still gives a list", async () 
   const { rerender } = await render(<Dock models={plain} usage={null as any} />);
   await open();
   expect(rows()).toEqual(MODELS.map(({ label }) => [label]));
-  expect(list.getByText(/Score|rank|plans/i).query()).toBeNull();
+  expect(list.getByText(/Score|rank/i).query()).toBeNull();
+  await expect.element(list.getByText("Left on your plans: usage not known")).toBeVisible();
   await rerender(<Dock models={[]} model={null} />);
   await expect.element(list.getByText("The list of models has not arrived yet.")).toBeVisible();
 });
@@ -191,9 +198,21 @@ test.for([
   expect(box.right).toBeLessThanOrEqual(width);
   expect(box.width).toBe(296);
   expect(box.height).toBeGreaterThan(200);
+  const summary = list.getByText("Left: Claude 62% · Fable 41% · GPT 88%");
   if (height > 560) {
     const stop = page.getByRole("button", { name: "Stop" }).element().getBoundingClientRect();
     expect(box.bottom).toBeLessThanOrEqual(stop.top);
     expect(list.element().scrollHeight).toBeLessThanOrEqual(list.element().clientHeight + 1);
+    expect(summary.element().checkVisibility()).toBe(false);
+    expect(list.element()).not.toHaveClass("cramped");
+  } else {
+    // The plans are below the cut, so what is left is told right under the speed.
+    expect(list.element().scrollHeight).toBeGreaterThan(list.element().clientHeight);
+    await expect.element(summary).toBeVisible();
+    const speed = list.element().querySelector(".speed")!.getBoundingClientRect();
+    expect(summary.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(speed.bottom);
+    expect(summary.element().getBoundingClientRect().top).toBeLessThan(speed.bottom + 20);
+    expect(list.element()).toHaveClass("cramped"); // with a fade at the bottom edge
+    expect(getComputedStyle(list.element(), "::after").backgroundImage).toContain("gradient");
   }
 });

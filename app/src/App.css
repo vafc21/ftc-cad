@@ -676,6 +676,26 @@ input:disabled {
   gap: 8px;
 }
 
+.models .summary {
+  display: none;
+  margin-top: -4px;
+}
+
+.models.cramped .summary {
+  display: block;
+}
+
+/* The rest is further down. */
+.models.cramped::after {
+  content: "";
+  position: sticky;
+  bottom: -12px;
+  height: 24px;
+  margin: -8px -12px -12px; /* no gap before it, and over the padding */
+  background: linear-gradient(transparent, var(--surface));
+  pointer-events: none;
+}
+
 .models fieldset {
   min-width: 0;
   padding: 0;

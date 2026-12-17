@@ -166,3 +166,24 @@ export function planRows(usage: Usage, models: Model[], now: number) {
       : `Checked: ${ages.map(({ label, text }) => `${label} ${text}`).join(", ")}.`,
   };
 }
+
+/**
+ * For a list that is cut: "Left: Claude 62% · Fable 41% · GPT 88%". Each is what the usage line would
+ * say for such a model. `null` without models.
+ */
+export function summaryOf(usage: Usage | null, models: Model[], now: number): string | null {
+  const clis = [...new Set(models.map(({ cli }) => cli))];
+  const parts = new Map<string, { order: number; text: string }>();
+  for (const model of models) {
+    const { label, left } = usageFor(usage, model, now);
+    const name = label.split(",")[0];
+    if (parts.has(name)) continue;
+    // By plan, and the plan before a model with a limit of its own.
+    const planLabel = usage?.plans.find(({ cli }) => cli === model.cli)?.label ?? PLANS[model.cli];
+    const order = clis.indexOf(model.cli) * 2 + (name === planLabel ? 0 : 1);
+    const short = left === null ? "not known" : amountOf(left).replace(" left", "");
+    parts.set(name, { order, text: `${name} ${short}` });
+  }
+  const texts = [...parts.values()].sort((a, b) => a.order - b.order).map(({ text }) => text);
+  return texts.length === 0 ? null : `Left: ${texts.join(" · ")}`;
+}

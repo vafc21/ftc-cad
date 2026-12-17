@@ -10,7 +10,7 @@ import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Settings } from "../lib/settings";
 import { shownSource } from "../state/session";
 import { Workspace, openSession } from "../state/workspace";
-import { CLAW, FakeServer, JOB, JOB_2, json, proposalFor, savedSettings } from "../testingServer";
+import { CLAW, FakeServer, JOB, JOB_2, json, plansNow, proposalFor, savedSettings } from "../testingServer";
 import { frames } from "../testing";
 import { AssistantPanel } from "./AssistantPanel";
 
@@ -238,6 +238,16 @@ test("without a model nothing can be sent, and it says so once there is a messag
   await expect.element(page.getByText("88% left")).toBeVisible();
   await sendButton.click();
   expect(server.receivedOf("job.start")).toMatchObject([{ model: "gpt-6.2-sol", effort: "high", message: "hello" }]);
+});
+
+test("Send still works when nothing is left on the plan", async () => {
+  server.usage = [{ ...(plansNow()[0] as object), limits: [{ window: "week", model: null, used_percent: 100, resets_at: null }] }];
+  await opened();
+  await expect.element(page.getByText("0% left", { exact: false })).toBeVisible();
+  await message.fill("make a plate");
+  await expect.element(sendButton).toBeEnabled();
+  await sendButton.click();
+  expect(server.receivedOf("job.start")).toHaveLength(1);
 });
 
 test("Best warns that it can take hours, also when it was picked before", async () => {

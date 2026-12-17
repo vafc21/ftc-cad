@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { MODELS } from "../testingServer";
 import { toModels } from "./serverClient";
-import { type Limit, type Plan, type Usage, agoText, planRows, usageFor } from "./usage";
+import { type Limit, type Plan, type Usage, agoText, planRows, summaryOf, usageFor } from "./usage";
 
 const models = toModels(MODELS);
 const opus = models.find(({ id }) => id === "opus")!;
@@ -65,6 +65,24 @@ test("a date that is more than a week away is a date", () => {
   const month = limit(95, { window: "month", resets_at: new Date(2027, 0, 1, 0, 0).toISOString() });
   expect(line(claude([month]))).toEqual(["Claude, this month", 5, "5% left until 1 Jan · 4 min ago", "low"]);
   expect(line(claude([limit(38, { window: "month" })]))[2]).toBe("62% left · 4 min ago");
+});
+
+test("one short line tells what is left for each kind of model, by the rules of the usage line", () => {
+  const plans = (claudeLimits: Limit[]) => ({
+    plans: [
+      { ...claude(claudeLimits).plans[0] },
+      { cli: "codex", label: "GPT", age_s: 240, checked_at: claude([]).plans[0].checked_at, limits: [limit(12)] },
+    ],
+    receivedAt: NOW,
+  });
+  const own = (used: number) => limit(used, { model: "fable" });
+  expect(summaryOf(plans([limit(38), own(59)]), models, NOW)).toBe("Left: Claude 62% · Fable 41% · GPT 88%");
+  const session = limit(65, { window: "session", resets_at: at(17, 18, 5) });
+  expect(summaryOf(plans([limit(38), session, own(59.6)]), models, NOW)).toBe("Left: Claude 35% · Fable 35% · GPT 88%");
+  expect(summaryOf(plans([limit(99.5)]), models, NOW)).toBe("Left: Claude under 1% · GPT 88%");
+  expect(summaryOf({ plans: [], receivedAt: NOW }, models, NOW)).toBe("Left: Claude not known · GPT not known");
+  expect(summaryOf(null, models, NOW)).toBe("Left: Claude not known · GPT not known");
+  expect(summaryOf(plans([]), [], NOW)).toBeNull();
 });
 
 test("a weekday that is today's, but a week away, has its date", () => {
