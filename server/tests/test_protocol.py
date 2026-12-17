@@ -221,3 +221,24 @@ def test_ok_result_with_empty_pictures_is_invalid():
     data = fixture("tool.result.pictures")
     data["pictures"] = []
     bad(data)
+
+
+def test_lone_surrogates_become_the_replacement_character_in_both_directions():
+    from ftccad_server.protocol import JobProposal, JobText
+    job, project = fixture("job.stop")["job_id"], fixture("job.state")["project_id"]
+    assert JobText(job_id=job, text="a\ud83d b").text == "a\ufffd b"
+    proposal = fixture("job.proposal")
+    proposal["source"] = "x = 1  # \ud83d"
+    assert JobProposal(**proposal).source == "x = 1  # \ufffd"
+    assert parse_server(json.dumps(proposal)).source == "x = 1  # \ufffd"      # json escapes it as \ud83d
+    start = fixture("job.start")
+    start["message"] = "hi \ude00"
+    message = parse_client(json.dumps(start))
+    assert message.message == "hi \ufffd"
+    protocol.dump(message).encode("utf-8")
+
+
+def test_a_normal_emoji_is_unchanged():
+    start = fixture("job.start")
+    assert parse_client(json.dumps(start)).message == start["message"]
+    assert "\U0001F916" in protocol.dump(parse_client(json.dumps(start)))

@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
@@ -21,10 +20,14 @@ from .protocol import JobProposal, JobStateMsg, JobText, ServerMessage, ToolCall
 log = logging.getLogger(__name__)
 
 CLOSE_TIMEOUT_S = 5       # a socket that will not close is given up on after this
-REMEMBERED_JOBS = 50      # per project: jobs known to be replaced, so late messages are not kept
 
 Send = Callable[[ServerMessage], Awaitable[None]]
 Close = Callable[[], Awaitable[None]]
+
+
+def _retrieve(task: asyncio.Future) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 def _what(error: BaseException) -> str:
@@ -67,7 +70,6 @@ class _Laptop:
     here: asyncio.Event = field(default_factory=asyncio.Event)   # set while connected
     kept: dict[str, _Kept] = field(default_factory=dict)         # by project_id
     calls: dict[str, _Call] = field(default_factory=dict)        # open tool calls, by call_id
-    replaced: dict[str, deque[str]] = field(default_factory=dict)  # by project_id: older or forgotten jobs
 
 
 async def _first_of(*waits: Awaitable, timeout: float | None = None) -> None:
@@ -155,29 +157,54 @@ class Hub:
         except Exception as error:   # it is going away anyway
             log.warning("closing the socket of laptop %s failed: %s", connection.laptop_id, _what(error))
 
+    @staticmethod
+    async def _attempt(connection: Connection, message: ServerMessage) -> None:
+        await connection._send(message)   # inside a task, so even a send that raises at once is caught
+
     async def _write(self, laptop: _Laptop, connection: Connection, message: ServerMessage) -> bool:
-        """Send on this connection (its lock is held). Gives up if the connection goes meanwhile;
-        a failure counts as a disconnect. A slow send is left alone."""
+        """Send on this connection (its lock is held). Gives up if the connection goes meanwhile.
+        Any failed send counts as a lost laptop. A slow send is left alone."""
         if connection._gone.is_set():
             return False
-        sending = asyncio.ensure_future(connection._send(message))
+        sending = asyncio.ensure_future(self._attempt(connection, message))
+        sending.add_done_callback(_retrieve)   # an error nobody looks at is not reported as lost
+        gone = asyncio.ensure_future(connection._gone.wait())
+        cancelled = None           # the caller was cancelled
+        we_cancelled = False
+        try:
+            await asyncio.wait({sending, gone}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError as error:
+            cancelled = error
+        finally:
+            gone.cancel()
+        if not sending.done():
+            we_cancelled = True
+            sending.cancel()
+            if not connection._gone.is_set():
+                await self._let_finish(sending, connection)   # no overlap with the next message
+        failure = None
+        if sending.done():
+            if sending.cancelled():
+                failure = None if we_cancelled else "CancelledError"
+            elif sending.exception() is not None:
+                failure = _what(sending.exception())
+        if failure is not None:
+            log.warning("sending to laptop %s failed: %s", connection.laptop_id, failure)
+            if not connection._gone.is_set():
+                self._drop(laptop, connection)
+                self._close_later(connection)
+        if cancelled is not None:
+            raise cancelled
+        return sending.done() and not sending.cancelled() and failure is None
+
+    @staticmethod
+    async def _let_finish(sending: asyncio.Future, connection: Connection) -> None:
+        """Wait for a cancelled send to clean up, unless the connection goes first."""
         gone = asyncio.ensure_future(connection._gone.wait())
         try:
             await asyncio.wait({sending, gone}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             gone.cancel()
-            if not sending.done():
-                sending.cancel()
-        if not sending.done() or sending.cancelled():
-            return False
-        error = sending.exception()
-        if error is None:
-            return True
-        log.warning("sending to laptop %s failed: %s", connection.laptop_id, _what(error))
-        log.debug("send failure detail", exc_info=error)
-        self._drop(laptop, connection)
-        self._close_later(connection)
-        return False
 
     async def _deliver(self, laptop: _Laptop, connection: Connection, message: ServerMessage) -> None:
         async with connection._lock:
@@ -198,13 +225,14 @@ class Hub:
 
     def _keep(self, laptop: _Laptop, message: ServerMessage) -> None:
         if isinstance(message, (JobStateMsg, JobProposal)):
-            if message.job_id in laptop.replaced.get(message.project_id, ()):
-                return   # a late message from an older job: sent live, not kept
             kept = laptop.kept.get(message.project_id)
             if kept is None or kept.job_id != message.job_id:
-                if kept is not None:
-                    self._remember_replaced(laptop, message.project_id, kept.job_id)
-                kept = laptop.kept[message.project_id] = _Kept(message.job_id)   # a new job replaces the old
+                # Only a new job's `queued` state makes it the newest. Anything else from another
+                # job is late news about an older one: sent live, not kept.
+                starts = isinstance(message, JobStateMsg) and message.state == "queued"
+                if kept is not None and not starts:
+                    return
+                kept = laptop.kept[message.project_id] = _Kept(message.job_id)
             if isinstance(message, JobStateMsg):
                 kept.state = message
             else:
@@ -215,18 +243,11 @@ class Hub:
             if kept is not None:
                 kept.text = message.text if message.reset else kept.text + message.text
 
-    @staticmethod
-    def _remember_replaced(laptop: _Laptop, project_id: str, job_id: str) -> None:
-        laptop.replaced.setdefault(project_id, deque(maxlen=REMEMBERED_JOBS)).append(job_id)
-
     def forget(self, laptop_id: str, job_id: str) -> None:
         """Stop re-sending this job's messages."""
         laptop = self._laptops.get(laptop_id)
         if laptop is not None:
-            for project_id, kept in list(laptop.kept.items()):
-                if kept.job_id == job_id:
-                    del laptop.kept[project_id]
-                    self._remember_replaced(laptop, project_id, job_id)   # stays forgotten
+            laptop.kept = {p: k for p, k in laptop.kept.items() if k.job_id != job_id}
 
     # ---- tool calls ----
 

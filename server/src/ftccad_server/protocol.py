@@ -5,10 +5,21 @@ protocol/fixtures. All sizes are millimetres.
 """
 from __future__ import annotations
 
+import json
+import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, ValidationError, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, ValidationError, model_validator
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _clean(text: str) -> str:
+    """Half an emoji cannot be written out as UTF-8; it becomes U+FFFD."""
+    return text if text.isascii() else _LONE_SURROGATE.sub("\ufffd", text)
+
+
+Text = Annotated[str, AfterValidator(_clean)]   # every string field of every message
 UUID4 = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 Uuid4 = Annotated[str, Field(pattern=UUID4)]
 Vec3 = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]
@@ -27,14 +38,14 @@ class _Model(BaseModel):
 # ---- what a run of a design measured (see engine measure.py) ----
 
 class PartReport(_Model):
-    name: str
+    name: Text
     size: Vec3
     volume: FiniteFloat
     valid: bool
 
 
 class HoleReport(_Model):
-    part: str
+    part: Text
     diameter: FiniteFloat
     center: Vec3
     axis: Vec3
@@ -42,22 +53,22 @@ class HoleReport(_Model):
 
 
 class Report(_Model):
-    sizes: dict[str, FiniteFloat]
+    sizes: dict[Text, FiniteFloat]
     total_size: Vec3
     parts: list[PartReport]
     holes: list[HoleReport]
-    poses: list[str]
+    poses: list[Text]
     connections: int
 
 
 class Picture(_Model):
     view: View
-    png_base64: str
+    png_base64: Text
 
 
 class ToolError(_Model):
-    kind: str = Field(max_length=40)
-    message: str
+    kind: Text = Field(max_length=40)
+    message: Text
     line: int | None = None
 
 
@@ -67,8 +78,8 @@ class JobStart(_Model):
     type: Literal["job.start"] = "job.start"
     project_id: Uuid4
     base_version: int = Field(ge=1)
-    message: str
-    model: str
+    message: Text
+    model: Text
     effort: Effort
 
 
@@ -102,14 +113,14 @@ class JobStateMsg(_Model):
     job_id: Uuid4
     project_id: Uuid4
     state: JobState
-    reason: str | None = None
+    reason: Text | None = None
 
 
 class JobText(_Model):
     """reset=True: this is the whole text so far, replace what you have."""
     type: Literal["job.text"] = "job.text"
     job_id: Uuid4
-    text: str
+    text: Text
     reset: bool = False
 
 
@@ -119,7 +130,7 @@ class ToolCall(_Model):
     job_id: Uuid4
     project_id: Uuid4
     tool: ToolName
-    source: str
+    source: Text
 
 
 class JobProposal(_Model):
@@ -127,13 +138,13 @@ class JobProposal(_Model):
     job_id: Uuid4
     project_id: Uuid4
     base_version: int = Field(ge=1)
-    source: str
+    source: Text
     report: Report
 
 
 class ErrorMsg(_Model):
     type: Literal["error"] = "error"
-    message: str
+    message: Text
 
 
 ClientMessage = Annotated[JobStart | JobStop | ToolResult, Field(discriminator="type")]
@@ -154,11 +165,13 @@ class BadMessage(Exception):
 
 def parse_client(text: str) -> ClientMessage:
     try:
-        return _client.validate_json(text)
+        data = json.loads(text)   # not validate_json: that refuses half an emoji, which we clean instead
+    except (ValueError, RecursionError):
+        raise BadMessage("That is not valid JSON.") from None
+    try:
+        return _client.validate_python(data)
     except ValidationError as error:
         first = error.errors()[0]
-        if first["type"] == "json_invalid":
-            raise BadMessage("That is not valid JSON.") from None
         where = ".".join(str(p) for p in first["loc"][1:])  # [0] is the message type
         text = f"Bad message: {where}." if where else "Bad message."
         raise BadMessage(text[:MAX_BAD_MESSAGE]) from None
@@ -166,7 +179,7 @@ def parse_client(text: str) -> ClientMessage:
 
 def parse_server(text: str) -> ServerMessage:
     """For tests and tools; the server itself only builds these."""
-    return _server.validate_json(text)
+    return _server.validate_python(json.loads(text))
 
 
 def dump(message: ClientMessage | ServerMessage) -> str:

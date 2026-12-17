@@ -190,13 +190,13 @@ async def test_only_newest_job_per_project_is_kept():
     old, new, other = uid(), uid(), uid()
     await hub.send("desk", state(old, value="done"))
     await hub.send("desk", JobText(job_id=old, text="old answer"))
-    await hub.send("desk", state(new, value="running"))
+    await hub.send("desk", state(new, value="queued"))
     await hub.send("desk", JobText(job_id=new, text="new "))
     await hub.send("desk", JobText(job_id=new, text="answer"))
     await hub.send("desk", state(other, OTHER_PROJECT, "done"))
     socket, _ = await join(hub)
     assert socket.sent == [
-        state(new),
+        state(new, value="queued"),
         JobText(job_id=new, text="new answer", reset=True),
         state(other, OTHER_PROJECT, "done"),
     ]
@@ -616,7 +616,7 @@ async def test_a_late_message_from_an_older_job_does_not_wipe_the_newest():
     hub = Hub()
     old, new = uid(), uid()
     await hub.send("desk", state(old))
-    await hub.send("desk", state(new))
+    await hub.send("desk", state(new, value="queued"))
     await hub.send("desk", JobText(job_id=new, text="B1 "))
     live, _ = await join(hub)
     stopped = state(old, value="stopped")
@@ -625,34 +625,204 @@ async def test_a_late_message_from_an_older_job_does_not_wipe_the_newest():
     await hub.send("desk", JobText(job_id=old, text="late words"))
     await hub.send("desk", JobText(job_id=new, text="B2"))
     later, _ = await join(hub)
-    assert later.sent == [state(new), JobText(job_id=new, text="B1 B2", reset=True)]
-
-
-async def test_a_forgotten_job_stays_forgotten():
-    hub = Hub()
-    job = uid()
-    await hub.send("desk", state(job))
-    hub.forget("desk", job)
-    await hub.send("desk", state(job, value="done"))
-    socket, _ = await join(hub)
-    assert socket.sent == []
+    assert later.sent == [state(new, value="queued"), JobText(job_id=new, text="B1 B2", reset=True)]
 
 
 async def test_send_and_close_failures_are_logged_without_contents(caplog):
     hub = Hub()
     socket, _ = await join(hub)
     socket.fail = ConnectionError("secret-detail")
-    with caplog.at_level("WARNING", logger="ftccad_server.hub"):
+    with caplog.at_level("DEBUG", logger="ftccad_server.hub"):
         await hub.send("desk", JobText(job_id=uid(), text="private words"))
 
     async def bad_close():
         raise RuntimeError("secret-close")
 
     await hub.connect("desk", FakeSocket().send, bad_close)
-    with caplog.at_level("WARNING", logger="ftccad_server.hub"):
+    with caplog.at_level("DEBUG", logger="ftccad_server.hub"):
         await hub.connect("desk", FakeSocket().send, FakeSocket().close)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
     text = caplog.text
     assert "ConnectionError" in text and "RuntimeError" in text
     assert "private words" not in text
+    assert "secret-detail" not in text and "secret-close" not in text
+
+
+# ---- round 2: every failed send counts as a lost laptop ----
+
+async def away_for_good(hub, **kw):
+    """Start a call and show that the laptop counts as away (on_wait, then LaptopGone)."""
+    waits = Waits()
+    with pytest.raises(LaptopGone):
+        await asyncio.wait_for(start_call(hub, on_wait=waits), 2)
+    assert waits.calls == [True]
+
+
+async def test_send_that_raises_before_returning_an_awaitable_is_a_lost_laptop():
+    hub = Hub(laptop_wait_s=0.1)
+
+    def send(message):                       # a plain function, not async
+        raise ValueError("cannot serialise")
+
+    await hub.connect("desk", send)
+    await hub.send("desk", state(uid()))     # does not raise
+    await away_for_good(hub)
+
+
+async def test_send_that_cancels_itself_is_a_lost_laptop():
+    hub = Hub(laptop_wait_s=0.1)
+    socket, _ = await join(hub)
+    socket.fail = asyncio.CancelledError()
+    await asyncio.wait_for(hub.send("desk", state(uid())), 2)
+    await away_for_good(hub)
+
+
+class Noise:
+    """Collects "Task exception was never retrieved" style reports."""
+
+    def __init__(self):
+        self.reports = []
+
+    def install(self):
+        asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: self.reports.append(ctx))
+
+    def check(self):
+        import gc
+        gc.collect()
+        assert self.reports == []
+
+
+async def test_caller_cancelled_in_the_same_tick_as_a_failing_send():
+    noise = Noise()
+    noise.install()
+    hub = Hub(laptop_wait_s=0.1)
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def send(message):
+        entered.set()
+        await release.wait()
+        raise ConnectionError("wifi")
+
+    await hub.connect("desk", send)
+    task = asyncio.create_task(hub.send("desk", state(uid())))
+    await entered.wait()
+    release.set()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await away_for_good(hub)
+    noise.check()
+
+
+async def test_send_that_turns_a_cancel_into_another_error():
+    noise = Noise()
+    noise.install()
+    hub = Hub(laptop_wait_s=0.1)
+    entered = asyncio.Event()
+
+    async def send(message):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup failed") from None
+
+    await hub.connect("desk", send)
+    task = asyncio.create_task(hub.send("desk", state(uid())))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await away_for_good(hub)
+    noise.check()
+
+
+async def test_a_cancelled_send_finishes_its_cleanup_before_the_next_message():
+    hub = Hub()
+    log = []
+    cleanup_started, cleanup_done = asyncio.Event(), asyncio.Event()
+    first_in = asyncio.Event()
+
+    async def send(message):
+        log.append(("start", message.text))
+        if message.text == "first":
+            first_in.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cleanup_started.set()
+                await cleanup_done.wait()
+                log.append(("cleaned", "first"))
+                raise
+        log.append(("end", message.text))
+
+    await hub.connect("desk", send)
+    job = uid()
+    first = asyncio.create_task(hub.send("desk", JobText(job_id=job, text="first")))
+    await first_in.wait()
+    second = asyncio.create_task(hub.send("desk", JobText(job_id=job, text="second")))
+    await asyncio.sleep(0)
+    first.cancel()
+    await cleanup_started.wait()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert ("start", "second") not in log
+    cleanup_done.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await second
+    assert log == [("start", "first"), ("cleaned", "first"), ("start", "second"), ("end", "second")]
+
+
+async def test_a_send_that_will_not_stop_does_not_hold_up_a_lost_connection():
+    hub = Hub(laptop_wait_s=0.1)
+    stubborn = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def send(message):
+        entered.set()
+        while not stubborn.is_set():
+            try:
+                await stubborn.wait()
+            except asyncio.CancelledError:
+                await stubborn.wait()          # ignores the cancel until released
+
+    connection = await hub.connect("desk", send)
+    sending = asyncio.create_task(hub.send("desk", state(uid())))
+    await entered.wait()
+    await hub.disconnect(connection)
+    await away_for_good(hub)
+    stubborn.set()
+    await asyncio.wait_for(sending, 2)
+
+
+async def test_only_a_queued_state_starts_a_new_newest_job():
+    hub = Hub()
+    first = uid()
+    await hub.send("desk", state(first, value="queued"))
+    for _ in range(60):                                   # more jobs than any memory of old ones
+        await hub.send("desk", state(uid(), value="queued"))
+    newest = uid()
+    await hub.send("desk", state(newest, value="queued"))
+    await hub.send("desk", JobText(job_id=newest, text="N"))
+    await hub.send("desk", state(first, value="stopped"))          # very old and late
+    await hub.send("desk", JobProposal(job_id=first, project_id=PROJECT, base_version=1,
+                                       source="x", report=REPORT))
+    socket, _ = await join(hub)
+    assert socket.sent == [state(newest, value="queued"), JobText(job_id=newest, text="N", reset=True)]
+
+
+# ---- lone surrogates ----
+
+async def test_half_an_emoji_in_kept_text_does_not_lock_the_laptop_out():
+    hub = Hub()
+    job = uid()
+    await hub.send("desk", state(job))
+    await hub.send("desk", JobText(job_id=job, text="ok \ud83d"))
+    await hub.send("desk", JobText(job_id=job, text="\ude00 \U0001F916"))      # split over two pieces
+    socket, _ = await join(hub)
+    assert socket.sent[-1].text == "ok \ufffd\ufffd \U0001F916"
+    from ftccad_server.protocol import dump
+    dump(socket.sent[-1]).encode("utf-8")                 # can be written out
