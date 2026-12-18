@@ -129,14 +129,15 @@ async def job_of(app):
 
 
 @contextlib.asynccontextmanager
-async def serving(tmp_path, host="127.0.0.1", before=None):
-    """A server; with `before` it is that one, started again on the same data."""
+async def serving(tmp_path, host="127.0.0.1", before=None, share: int | None = 100):
+    """A server; with `before` it is that one, started again on the same data. `share`: of both plans, 100 (no
+    share of its own, as before shares; the tests that need one set it), or None for the default, DEFAULT_SHARE."""
     settings = Settings(tmp_path / "data", host, free_port(host), free_port())
     adapters, launches = fake_adapters("plate", settings.mcp_port), Launches()
     app = create_app(settings, adapters, launches)
-    if before is None:   # no share of its own, as before shares: the tests that need one set it
+    if before is None and share is not None:
         for cli in ("claude", "codex"):
-            app.state.store.set_share(cli, 100)
+            app.state.store.set_share(cli, share)
     stop = asyncio.Event()
     task = asyncio.create_task(serve(app, settings, stop))
     await asyncio.sleep(0)   # its ports are open now; a request waits until they are served
@@ -252,6 +253,36 @@ async def test_a_job_waiting_for_its_before_reading_does_not_hold_up_the_laptops
         assert (await desk.got.end(waiting)).state == "stopped"
         assert desk.got.states(waiting) == ["queued", "checking", "stopped"]
     assert time.monotonic() - began < share_module.BEFORE_WAIT_S
+
+
+async def test_at_the_default_share_a_job_is_checked_runs_counts_and_then_is_refused(tmp_path):
+    """The share as shipped, through the real create_app, Usage and Share: the "before" reading, the job, the
+    "after" reading that counts its rise, and a refusal once the share is used."""
+    async with serving(tmp_path, share=None) as server:
+        assert server.store.get_share("claude") == share_module.DEFAULT_SHARE == 50
+        claude = server.adapters["claude"]
+        recorded = Path(__file__).parent / "fixtures" / "usage" / "claude-usage.json"
+        claude.usage_mode, claude.usage_answer = "usage_rising", tmp_path / "claude-usage.json"
+        claude.usage_answer.write_text(recorded.read_text(encoding="utf-8"))   # it counts its answers next to it
+        async with server.ws() as desk, server.http() as http:
+            await desk.send(server.ask())
+            job = await job_of(desk)
+            assert (await desk.got.end(job)).state == "done"
+            assert desk.got.states(job) == ["queued", "checking", "running", "done"]
+            while True:   # the "after" reading comes once the job has ended
+                rows = {row["cli"]: row for row in (await http.get("/usage")).json()}
+                week = next(limit for limit in rows["claude"]["limits"] if limit["model"] is None)
+                if week["ftccad_used"] > 0:
+                    break
+                await asyncio.sleep(0.05)
+            assert (rows["claude"]["share"], week["used_percent"], week["ftccad_used"]) == (50, 40, 10)
+
+            server.store.set_share("claude", 10)   # as `ftccad-server limit claude 10` does
+            await desk.send(server.ask(message="and a hole"))
+            error = await desk.got.until(lambda m: isinstance(m, ErrorMsg))
+            assert error == ErrorMsg(message="FTC CAD has used its 10% of Claude this week.", refusal=Refusal(
+                kind="share_used", cli="claude", share=10, window="week", model=None, used=10))
+        assert [message for message in desk.got if getattr(message, "job_id", job) != job] == []   # never queued
 
 
 # ---- the HTTP routes ----

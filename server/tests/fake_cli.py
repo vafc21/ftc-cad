@@ -600,8 +600,26 @@ def usage_silent(name: str, answer: Path) -> int:
     return 0
 
 
+def usage_rising(name: str, answer: Path) -> int | None:
+    """Claude Code only: as usage_ok, but its week for all models is 10 points higher at each answer than at
+    the one before, and no window has a reset time (so the day the test runs does not matter). How many
+    answers there were is kept next to `answer`, which the test copies to a folder of its own."""
+    if name != "claude":
+        return usage_ok(name, answer)
+    asked_file = answer.with_name(answer.name + ".asked")
+    asked = int(asked_file.read_text()) if asked_file.exists() else 0
+    asked_file.write_text(str(asked + 1))
+    if sys.stdin.buffer.read():
+        return 9
+    text = json.loads(answer.read_text(encoding="utf-8"))
+    said = re.sub(r" · resets [^\n]*", "", text["result"])
+    text["result"] = said.replace("Current week (all models): 30% used", f"Current week (all models): {30 + 10 * asked}% used")
+    print(json.dumps(text))
+    return 0
+
+
 USAGE_MODES = {mode.__name__: mode for mode in (
-    usage_ok, usage_noisy, usage_leaves_helper, usage_hang, usage_flood, usage_crash, usage_silent)}
+    usage_ok, usage_noisy, usage_leaves_helper, usage_hang, usage_flood, usage_crash, usage_silent, usage_rising)}
 
 
 MODES = {mode.__name__: mode for mode in (
