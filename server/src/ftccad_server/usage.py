@@ -13,7 +13,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -63,6 +63,8 @@ class _Program:
     again: bool = False              # a job ended during the check, which may have missed what it used
     never: bool = False              # asking used the plan
     unproven: int = 0                # Claude's checks in a row that did not prove that asking was free
+    started: int = 0                 # checks started so far; each check has its number
+    waiters: list[tuple[int, asyncio.Future]] = field(default_factory=list)   # `fresh`: (checks started before it, answer)
 
     def row(self) -> dict:
         return {"cli": self.adapter.cli, "label": LABELS[self.adapter.cli], "checked_at": self.checked_at,
@@ -71,9 +73,13 @@ class _Program:
 
 
 class Usage:
-    def __init__(self, adapters: Mapping[str, Adapter], models: Iterable[Model], launch: Launcher):
+    def __init__(self, adapters: Mapping[str, Adapter], models: Iterable[Model], launch: Launcher,
+                 on_answer: Callable[[str, list[Limit], datetime], None] = lambda *_: None):
+        """`on_answer(cli, limits, at)` gets every good answer, with the time its check started: what
+        it read is from then or later. FTC CAD's share counts with it (share.py)."""
         models = list(models)
         self._launch = launch
+        self._on_answer = on_answer
         self._programs = {cli: _Program(adapter, frozenset(m.id for m in models if m.cli == cli))
                           for cli, adapter in adapters.items()}
         self._closing = asyncio.Event()
@@ -88,9 +94,35 @@ class Usage:
 
     def job_ended(self, cli: str) -> None:
         """A job of this program used the plan."""
+        self.check_soon(cli)
+
+    def check_soon(self, cli: str) -> None:
+        """A check now, whatever the age of the last answer; or one more after the one that runs, which
+        may have missed what was used just now."""
         program = self._programs[cli]
         program.again = True
         self._start(program)
+
+    def can_ask(self, cli: str) -> bool:
+        """False after asking used the plan, in the once-a-day pause, and when the server stops."""
+        return self._may_ask(self._programs[cli])
+
+    async def fresh(self, cli: str, timeout: float) -> list[Limit] | None:
+        """The limits from a check that started after this call, or None: that check failed, none
+        could start, or it did not end within `timeout` seconds."""
+        program = self._programs[cli]
+        if not self._may_ask(program):
+            return None
+        waiter = (program.started, asyncio.get_running_loop().create_future())
+        program.waiters.append(waiter)
+        try:
+            self.check_soon(cli)
+            return await asyncio.wait_for(asyncio.shield(waiter[1]), timeout)
+        except TimeoutError:
+            return None
+        finally:
+            with contextlib.suppress(ValueError):
+                program.waiters.remove(waiter)
 
     async def check_now(self) -> list[dict]:
         """Asks each program once, now, and waits for the answers. For `doctor`, which uses no `answer`."""
@@ -107,6 +139,8 @@ class Usage:
             for task in late:   # a program that can't be stopped holds up nothing
                 task.cancel()
             await asyncio.gather(*late, return_exceptions=True)
+        for program in self._programs.values():
+            _answer_waiters(program, None)
 
     # ---- one check at a time for each program ----
 
@@ -127,15 +161,18 @@ class Usage:
             if not program.again or not self._may_ask(program):
                 break
         program.task = None
+        _answer_waiters(program, None)   # no check starts for them any more
 
     async def _check(self, program: _Program) -> None:
         """Asks once. If that fails, what was known before stays."""
         cli, unproven = program.adapter.cli, program.unproven
+        program.started += 1
+        number, started_at, good = program.started, _now(), None
         try:
             limits = await self._ask(program)
             if not limits:
                 raise _NotKnown("the answer has no limit we can read")
-            program.limits = limits
+            program.limits = good = limits
             program.checked_at = _now().isoformat(timespec="seconds")
             program.answered = monotonic()
         except _UsedPlan:
@@ -147,6 +184,12 @@ class Usage:
         except Exception as error:   # without its text and traceback: they can hold what the program printed
             log.error("the plan usage of %s is not known: %s", cli, type(error).__name__)
         program.tried = monotonic()
+        if good is not None:
+            try:
+                self._on_answer(cli, list(good), started_at)
+            except Exception as error:   # the check itself went well; without the text, as above
+                log.error("the answer about the plan usage of %s could not be handed on: %s", cli, type(error).__name__)
+        _answer_waiters(program, good, before=number)
         if unproven < MAX_UNPROVEN <= program.unproven and not self._closing.is_set():
             log.warning("%s did not say %d times in a row that answering how much of the plan is used was free; "
                         "it is asked at most once in 24 hours", cli, MAX_UNPROVEN)
@@ -189,6 +232,16 @@ class Usage:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _answer_waiters(program: _Program, limits: list[Limit] | None, before: int | None = None) -> None:
+    """Answers the `fresh` calls made before check number `before` started (all, without it)."""
+    for waiter in list(program.waiters):
+        started, answer = waiter
+        if before is None or started < before:
+            program.waiters.remove(waiter)
+            if not answer.done():
+                answer.set_result(None if limits is None else list(limits))
 
 
 async def _pass_over(stream: asyncio.StreamReader) -> None:

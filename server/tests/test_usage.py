@@ -199,7 +199,9 @@ class Rig:
     def __init__(self):
         self.adapters = fake_adapters("plate", 1)
         self.launches = Spy()
-        self.usage = Usage(self.adapters, load_models(), self.launches)
+        self.answers = []   # what was handed on: (cli, limits, at)
+        self.usage = Usage(self.adapters, load_models(), self.launches,
+                           on_answer=lambda *answer: self.answers.append(answer))
 
     def mode(self, mode, *clis):
         for cli in clis or self.adapters:
@@ -670,3 +672,112 @@ async def test_close_does_not_wait_for_a_program_that_cannot_be_stopped(rig, mon
         for process, stop in zip(rig.launches, stops):
             process.stop = stop
             await stop()
+
+
+# ---- for FTC CAD's share: every answer handed on, and a reading that is new ----
+
+async def test_every_answer_is_handed_on_with_its_time(rig, tmp_path, monkeypatch):
+    """Its time is when the check started: what it read is from then or later."""
+    rig.says("claude", tmp_path / "claude", None)
+    rig.usage.job_ended("claude")
+    while not rig.launches:
+        await asyncio.sleep(0.01)
+    monkeypatch.setattr(usage_module, "_now", lambda: NOW + timedelta(seconds=10))
+    rig.says("claude", tmp_path / "claude", json.dumps(CLAUDE))
+    rows = await rig.settled()
+    assert rows["claude"]["checked_at"] == "2026-12-17T20:10:10+00:00"
+    assert rig.answers == [("claude", [Limit(**limit) for limit in CLAUDE_LIMITS], NOW)]
+    rig.mode("usage_crash")   # a failed check hands on nothing
+    rig.usage.job_ended("claude")
+    rig.usage.job_ended("codex")
+    await rig.settled()
+    assert len(rig.answers) == 1
+    rig.mode("usage_ok")
+    rig.usage.job_ended("codex")
+    await rig.settled()
+    assert rig.answers[1:] == [("codex", [Limit(**limit) for limit in CODEX_LIMITS], NOW + timedelta(seconds=10))]
+
+
+async def test_an_error_in_what_takes_the_answers_stops_nothing(rig, caplog):
+    def broken(*_):
+        raise RuntimeError("secret")
+
+    rig.usage._on_answer = broken
+    rig.usage.job_ended("claude")
+    assert (await rig.settled())["claude"]["limits"] == CLAUDE_LIMITS
+    assert "RuntimeError" in caplog.text and "secret" not in caplog.text
+
+
+async def test_fresh_waits_for_a_check_that_started_after_it(rig, tmp_path):
+    rig.says("claude", tmp_path / "claude", None)
+    rig.usage.check_soon("claude")   # a check that started before
+    while not rig.launches:
+        await asyncio.sleep(0.01)
+    fresh = asyncio.ensure_future(rig.usage.fresh("claude", 5))
+    await asyncio.sleep(0.05)
+    assert not fresh.done()
+    rig.says("claude", tmp_path / "claude", json.dumps(CLAUDE))
+    while not fresh.done():
+        assert rig.asked().count("claude") <= 2
+        await asyncio.sleep(0.01)
+    assert rig.asked().count("claude") == 2 and len(rig.answers) == 2   # not the answer of the one before
+    assert await fresh == [Limit(**limit) for limit in CLAUDE_LIMITS]
+    assert await rig.usage.fresh("codex", 5) == [Limit(**limit) for limit in CODEX_LIMITS]   # none ran: one starts
+    assert rig.asked().count("codex") == 1
+
+
+async def test_fresh_gives_none_without_a_new_reading(rig, tmp_path, monkeypatch):
+    rig.says("claude", tmp_path / "claude", None)
+    began = time.monotonic()
+    assert await rig.usage.fresh("claude", 0.3) is None   # not in time
+    assert 0.3 <= time.monotonic() - began < 2
+    rig.mode("usage_crash", "codex")
+    assert await rig.usage.fresh("codex", 5) is None      # failed
+    assert rig.answers == []
+    assert not rig.usage._programs["claude"].waiters and not rig.usage._programs["codex"].waiters
+
+
+async def test_check_soon_is_one_more_check_after_the_running_one(rig, tmp_path):
+    rig.says("claude", tmp_path / "claude", None)
+    for _ in range(3):
+        rig.usage.check_soon("claude")
+        await asyncio.sleep(0.02)
+    assert rig.asked() == ["claude"]
+    rig.says("claude", tmp_path / "claude", json.dumps(CLAUDE))
+    await rig.settled()
+    assert rig.asked() == ["claude", "claude"]
+
+
+async def test_can_ask_is_false_after_asking_used_the_plan(rig, monkeypatch, tmp_path):
+    assert rig.usage.can_ask("claude") and rig.usage.can_ask("codex")
+    rig.says("claude", tmp_path / "claude", json.dumps({**CLAUDE, "num_turns": 1}))
+    rig.usage.check_soon("claude")
+    await rig.settled()
+    assert not rig.usage.can_ask("claude") and rig.usage.can_ask("codex")
+    began = time.monotonic()
+    assert await rig.usage.fresh("claude", 5) is None and time.monotonic() - began < 1   # at once
+    assert rig.asked() == ["claude"]
+
+
+async def test_can_ask_is_false_in_the_once_a_day_pause(rig, monkeypatch, tmp_path):
+    clock = [1000.0]
+    monkeypatch.setattr(usage_module, "monotonic", lambda: clock[0])
+    rig.says("claude", tmp_path / "claude", "")
+    for _ in range(3):
+        assert rig.usage.can_ask("claude")
+        rig.usage.check_soon("claude")
+        await rig.settled()
+    assert not rig.usage.can_ask("claude")
+    assert await rig.usage.fresh("claude", 5) is None
+    clock[0] += 24 * 3600
+    assert rig.usage.can_ask("claude")
+
+
+async def test_close_answers_fresh_at_once(rig):
+    rig.mode("usage_hang")
+    fresh = asyncio.ensure_future(rig.usage.fresh("claude", 20))
+    while not rig.launches:
+        await asyncio.sleep(0.01)
+    began = time.monotonic()
+    await rig.usage.close()
+    assert await fresh is None and time.monotonic() - began < 6
