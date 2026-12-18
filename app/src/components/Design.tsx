@@ -228,7 +228,7 @@ function DesignProblem({ problem, isUnsaved, still, onTryAgain, onAskFix }: Prob
       )}
       {isDesign && onAskFix && (
         <button type="button" onClick={onAskFix}>
-          Ask the assistant to fix it
+          {isUnsaved ? "Undo it and ask the assistant to fix it" : "Ask the assistant to fix it"}
         </button>
       )}
     </div>

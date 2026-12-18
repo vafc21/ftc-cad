@@ -178,8 +178,10 @@ test("an error in the assistant's change can be sent back to the assistant", asy
   await rerender(<Design {...project} source="bad" isUnsaved onAskFix={askFix} />);
   const alert = page.getByRole("alert");
   await expect.element(alert).toHaveTextContent("The assistant's change has an error, so the 3D view can't show it. You still see the last version that worked.");
-  await page.getByRole("button", { name: "Ask the assistant to fix it" }).click();
+  await page.getByRole("button", { name: "Undo it and ask the assistant to fix it" }).click();
   expect(askFix).toHaveBeenCalledOnce();
+  await rerender(<Design {...project} source="bad" onAskFix={askFix} />); // a kept version
+  await expect.element(page.getByRole("button", { name: "Ask the assistant to fix it", exact: true })).toBeVisible();
   expect(page.getByRole("button", { name: "Try again" }).query()).toBeNull();
 });
 

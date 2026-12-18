@@ -37,6 +37,7 @@ export function App() {
   const source = session && shownSource(session);
   const design = source === null ? EXAMPLE : { ...session!.project, source };
   const title = titleOf(Object.values(state.sessions));
+  const isUnsaved = !!session?.proposal && source === session.proposal.source;
 
   // For the taskbar, while the user is in another program.
   useEffect(() => {
@@ -82,8 +83,8 @@ export function App() {
           exported={exported}
           onExported={setExported}
           hasViewHelp={state.url !== undefined && !state.knowsView}
-          isUnsaved={!!session?.proposal && source === session.proposal.source}
-          onAskFix={session ? () => askFix(workspace) : undefined}
+          isUnsaved={isUnsaved}
+          onAskFix={session ? () => void askFix(workspace, isUnsaved) : undefined}
           onViewTurned={workspace.viewTurned}
         />
       )}
@@ -127,9 +128,14 @@ function openProjects(isNew: boolean): void {
   if (isNew) menu?.querySelector("input")?.focus();
 }
 
-/** The message is the user's to send, after a look. */
-function askFix(workspace: Workspace): void {
-  workspace.type("Fix the error in the design");
+/**
+ * The message is the user's to send, after a look, after what they typed. A change that isn't kept
+ * is undone first, or the message could not be sent; "Bring it back" still has it.
+ */
+async function askFix(workspace: Workspace, isUnsaved: boolean): Promise<void> {
+  if (isUnsaved) await workspace.undo();
+  const draft = openSession(workspace.getState())?.draft.trimEnd() ?? "";
+  workspace.type(draft ? `${draft}\nFix the error in the design` : "Fix the error in the design");
   focusMessage();
 }
 

@@ -274,15 +274,21 @@ test("Export STEP is a plain button, and says when it holds a change that isn't 
 
 test("Ask the assistant to fix it puts the request in the message box", async () => {
   await opened();
-  runDesign.mockImplementation(({ source }) =>
-    source === "claw new" ? Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }) : answer("{}", new ArrayBuffer(0)),
+  const usual = runDesign.getMockImplementation()!;
+  runDesign.mockImplementation((args) =>
+    args.source === "claw new" ? Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }) : usual(args),
   );
   server.send(running, proposalFor("claw new"), done);
   await expect.element(page.getByText("The assistant's change has an error, so the 3D view can't show it.", { exact: false })).toBeVisible();
-  await page.getByRole("button", { name: "Ask the assistant to fix it" }).click();
   const message = page.getByRole("textbox", { name: "Message" });
-  await expect.element(message).toHaveValue("Fix the error in the design");
+  await message.fill("and keep the holes");
+  // The change isn't kept, and a message would go to the version before it: so it is undone first.
+  await page.getByRole("button", { name: "Undo it and ask the assistant to fix it" }).click();
+  await expect.element(message).toHaveValue("and keep the holes\nFix the error in the design");
   await expect.element(message).toHaveFocus();
+  expect(keep.query()).toBeNull();
+  await expect.element(page.getByRole("button", { name: "Bring it back" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Send" })).toBeEnabled();
 });
 
 test("a project whose design fails shows nothing of the project before it", async () => {
