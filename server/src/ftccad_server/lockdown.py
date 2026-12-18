@@ -5,7 +5,7 @@ command line, only a request in a closed form, and run-cli (through `python -I -
 from the root-owned venv) builds the command line here, with the same adapters the server uses:
 
     job MODEL EFFORT [SESSION_ID]     the message comes on stdin
-    trial                             both programs: a run on the smallest model with helpers, for doctor --trial
+    trial                             Claude Code: a run on the smallest model with helpers, for doctor --trial
     usage | version                   both programs
     auth-status                       Claude Code
     login-status | features           Codex
@@ -27,6 +27,9 @@ from .adapters import _CODEX_DISABLE, SMALLEST_MODELS, ClaudeAdapter, CodexAdapt
 MCP_PORT = 8788
 MCP_CONFIG = "/etc/ftccad/claude-mcp.json"
 CLIS = ("claude", "codex")
+# The programs that run-cli starts with helpers for doctor --trial. Not Codex: its helpers can't be watched yet
+# (no run with them is recorded), so their lockdown is unproven, and a Codex trial waits until they are tested.
+TRIAL_CLIS = ("claude",)
 
 
 class Refused(Exception):
@@ -36,8 +39,9 @@ class Refused(Exception):
 
 def _fixed(cli: str) -> dict[str, list[str]]:
     adapter = _adapter(cli)
-    lines = {"usage": adapter.usage_command(), "version": [cli, "--version"],
-             "trial": adapter.command(SMALLEST_MODELS[cli], "medium", None, helpers=True)}
+    lines = {"usage": adapter.usage_command(), "version": [cli, "--version"]}
+    if cli in TRIAL_CLIS:
+        lines["trial"] = adapter.command(SMALLEST_MODELS[cli], "medium", None, helpers=True)
     if cli == "claude":
         lines["auth-status"] = ["claude", "auth", "status"]
     else:

@@ -28,7 +28,8 @@ not a command line. `run-cli` checks that it runs as that program's user and bui
 line itself, with every lockdown flag, from `server/src/ftccad_server/lockdown.py` in the root-owned
 venv. Only these requests exist: `job MODEL EFFORT [SESSION]` (a model of that program in
 `models.json`, effort `medium`, `high` or `max`, a session id that is a UUID; the message comes on
-stdin), `trial` (both programs: a run on the smallest model with helpers, for `doctor --trial`),
+stdin), `trial` (Claude only: a run on the smallest model with helpers, for `doctor --trial`; Codex
+has none until its helpers are tested),
 `usage`, `version`, `auth-status` (Claude), `login-status` and `features` (Codex). Anything
 else is refused and logged without what was asked. Our tools are always at `127.0.0.1:8788`.
 `run-cli` writes its process id to `/run/ftccad/claude/JOB.pid` (each program user has its own
@@ -126,13 +127,14 @@ helper and its tool calls, and no tool but ours and the helper tool. A program w
 warning instead ("Off for ..."). The exit code is 0 only if nothing failed.
 
 `ftccad-server doctor --trial` runs the first tests of helpers (about 10 minutes; uses the plans a
-little; needs the server stopped), on the `trial` request, for both programs at once: does a started
-helper show with its tool calls in the output, and does a helper asked for another model (`sonnet`,
-`gpt-6.1-terra`) still run on the picked one, or is it refused? Then, for each program that passed the
-first: two runs at once with 3 helpers each, while free memory is read every second; at least 1 GB must
-stay free. It ends with the programs for which helpers can be switched on (`HELPERS_ON` in
-`server/src/ftccad_server/adapters.py`, both off until then). Codex helpers can't pass yet: no recording
-of a Codex run with helpers exists, so its helpers can't be watched.
+little; needs the server stopped), on the `trial` request, for Claude Code: does a started helper show
+with its tool calls in the output, and does a helper asked for another model (`sonnet`) still run on
+the picked one, or is it refused? Then, if it passed the first: two runs at once with 3 helpers each,
+while free memory is read every second; at least 1 GB must stay free. It ends with the programs for
+which helpers can be switched on (`HELPERS_ON` in `server/src/ftccad_server/adapters.py`, both off
+until then). The Codex trial is off, and `run-cli` refuses `trial` for Codex: no recording of a Codex
+run with helpers exists, so its helpers can't be watched, and their lockdown is unproven. `doctor
+--trial` says so in a warning line.
 
 ## Measured on the Jetson
 

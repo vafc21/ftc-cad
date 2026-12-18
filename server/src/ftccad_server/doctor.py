@@ -3,8 +3,9 @@
 Without --live nothing uses the plans: the programs are asked their version, their login and their
 features, and how much of the plans is used (which runs no model). With --live each program gets one
 small request on its smallest model, through the server's own MCP tools and a stand-in laptop; a
-program with helpers on also gets a second one that starts a helper. With --trial each program gets the
-first tests of helpers (spec section 7) on the `trial` request.
+program with helpers on also gets a second one that starts a helper. With --trial Claude Code gets the
+first tests of helpers (spec section 7) on the `trial` request; Codex has none until its helpers can be
+watched (lockdown.TRIAL_CLIS).
 
 What the programs print can hold the account's private data, so only our own words leave this file,
 never their output (Codex's refusal of a feature name is the one exception: it holds only that name).
@@ -958,11 +959,18 @@ async def _memory_with_helpers(cli: str, adapter: Adapter, tools, laptop: _Check
 
 async def trial_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], launch: Launcher,
                        machine: Machine) -> list[Check]:
-    """On the `trial` request, both programs at once: run A starts one helper that calls read_design and
-    take_pictures; then run B asks the helper to run on another model. Then, for each program whose run A
-    passed, two runs at once with 3 helpers each, while free memory is read. switch_on_line says for which
-    programs helpers can be switched on. Needs the server stopped, like --live."""
+    """On the `trial` request, each program that run-cli takes it for (lockdown.TRIAL_CLIS) at once: run A
+    starts one helper that calls read_design and take_pictures; then run B asks the helper to run on another
+    model. Then, for each program whose run A passed, two runs at once with 3 helpers each, while free memory is
+    read. A program without a trial gets a warning instead. switch_on_line says for which programs helpers can
+    be switched on. Needs the server stopped, like --live."""
+    from .lockdown import TRIAL_CLIS
+
     laptop = _CheckLaptop(TRIAL_HOLD_S, hold_every=True)
+    tried = {cli: adapter for cli, adapter in adapters.items() if cli in TRIAL_CLIS}
+    untried = [_warn(f"{PROGRAMS[cli]} trial", f"Off until {PROGRAMS[cli]}'s helpers are tested: their tool calls "
+                                               "can't be watched yet.")
+               for cli in adapters if cli not in TRIAL_CLIS]
 
     async def first_tests(cli: str, adapter: Adapter, tools) -> list[Check]:
         argv = adapter.command(SMALLEST_MODELS[cli], "medium", None, helpers=True)
@@ -975,9 +983,9 @@ async def trial_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], 
         return [helper_started_check(cli, a.lines, a.text), helper_model_check(cli, b.lines, b.text)]
 
     async def work(tools) -> list[Check]:
-        firsts = await asyncio.gather(*(first_tests(cli, adapter, tools) for cli, adapter in adapters.items()))
-        checks = [check for pair in firsts for check in pair]
-        for (cli, adapter), (started, _) in zip(adapters.items(), firsts):
+        firsts = await asyncio.gather(*(first_tests(cli, adapter, tools) for cli, adapter in tried.items()))
+        checks = [check for pair in firsts for check in pair] + untried
+        for (cli, adapter), (started, _) in zip(tried.items(), firsts):
             if started.status == "ok":
                 checks.append(await _memory_with_helpers(cli, adapter, tools, laptop, launch, machine))
         return checks

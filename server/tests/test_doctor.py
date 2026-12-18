@@ -724,17 +724,15 @@ async def test_trial_says_for_which_programs_helpers_can_be_switched_on(setup, m
     assert [(c.name, c.status, c.text) for c in checks] == [
         ("Claude Code helper started", "ok", "A helper started and its tool calls show in the output."),
         ("Claude Code helper model", "ok", "Asked for sonnet, the helper still ran on the picked model."),
-        ("Codex helper started", "fail", "No helper started."),
-        ("Codex helper model", "fail", "The output does not say which model the helper ran on."),
+        ("Codex trial", "warn", "Off until Codex's helpers are tested: their tool calls can't be watched yet."),
         ("Memory with helpers", "ok", "Two runs of Claude Code with 3 helpers each left at least 5.6 GB free."),
     ]
     assert doctor.switch_on_line(checks) == "Helpers can be switched on for: Claude Code."
-    # Every run is the trial's command line: on the smallest model, with helpers.
-    assert sorted(cli for cli, _ in started) == ["claude"] * 4 + ["codex"] * 2
+    # Every run is the trial's command line: on the smallest model, with helpers. Codex is not started.
+    assert [cli for cli, _ in started] == ["claude"] * 4
     for cli, argv in started:
-        assert argv[argv.index("--model" if cli == "claude" else "-m") + 1] == ("haiku" if cli == "claude" else "gpt-6-luna")
-        assert ("--agents" in argv) if cli == "claude" else (["--enable", "multi_agent"] in
-                                                             [argv[i:i + 2] for i in range(len(argv))])
+        assert argv[argv.index("--model") + 1] == "haiku"
+        assert "--agents" in argv
 
 
 async def test_trial_with_no_program_passing_says_none(setup, monkeypatch):
