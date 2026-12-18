@@ -143,8 +143,8 @@ export type SessionEvent =
   | { type: "notKept"; projectId: string; jobId: string; notice: string; isUnsure?: boolean }
   /** The version after the base was looked at, and it is another one. */
   | { type: "surelyNotKept"; projectId: string; jobId: string }
-  /** Keep was refused, because another laptop saved the version that is offered now. */
-  | { type: "conflict"; projectId: string; jobId: string }
+  /** Keep was refused: version `n` is the newest, saved by another laptop. */
+  | { type: "conflict"; projectId: string; jobId: string; n: number }
   /** `andLatest`: and the version that is offered is opened. */
   | { type: "undone"; projectId: string; jobId: string; andLatest?: boolean }
   | { type: "broughtBack"; projectId: string; jobId: string }
@@ -243,8 +243,9 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
         if (event.type === "undone") return undone(s, event.andLatest);
         if (event.type === "keeping") return withProposal(s, { isKeeping: true, keptOn: event.on });
         if (event.type === "conflict") {
-          if (!s.newer) return withProposal(s, { isKeeping: false }, CONFLICT);
-          return withProposal(s, { isKeeping: false, conflict: { n: s.newer.n } });
+          // Whether or not that version is on screen already, see the order after a restart.
+          if (event.n <= (s.proposal.keptOn ?? s.proposal.baseVersion)) return withProposal(s, { isKeeping: false }, CONFLICT);
+          return withProposal(s, { isKeeping: false, conflict: { n: event.n } });
         }
         if (event.type === "surelyNotKept") return withProposal(s, { isUnsure: false }, s.notice);
         const isUnsure = event.isUnsure || s.proposal.isUnsure;

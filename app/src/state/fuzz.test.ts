@@ -6,9 +6,10 @@
 import { expect, test, vi } from "vitest";
 import type { ClientMessage, ServerMessage } from "../lib/protocol";
 import { ARM, CLAW, FakeServer, REPORT as report, json, savedSettings } from "../testingServer";
+import { CONFLICT } from "./session";
 import { Workspace, openSession, whyNotSend } from "./workspace";
 
-const FAULTS = new Set((process.env.FAULTS ?? "drop,cut,down,restart,http,slow,slowread,other,settings").split(","));
+const FAULTS = new Set((process.env.FAULTS ?? "drop,cut,down,restart,http,slow,slowread,other,settings,conflict").split(","));
 const WEIGHTS = ['send', 'send', 'send', 'send', 'step', 'step', 'step', 'step', 'step', 'step', 'step', 'step', 'keep', 'keep', 'latest', 'latest', 'latest', 'undo'];
 const RUNS = Number(process.env.RUNS ?? 150);
 const STEPS = Number(process.env.STEPS ?? 45);
@@ -42,7 +43,8 @@ async function run(seed: number): Promise<string[]> {
     if (command === "save_choices") return null;
     return { ...(settings = { ...settings, url: args.address }) };
   });
-  const workspace = new Workspace({ runDesign: async () => ({ report, glb: new ArrayBuffer(0) }), takePictures: async () => [] });
+  const make = () => new Workspace({ runDesign: async () => ({ report, glb: new ArrayBuffer(0) }), takePictures: async () => [] });
+  let workspace = make();
   const jobs: SJob[] = [];
   const newest = new Map<string, SJob>();
   const undone = new Set<string>(), keptByUser = new Set<string>();
@@ -130,6 +132,9 @@ async function run(seed: number): Promise<string[]> {
   if (FAULTS.has("slow")) actions.slow = () => { const ms = pick([0, 2000, 8000, 15000, 19000]); server.answerLater = () => new Promise((r) => setTimeout(r, ms)); };
   if (FAULTS.has("slowread")) actions.slowread = () => { const ms = pick([0, 2000, 8000, 15000]); server.holdBack = new Promise((r) => setTimeout(r, ms)); };
   if (FAULTS.has("other")) actions.other = () => void pick(server.projects).versions.push(`other ${++counter}`);
+  // Another laptop saves while a change waits here, and the app is closed and opened while one waits.
+  if (FAULTS.has("conflict")) actions.otherWhileReady = () => { const s = session(); if (s?.proposal) versions0(s.project.id).push(`other ${++counter}`); };
+  if (FAULTS.has("conflict")) actions.appRestart = async () => { if (!session()?.proposal) return; workspace.stop(); workspace = make(); workspace.start(); await settle(); };
   if (FAULTS.has("settings")) actions.settings = () => void workspace.saveServer(server.address, "");
 
   const versions0 = (id: string) => server.projects.find((p) => p.id === id)!.versions;
@@ -148,6 +153,7 @@ async function run(seed: number): Promise<string[]> {
         if (j.settled === "undone" && versions.includes(real.change!)) problems.add(`${when}: "undone" but on the server`);
       }
       if (s.proposal && s.proposal.source !== jobs.find(({ id }) => id === s.job!.id)!.change) problems.add(`${when}: change of another job`);
+      if (s.proposal && s.notice === CONFLICT) problems.add(`${when}: Keep refused without the choice of what to do`);
     }
     for (const j of jobs) if (j.change && j.forgotten === "dismissed" && !undone.has(j.id) && !server.projects.some(({ versions }) => versions.includes(j.change!))) problems.add(`${when}: the server forgot a change that the user did not decide on`);
   };

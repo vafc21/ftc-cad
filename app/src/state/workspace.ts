@@ -146,6 +146,8 @@ export class Workspace {
   /** The jobs whose end was told on this connection. */
   #ended = new Set<string>();
   #timers: { answer?: Timer; read?: Timer; retry?: Timer; opening?: Timer; usage?: Timer } = {};
+  /** Counts the tries to keep, so that a lookup knows whether one began after it asked. */
+  #keepTries = 0;
   /** An older server without usage is not asked again until the next connection. */
   #hasNoUsage = false;
   /** The last job that ended, until the usage was read after it. `cli` is the program that ran it. */
@@ -455,17 +457,20 @@ export class Workspace {
    * Asks for the newest version, see `SessionEvent`. Rejects with a ServerError, also if the answer
    * belongs to a connection that was replaced: then it says nothing.
    */
-  async #lookUp(id: string, type: "opened" | "lookedUp"): Promise<void> {
+  async #lookUp(id: string, type: "opened" | "lookedUp"): Promise<number> {
     const client = this.#client;
     const ask = async (n?: number) => {
       const project = await client?.project(id, n);
       if (!project || this.#client !== client) throw new ServerError(0, UNREACHABLE);
       return project;
     };
+    // Only an answer to a question asked after the lost Keep can tell whether it was kept.
+    const before = this.#state.sessions[id]?.proposal;
+    const tries = this.#keepTries;
     const project = await ask();
     const newest = project.version;
     const { job, proposal } = this.#state.sessions[id] ?? {};
-    if (job && proposal?.isUnsure) {
+    if (job && proposal?.isUnsure && proposal === before && tries === this.#keepTries) {
       // If it was kept, then as the version after its base, and others may have come after it.
       const n = (proposal.keptOn ?? proposal.baseVersion) + 1;
       const next = newest.n > n ? (await ask(n)).version : newest;
@@ -474,6 +479,7 @@ export class Workspace {
       this.#dispatch(isOurs ? { type: "kept", ...about, n } : { type: "surelyNotKept", ...about });
     }
     this.#dispatch({ type, project, version: newest });
+    return newest.n;
   }
 
   #show(id: string): void {
@@ -542,6 +548,7 @@ export class Workspace {
     const about = { projectId, jobId: job.id };
     const failed = (notice: string, isUnsure?: boolean) =>
       this.#dispatch({ type: "notKept", ...about, notice, isUnsure });
+    this.#keepTries++;
     this.#dispatch({ type: "keeping", ...about, on });
     try {
       if (!this.#client) throw new ServerError(0, UNREACHABLE);
@@ -555,7 +562,7 @@ export class Workspace {
       // Either another laptop was faster, or an earlier Keep had worked and only its answer got lost.
       // Then the change is settled by the lookup, and `conflict` does nothing.
       await this.#lookUp(projectId, "lookedUp").then(
-        () => this.#dispatch({ type: "conflict", ...about }),
+        (n) => this.#dispatch({ type: "conflict", ...about, n }),
         () => failed(KEEP_AGAIN, true),
       );
     }

@@ -771,6 +771,40 @@ test("a Keep mine whose answer got lost is found as the version after theirs", a
   expect(session()).toMatchObject({ version: 3, source: "claw new", job: { settled: "kept", keptAs: 3 } });
 });
 
+test("A: after a restart the open version is already the other laptop's, and Keep still gives the choice", async () => {
+  server.projects[0].versions.push("from the other laptop");
+  await started(); // opens version 2
+  server.send(state("done"), text("Done.", true), proposal("claw new")); // made on 1, sent again
+  expect(session()).toMatchObject({ version: 2, proposal: { baseVersion: 1 } });
+  expect(session().newer).toBeUndefined();
+  await workspace.keep();
+  expect(session().proposal).toMatchObject({ conflict: { n: 2 }, isKeeping: false });
+  expect(session().notice).toBeUndefined();
+  await workspace.keepMine();
+  expect(server.projects[0].versions).toEqual(["claw 1", "from the other laptop", "claw new"]);
+  expect(session()).toMatchObject({ version: 3, job: { keptAs: 3 } });
+});
+
+test("B: Use theirs, Bring it back, Keep gives the choice again", async () => {
+  await inConflict();
+  await workspace.useTheirs();
+  workspace.bringBack();
+  await workspace.keep();
+  expect(session()).toMatchObject({ version: 2, proposal: { conflict: { n: 2 } } });
+  await workspace.keepMine();
+  expect(server.projects[0].versions).toEqual(["claw 1", "from the other laptop", "claw new"]);
+});
+
+test("D: Ask again, Bring it back before sending, Keep gives the choice again", async () => {
+  await inConflict();
+  await workspace.askAgain();
+  workspace.bringBack();
+  await workspace.keep();
+  expect(session().proposal).toMatchObject({ conflict: { n: 2 } });
+  await workspace.useTheirs();
+  expect(session()).toMatchObject({ version: 2, source: "from the other laptop" });
+});
+
 // ---- an undone change can be brought back ----
 
 test("an undone change can be brought back until the next message", async () => {
@@ -837,6 +871,25 @@ test("a Keep whose answer got lost is also noticed after a reconnect", async () 
   server.drop();
   await seconds(1);
   expect(session()).toMatchObject({ version: 2, source: "claw new", job: { settled: "kept" } });
+});
+
+test("a lookup that was asked before a lost Keep does not count as a no", async () => {
+  await proposed();
+  let answer!: () => void;
+  server.answerLater = () => new Promise<void>((resolve) => (answer = resolve)); // the lookup's answer is late
+  const looking = workspace.open(CLAW); // reads version 1, answers later
+  await seconds(0);
+  server.answerLater = () => Promise.resolve();
+  server.intercept = (request) => (request.startsWith("POST") ? "lost" : null);
+  await workspace.keep(); // kept as version 2, the answer is lost
+  server.intercept = () => null;
+  answer();
+  await looking;
+  await seconds(1);
+  expect(session().proposal).toMatchObject({ isUnsure: true });
+  await workspace.undo(); // asks again, and finds it kept
+  expect(session()).toMatchObject({ version: 2, job: { settled: "kept" } });
+  expect(server.projects[0].versions).toEqual(["claw 1", "claw new"]);
 });
 
 test("after a Keep without an answer, Undo first finds out whether the change was kept", async () => {
