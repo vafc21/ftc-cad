@@ -2,9 +2,14 @@
 # Starts Claude Code or Codex for the FTC CAD server, as that program's own Linux user.
 # The server runs it through sudo (see ftccad.sudoers):
 #
-#     run-cli JOB_ID claude|codex claude|codex [ARGUMENTS...]
+#     run-cli JOB_ID claude|codex REQUEST...
 #
-# It leads a process group of its own, writes its process id to RUN_DIR/JOB_ID.pid, and then becomes
+# The server's user is not trusted with the programs' logins (ruling R69), so it does not give a
+# command line. REQUEST is one of the closed forms in server/src/ftccad_server/lockdown.py
+# (job MODEL EFFORT [SESSION_ID] | usage | version | auth-status | login-status | features), and the
+# command line is built from it by that module, run from the root-owned venv. Anything else is refused.
+#
+# It leads a process group of its own, writes its process id to RUN_DIR/CLI/JOB_ID.pid, and then becomes
 # the program, in an empty folder that the program can't write to and with nothing of the
 # environment but what is listed below: no paid API key can reach the program. stop-cli ends it.
 set -euo pipefail
@@ -16,6 +21,7 @@ EMPTY_DIR=/opt/ftccad/empty
 CLI_BIN_claude=/opt/ftccad/claude/current/claude
 # shellcheck disable=SC2034
 CLI_BIN_codex=/opt/ftccad/codex/current/codex
+PYTHON=/opt/ftccad/venv/bin/python
 SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 user_for() { echo "ftccad-$1"; }
 home_of() { getent passwd "$1" | cut -d: -f6; }
@@ -32,31 +38,32 @@ fail() {
     exit 2
 }
 
-[ $# -ge 3 ] || fail "usage: run-cli JOB_ID claude|codex claude|codex [ARGUMENTS...]"
+[ $# -ge 3 ] || fail "usage: run-cli JOB_ID claude|codex REQUEST..."
 job=$1
 cli=$2
-program=$3
-shift 3
+shift 2
 case $job in
     '' | *[!A-Za-z0-9-]*) fail "the job id must be letters, digits and dashes" ;;
 esac
 [ ${#job} -le 64 ] || fail "the job id is too long"
 case $cli in
     claude | codex) ;;
-    *) fail "unknown program: $cli" ;;
+    *) fail "unknown program" ;;
 esac
-[ "$program" = "$cli" ] || fail "the command must be $cli"
 me=$(id -un)
 [ "$me" = "$(user_for "$cli")" ] || fail "$cli must run as $(user_for "$cli"), not as $me"
 
 # A group of its own, so that stop-cli can end the program and everything it starts. sudo's
 # child is not a group leader, so setsid does not fork and the process id stays the same.
 if [ "$(ps -o pgid= -p $$ | tr -d ' ')" != "$$" ]; then
-    exec setsid -w "$0" "$job" "$cli" "$program" "$@"
+    exec setsid -w "$0" "$job" "$cli" "$@"
 fi
 
-pidfile=$RUN_DIR/$job.pid
-mark=$RUN_DIR/$job.stop
+# Refused before anything is written; the module says so on stderr, without what was asked.
+"$PYTHON" -I -m ftccad_server.lockdown --check "$job" "$cli" "$@" || exit 2
+
+pidfile=$RUN_DIR/$cli/$job.pid
+mark=$RUN_DIR/$cli/$job.stop
 set -o noclobber
 echo $$ >"$pidfile" || fail "job $job has already started"
 set +o noclobber
@@ -79,4 +86,5 @@ for name in $PASSED; do
 done
 bin_name=CLI_BIN_$cli
 exec env -i ${keep[@]+"${keep[@]}"} HOME="$home" USER="$me" LOGNAME="$me" PATH="$SAFE_PATH" \
-    LANG=C.UTF-8 LC_ALL=C.UTF-8 DISABLE_AUTOUPDATER=1 "${!bin_name}" "$@"
+    LANG=C.UTF-8 LC_ALL=C.UTF-8 DISABLE_AUTOUPDATER=1 \
+    "$PYTHON" -I -m ftccad_server.lockdown "$job" "${!bin_name}" "$cli" "$@"

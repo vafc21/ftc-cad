@@ -16,7 +16,7 @@ from .adapters import Adapter, ClaudeAdapter, CodexAdapter
 from .config import DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env
 from .launch import Launcher, sudo_launcher
 from .protocol import clean_text
-from .store import LayoutNotKnown, NameInUse, Store
+from .store import LayoutNotKnown, NameInUse, Store, backup_database
 
 
 class LogFormat(logging.Formatter):
@@ -82,7 +82,7 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             if not db_path.exists():   # do not make one just to copy it
                 print("No database yet: nothing to back up.")
                 return 0
-            print(f"Saved {Store(db_path).backup(backup_dir_from_env(env), datetime.now(UTC))}.")
+            print(f"Saved {backup_database(db_path, backup_dir_from_env(env), datetime.now(UTC))}.")
             return 0
         name = clean_text(args.name).strip()   # Linux allows arguments that can't be printed
         if args.command == "add-laptop":

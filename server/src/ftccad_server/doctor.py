@@ -193,6 +193,10 @@ def _mcp_settings(env: Mapping[str, str], claude: Adapter) -> Check:
         port = mcp_port_from_env(env)
     except ConfigError as error:
         return _fail(name, str(error))
+    from .lockdown import MCP_PORT
+    if port != MCP_PORT:
+        return _fail(name, f"FTCCAD_MCP_PORT is {port}, but run-cli always gives the programs our tools on port "
+                           f"{MCP_PORT}. Take FTCCAD_MCP_PORT out of /etc/ftccad/ftccad.env or set it to {MCP_PORT}.")
     try:
         found = json.loads(path.read_text())
     except FileNotFoundError:

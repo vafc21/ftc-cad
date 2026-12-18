@@ -3,7 +3,7 @@
 # runs it through sudo as the program's own user (see ftccad.sudoers), because the server's user
 # can't end another user's processes:
 #
-#     stop-cli JOB_ID
+#     stop-cli claude|codex JOB_ID
 #
 # First it asks politely (SIGTERM), after 2 seconds it kills (SIGKILL). Safe to run more than once,
 # and also before run-cli has started: then run-cli does not start the program at all.
@@ -12,6 +12,7 @@ set -euo pipefail
 # ---- settings (the tests replace this block) ----
 RUN_DIR=/run/ftccad
 SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+user_for() { echo "ftccad-$1"; }
 # ---- end of settings ----
 
 PATH=$SAFE_PATH
@@ -24,22 +25,34 @@ fail() {
     exit 2
 }
 
-[ $# -eq 1 ] || fail "usage: stop-cli JOB_ID"
-job=$1
+[ $# -eq 2 ] || fail "usage: stop-cli claude|codex JOB_ID"
+cli=$1
+job=$2
+case $cli in
+    claude | codex) ;;
+    *) fail "unknown program" ;;
+esac
 case $job in
     '' | *[!A-Za-z0-9-]*) fail "the job id must be letters, digits and dashes" ;;
 esac
 [ ${#job} -le 64 ] || fail "the job id is too long"
-pidfile=$RUN_DIR/$job.pid
-mark=$RUN_DIR/$job.stop
+me=$(id -un)
+[ "$me" = "$(user_for "$cli")" ] || fail "$cli's jobs are stopped as $(user_for "$cli"), not as $me"
+pidfile=$RUN_DIR/$cli/$job.pid
+mark=$RUN_DIR/$cli/$job.stop
 
 # The mark first, then the pid file: see run-cli.
 : >"$mark"
+if [ -L "$pidfile" ] || { [ -e "$pidfile" ] && [ ! -O "$pidfile" ]; }; then
+    fail "the pid file of job $job is not $me's own file"
+fi
 [ -f "$pidfile" ] || exit 0
 group=$(cat "$pidfile")
 case $group in
     '' | *[!0-9]*) fail "the pid file of job $job is damaged" ;;
 esac
+# 0 would be stop-cli's own group, 1 (as -1) every process of this user.
+[ "$group" -gt 1 ] || fail "the pid file of job $job names no program"
 
 ends_within() {
     local ticks=$1

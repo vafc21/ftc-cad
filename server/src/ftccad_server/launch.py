@@ -125,10 +125,15 @@ _cleaning: set[asyncio.Task] = set()   # starts that were cancelled, being undon
 
 
 def sudo_command(job_id: str, cli: str, argv: list[str], sudo: str = SUDO, run_cli: str = RUN_CLI) -> list[str]:
-    if cli not in CLIS:
-        raise ValueError(f"unknown program: {cli!r}")
+    """run-cli gets a closed-form request, not a command line, and builds the command line itself
+    (lockdown.py, ruling R69). Raises PermissionError for a command line it would not build."""
+    from .lockdown import Refused, request_for
+    try:
+        request = request_for(cli, argv)
+    except Refused:
+        raise PermissionError(f"run-cli does not start this {cli if cli in CLIS else 'program'} command line") from None
     return [sudo, "-n", "-u", f"ftccad-{cli}", "--preserve-env=" + ",".join(PRESERVED_ENV),
-            run_cli, job_id, cli, *argv]
+            run_cli, job_id, cli, *request]
 
 
 class _SudoProcess:
@@ -158,7 +163,10 @@ class _SudoProcess:
             except TimeoutError:
                 log.error("the program of job %s did not end when it was stopped", self._stop_command[-1])
         finally:
-            self._transport.close()
+            try:   # it kills sudo if sudo still runs, which this user is not allowed to do
+                self._transport.close()
+            except PermissionError:
+                log.error("the sudo of job %s could not be closed", self._stop_command[-1])
 
 
 async def _stop_cli(command: list[str]) -> None:
@@ -185,7 +193,7 @@ def sudo_launcher(sudo: str = SUDO, run_cli: str = RUN_CLI, stop_cli: str = STOP
 
     async def launch(job_id: str, cli: str, argv: list[str], env: dict[str, str]) -> Process:
         command = sudo_command(job_id, cli, argv, sudo, run_cli)
-        stop_command = [sudo, "-n", "-u", f"ftccad-{cli}", stop_cli, job_id]
+        stop_command = [sudo, "-n", "-u", f"ftccad-{cli}", stop_cli, cli, job_id]
         loop = asyncio.get_running_loop()
         # Shielded: if the start is cancelled, sudo may already run, and only stop-cli can end it.
         spawn = asyncio.ensure_future(loop.subprocess_exec(

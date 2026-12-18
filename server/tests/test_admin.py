@@ -174,3 +174,16 @@ def test_a_database_from_a_newer_server_is_a_plain_message(env, capsys):
         db.execute("PRAGMA user_version = 42")
     code, out, err = run(["add-laptop", "other"], env, capsys)
     assert code == 1 and "newer" in err and "Traceback" not in err
+
+
+def test_backup_of_a_file_from_an_older_server_is_refused_and_leaves_it(env, tmp_path, capsys):
+    import sqlite3
+    run(["add-laptop", "desk"], env, capsys)
+    db = Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA user_version = 0")
+    code, out, err = run(["backup"], {**env, "FTCCAD_BACKUP_DIR": str(tmp_path / "copies")}, capsys)
+    assert code == 1 and "start the server" in err.lower() and "Traceback" not in err
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+    assert not (tmp_path / "copies").exists()

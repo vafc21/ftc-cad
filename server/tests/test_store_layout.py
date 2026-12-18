@@ -6,7 +6,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from ftccad_server.store import LAYOUT, LayoutNotKnown, Store, read_layout
+import ftccad_server.store as store_module
+from ftccad_server.store import LAYOUT, LayoutNotKnown, Store, backup_database, read_layout
 
 NOW = datetime(2026, 12, 17, 3, 30, 5, tzinfo=UTC)
 
@@ -80,3 +81,77 @@ def test_a_second_backup_in_the_same_second_does_not_replace_the_first(store, tm
     first = store.backup(tmp_path / "b", NOW)
     second = store.backup(tmp_path / "b", NOW)
     assert first != second and first.exists() and second.exists()
+
+
+# ---- fix round 1, item 8 ----
+
+def tables(path) -> set[str]:
+    with sqlite3.connect(path) as db:
+        return {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def old_file(db_path):
+    """A file from before layouts were numbered, with a project in it."""
+    project = Store(db_path).create_project("claw", "subsystem")
+    with sqlite3.connect(db_path) as db:
+        db.execute("PRAGMA user_version = 0")
+    return project
+
+
+def test_an_upgrade_step_and_its_number_are_one_transaction(db_path, monkeypatch):
+    old_file(db_path)
+
+    def half_done(db):
+        db.execute("CREATE TABLE half_done (x)")
+        raise sqlite3.OperationalError("the disk is full")
+
+    monkeypatch.setitem(store_module.UPGRADES, 0, half_done)
+    with pytest.raises(sqlite3.OperationalError):
+        Store(db_path)
+    assert user_version(db_path) == 0 and "half_done" not in tables(db_path)
+
+
+def test_the_step_from_layout_0_runs_inside_the_transaction(db_path, monkeypatch):
+    """It must not commit by itself (executescript would), or a failure after it could not be undone."""
+    old_file(db_path)
+    with sqlite3.connect(db_path) as db:
+        db.execute("DROP TABLE drafts")
+    real = store_module.UPGRADES[0]
+
+    def then_fail(db):
+        real(db)
+        raise sqlite3.OperationalError("power cut")
+
+    monkeypatch.setitem(store_module.UPGRADES, 0, then_fail)
+    with pytest.raises(sqlite3.OperationalError):
+        Store(db_path)
+    assert "drafts" not in tables(db_path) and user_version(db_path) == 0
+
+
+def test_a_copy_is_kept_before_an_upgrade(db_path):
+    project = old_file(db_path)
+    Store(db_path)
+    copies = list(db_path.parent.glob("ftccad-before-layout-1-*.db"))
+    assert len(copies) == 1 and stat.S_IMODE(copies[0].stat().st_mode) == 0o600
+    assert user_version(copies[0]) == 0
+    with sqlite3.connect(copies[0]) as db:
+        assert db.execute("SELECT id FROM projects").fetchall() == [(project,)]
+
+
+def test_a_new_file_gets_no_copy(db_path):
+    Store(db_path)
+    Store(db_path)
+    assert list(db_path.parent.glob("ftccad-before-*")) == []
+
+
+def test_the_nightly_backup_never_upgrades(db_path, tmp_path):
+    old_file(db_path)
+    with pytest.raises(LayoutNotKnown) as refused:
+        backup_database(db_path, tmp_path / "b", NOW)
+    assert "start the server" in str(refused.value).lower()
+    assert user_version(db_path) == 0 and not (tmp_path / "b").exists()
+
+
+def test_the_nightly_backup_of_a_current_file(store, db_path, tmp_path):
+    copy = backup_database(db_path, tmp_path / "b", NOW)
+    assert copy.name == "ftccad-20261217-033005.db" and user_version(copy) == LAYOUT

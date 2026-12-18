@@ -84,12 +84,25 @@ CREATE TABLE IF NOT EXISTS jobs (
 """
 
 
+def _statements(script: str):
+    """One statement at a time, so that they run inside the caller's transaction (executescript
+    would commit first)."""
+    part = ""
+    for line in script.splitlines(keepends=True):
+        part += line
+        if sqlite3.complete_statement(part):
+            if part.strip():
+                yield part
+            part = ""
+
+
 def _layout_0_to_1(db: sqlite3.Connection) -> None:
-    db.executescript(SCHEMA)   # adds what a file from before numbered layouts lacks, keeps the rest
+    for statement in _statements(SCHEMA):   # adds what a file from before numbered layouts lacks, keeps the rest
+        db.execute(statement)
 
 
-# Each step takes a file from the layout number to the next one. Each must be safe to run twice:
-# two programs that open an old file at once may both run it.
+# Each step takes a file from the layout number to the next one. It runs inside a transaction that also
+# sets the new number, so it must not commit (no executescript), and it is never run twice.
 UPGRADES = {0: _layout_0_to_1}
 
 
@@ -155,6 +168,85 @@ def read_layout(path: Path) -> int | None:
         db.close()
 
 
+def _upgrade(path: Path, db: sqlite3.Connection) -> None:
+    """Brings an older layout up to LAYOUT, one step at a time, each step and its number in one
+    transaction. A copy of the file is kept first, beside it."""
+    if _layout(db) < LAYOUT and db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+        _checked_copy(path, _free_name(path.parent, f"ftccad-before-layout-{LAYOUT}-{_stamp()}"))
+    while True:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            layout = _layout(db)   # again, now that no one else can change it
+            _refuse_unknown(path, layout)
+            if layout >= LAYOUT:
+                db.execute("COMMIT")
+                return
+            UPGRADES[layout](db)
+            db.execute(f"PRAGMA user_version = {layout + 1}")
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
+
+def _stamp(now: datetime | None = None) -> str:
+    return (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+
+def _free_name(folder: Path, stem: str) -> Path:
+    target, n = folder / f"{stem}.db", 1
+    while target.exists():
+        n += 1
+        target = folder / f"{stem}-{n}.db"
+    return target
+
+
+def _checked_copy(path: Path, target: Path) -> None:
+    """A whole copy (VACUUM INTO: a plain copy of the open file can miss what is still in its log),
+    checked, mode 0600. Under its own name only when it is complete."""
+    part = target.with_name(f".{target.name}.part")
+    part.unlink(missing_ok=True)
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_S)
+        try:
+            db.execute("VACUUM INTO ?", (str(part),))
+        finally:
+            db.close()
+        part.chmod(0o600)
+        check = sqlite3.connect(f"file:{part}?mode=ro", uri=True)
+        try:
+            if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("the copy of the database is damaged")
+        finally:
+            check.close()
+        part.rename(target)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def backup_database(path: Path, folder: Path, now: datetime, keep: int = BACKUPS_KEPT) -> Path:
+    """A checked copy of the database in `folder`, named after `now` (UTC); only the newest `keep` stay.
+    It never changes the database: a file in another layout is refused, also an older one, which the
+    server upgrades when it starts."""
+    path, folder = Path(path), Path(folder)
+    layout = read_layout(path)
+    if layout is None:
+        raise FileNotFoundError(f"There is no database at {path}.")
+    _refuse_unknown(path, layout)
+    if layout != LAYOUT:
+        raise LayoutNotKnown(
+            f"The database {path} has layout {layout}; this server keeps layout {LAYOUT}. Start the server "
+            "once: it upgrades the database, after keeping a copy of it. Then back it up.")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    target = _free_name(folder, f"ftccad-{_stamp(now)}")
+    _checked_copy(path, target)
+    for old in sorted(folder.glob("ftccad-*.db"), key=lambda p: p.stat().st_mtime_ns)[:-keep]:
+        old.unlink()
+    return target
+
+
 class Store:
     """Safe to use from several threads: every call opens its own connection."""
 
@@ -171,13 +263,11 @@ class Store:
                     f"The data folder {folder} can be used by other users and could not be closed."
                 ) from None
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
-        db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S)
+        db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S, isolation_level=None)
         try:
             _refuse_unknown(self.path, _layout(db))   # before anything is written to it
             db.execute("PRAGMA journal_mode=WAL").fetchone()  # kept in the file from now on
-            while (layout := _layout(db)) < LAYOUT:
-                UPGRADES[layout](db)
-                db.execute(f"PRAGMA user_version = {layout + 1}")
+            _upgrade(self.path, db)
         finally:
             db.close()
 
@@ -201,38 +291,7 @@ class Store:
             db.close()
 
     def backup(self, folder: Path, now: datetime, keep: int = BACKUPS_KEPT) -> Path:
-        """A whole, checked copy of the database in `folder`, named after `now` (UTC). Only the newest
-        `keep` copies stay. A plain copy of the open file can miss what is still in its log."""
-        folder = Path(folder)
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        folder.chmod(0o700)
-        stamp = now.astimezone(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        target = folder / f"ftccad-{stamp}.db"
-        n = 1
-        while target.exists():
-            n += 1
-            target = folder / f"ftccad-{stamp}-{n}.db"
-        part = folder / f".{target.name}.part"
-        part.unlink(missing_ok=True)
-        try:
-            db = sqlite3.connect(self.path, timeout=self.busy_timeout_s)
-            try:
-                db.execute("VACUUM INTO ?", (str(part),))
-            finally:
-                db.close()
-            part.chmod(0o600)
-            check = sqlite3.connect(f"file:{part}?mode=ro", uri=True)
-            try:
-                if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise sqlite3.DatabaseError("the copy of the database is damaged")
-            finally:
-                check.close()
-            part.rename(target)
-        finally:
-            part.unlink(missing_ok=True)
-        for old in sorted(folder.glob("ftccad-*.db"), key=lambda p: p.stat().st_mtime_ns)[:-keep]:
-            old.unlink()
-        return target
+        return backup_database(self.path, folder, now, keep)
 
     def _need_project(self, db, project_id: str) -> None:
         if db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:

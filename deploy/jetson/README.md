@@ -22,12 +22,23 @@ checksum published with it and the pinned one. Claude Code comes from its versio
 `install.sh`, which always takes the newest version. The install needs the internet (GitHub, PyPI,
 downloads.claude.ai) and about 800 MB of disk.
 
-How a job runs: the server (user `ftccad`) starts
-`sudo -u ftccad-claude /opt/ftccad/bin/run-cli JOB claude claude ...`. `run-cli` checks that it is
-asked for exactly that program as that user, writes its process id to `/run/ftccad/JOB.pid`, and
-becomes the program, in an empty folder it can't write to (`/opt/ftccad/empty/claude`), with nothing
-of the environment but the job's token and the two time limits: no paid API key can reach it. To stop
-a job the server runs `stop-cli JOB` the same way, which ends the program and everything it started.
+How a job runs: the server (user `ftccad`) is not trusted with the two logins. It starts
+`sudo -u ftccad-claude /opt/ftccad/bin/run-cli JOB claude job MODEL EFFORT [SESSION]`, a request,
+not a command line. `run-cli` checks that it runs as that program's user and builds the whole command
+line itself, with every lockdown flag, from `server/src/ftccad_server/lockdown.py` in the root-owned
+venv. Only these requests exist: `job MODEL EFFORT [SESSION]` (a model of that program in
+`models.json`, effort `medium`, `high` or `max`, a session id that is a UUID; the message comes on
+stdin), `usage`, `version`, `auth-status` (Claude), `login-status` and `features` (Codex). Anything
+else is refused and logged without what was asked. Our tools are always at `127.0.0.1:8788`.
+`run-cli` writes its process id to `/run/ftccad/claude/JOB.pid` (each program user has its own
+folder there) and becomes the program, in an empty folder it can't write to
+(`/opt/ftccad/empty/claude`), with nothing of the environment but the job's token and the two time
+limits: no paid API key can reach it. To stop a job the server runs `stop-cli claude JOB` the same
+way, which ends the program and everything it started.
+
+`install.sh` runs as root, but does nothing itself in the service users' homes: what it makes there,
+the user makes (`runuser`). If it finds a link where it expects a folder or file of a service user,
+it stops before changing anything and names it.
 
 ## Install (Vlad, on the Jetson)
 
@@ -68,7 +79,8 @@ a job the server runs `stop-cli JOB` the same way, which ends the program and ev
 - Is it running? `systemctl status ftccad-server`. Its log: `journalctl -u ftccad-server -e`.
 - A health check that uses no plan: `ftccad-server doctor`. `--live` needs the server stopped
   (`sudo systemctl stop ftccad-server`), because it uses the same port for the tools.
-- Settings are in `/etc/ftccad/ftccad.env` (`FTCCAD_MAX_JOBS` is how many jobs run at once).
+- Settings are in `/etc/ftccad/ftccad.env` (`FTCCAD_MAX_JOBS` is how many jobs run at once;
+  `FTCCAD_MCP_PORT` must stay 8788, because run-cli always uses that port).
   After a change: `sudo systemctl restart ftccad-server`.
 - Update: bring the new code over (as in step 1), then `./install.sh --plan` and `sudo ./install.sh`.
   It installs the new server and restarts it if it was running. New versions of the programs: change
@@ -88,7 +100,10 @@ To restore: `sudo systemctl stop ftccad-server`, copy the backup over
 start the server. Copying the backups off the Jetson waits for Vlad to choose the computer.
 
 The database says which layout it has (`PRAGMA user_version`). An older one is upgraded when the server
-starts; one from a newer server is refused with a plain message, and left as it is.
+starts: first a copy is kept beside it (`data/ftccad-before-layout-N-YYYYMMDD-HHMMSS.db`), then each
+step and its new number are saved together or not at all. One from a newer server is refused with a
+plain message, and left as it is. The nightly copy never upgrades: for a database in another layout
+it fails with a message saying to start the server once.
 
 ## What `doctor` checks
 
@@ -117,6 +132,8 @@ These are filled in when the server is installed (plan steps 6 to 8).
 
 ## Who can see what
 
+The server's user `ftccad` faces the network, so it is not trusted with the AI logins: it can only
+ask run-cli for the requests above, which can't run a command or read a login file.
 `mra` is in the `sudo` and `docker` groups, so whoever can log in as `mra` can read both AI logins and
 the laptop keys' database. Give SSH to the Jetson only to people trusted with Vlad's Claude and ChatGPT
 accounts. App users need nothing but port 8787 over Tailscale and a laptop key.

@@ -6,6 +6,7 @@ on:
     paths:
       - "server/**"
       - "protocol/**"
+      - "deploy/**"
       - ".github/workflows/server.yml"
 
 permissions:

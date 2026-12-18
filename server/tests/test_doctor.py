@@ -407,3 +407,9 @@ async def test_live_needs_the_server_stopped():
         checks = await live("doctor_check", port=taken.getsockname()[1])
     assert [c.status for c in checks] == ["fail"]
     assert "sudo systemctl stop ftccad-server" in checks[0].text
+
+
+async def test_another_mcp_port_fails_because_run_cli_always_uses_8788(setup):
+    setup["config"].write_text(json.dumps(claude_mcp_config(9999)))
+    message = failed(await check(setup, FTCCAD_MCP_PORT="9999"))["Claude MCP settings"]
+    assert "8788" in message and "FTCCAD_MCP_PORT" in message

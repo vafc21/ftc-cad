@@ -32,10 +32,12 @@ CODEX_DISABLED_FEATURES = (
 )
 _CODEX_DISABLE = [arg for feature in CODEX_DISABLED_FEATURES for arg in ("--disable", feature)]
 
-# Codex features that stay on with the list above and are known not to give the AI anything but our
-# tools (seen with `codex features list` on 0.164.0; Task 11 records the Jetson's own list in
-# deploy/jetson/README.md). `ftccad-server doctor` fails for any other feature that is on, so a new one
-# that comes with an update is looked at before it is used. Add a name here only after checking it.
+# The Codex features that were on with the list above in Codex 0.164.0 on Vlad's Mac. This is NOT a
+# checked list: nobody has decided yet that each of them is harmless (some, such as code_mode_host,
+# worktrees, daemon_auto_start, in_app_updates and write_stdin_approval, need a look). The names are
+# decided with Vlad on the Jetson's own Codex version (plan step 6; its list goes in
+# deploy/jetson/README.md). `ftccad-server doctor` fails for any feature that is on and in neither list,
+# so a new one that comes with an update is looked at before it is used.
 CODEX_ALLOWED_FEATURES = (
     "api_key_cyber_access_programs", "api_key_model_discovery", "auth_elicitation", "bedrock_setup_wizard",
     "browser_annotation_api", "cli_daybreak", "code_mode_host", "code_mode_interrupt", "collaboration_modes",

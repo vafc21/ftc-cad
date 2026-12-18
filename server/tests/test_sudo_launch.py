@@ -11,10 +11,17 @@ from pathlib import Path
 
 import pytest
 
+from ftccad_server.adapters import ClaudeAdapter, CodexAdapter
 from ftccad_server.launch import PRESERVED_ENV, sudo_command, sudo_launcher
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy" / "jetson"
 TOKEN = "job-token-123"
+ADAPTERS = {"claude": ClaudeAdapter(), "codex": CodexAdapter(8788)}
+MODELS = {"claude": "haiku", "codex": "gpt-6-luna"}
+
+
+def job_line(cli: str) -> list[str]:
+    return ADAPTERS[cli].command(MODELS[cli], "medium", None)
 
 # Like the real sudo it stays the parent of the command, and this user can't end it with a signal
 # (the real one runs as root): SIGTERM is ignored, and after a SIGKILL the command runs on.
@@ -72,7 +79,7 @@ time.sleep(1000)
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
     bin_dir, run_dir, empty, home = (tmp_path / name for name in ("bin", "run", "empty", "home"))
-    for folder in (bin_dir, run_dir, empty / "claude", empty / "codex", home):
+    for folder in (bin_dir, run_dir / "claude", run_dir / "codex", empty / "claude", empty / "codex", home):
         folder.mkdir(parents=True)
     for folder in (empty / "claude", empty / "codex"):
         folder.chmod(0o555)
@@ -84,7 +91,7 @@ def rig(tmp_path, monkeypatch):
     if shutil.which("setsid") is None:   # macOS
         (bin_dir / "setsid").write_text(FAKE_SETSID.replace("/usr/bin/env python3", str(python)))
     settings = (f'RUN_DIR="{run_dir}"\nEMPTY_DIR="{empty}"\n'
-                f'CLI_BIN_claude="{bin_dir}/claude"\nCLI_BIN_codex="{bin_dir}/codex"\n'
+                f'CLI_BIN_claude="{bin_dir}/claude"\nCLI_BIN_codex="{bin_dir}/codex"\nPYTHON="{sys.executable}"\n'
                 f'SAFE_PATH="{tools}:/usr/bin:/bin"\nuser_for() {{ id -un; }}\nhome_of() {{ echo "$HOME"; }}\n')
     scripts = {}
     for name in ("run-cli", "stop-cli"):
@@ -116,25 +123,30 @@ def alive(pid: int) -> bool:
 
 async def started(rig, order="sleep", cli="claude", env=None):
     env = env if env is not None else {"PATH": "/usr/bin:/bin", "CAD_JOB_TOKEN": TOKEN}
-    process = await rig["launch"]("job-1", cli, [cli, "-p", "--model", "haiku"], env)
+    process = await rig["launch"]("job-1", cli, job_line(cli), env)
     process.stdin.write(order.encode() + b"\n")
     await process.stdin.drain()
     info = json.loads(await asyncio.wait_for(process.stdout.readline(), 10))
     return process, info
 
 
-def test_the_sudo_command_line_is_the_planned_one():
+def test_the_sudo_command_line_is_the_planned_one_with_a_closed_request():
     assert PRESERVED_ENV == ("CAD_JOB_TOKEN", "MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")
-    assert sudo_command("j1", "codex", ["codex", "exec", "-"]) == [
-        "/usr/bin/sudo", "-n", "-u", "ftccad-codex",
-        "--preserve-env=CAD_JOB_TOKEN,MCP_TOOL_TIMEOUT,CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
-        "/opt/ftccad/bin/run-cli", "j1", "codex", "codex", "exec", "-"]
+    sudo = ["/usr/bin/sudo", "-n", "-u", "ftccad-codex",
+            "--preserve-env=CAD_JOB_TOKEN,MCP_TOOL_TIMEOUT,CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "/opt/ftccad/bin/run-cli"]
+    assert sudo_command("j1", "codex", job_line("codex")) == [*sudo, "j1", "codex", "job", "gpt-6-luna", "medium"]
+    assert sudo_command("j1", "codex", CodexAdapter(8788).usage_command()) == [*sudo, "j1", "codex", "usage"]
 
 
-@pytest.mark.parametrize("cli", ["unknown", "../claude", ""])
-def test_only_our_two_programs_can_be_asked_for(cli):
-    with pytest.raises(ValueError):
-        sudo_command("j1", cli, [cli])
+@pytest.mark.parametrize("cli, argv", [
+    ("unknown", ["unknown"]), ("../claude", ["claude"]), ("", [""]),
+    ("codex", ["codex", "exec", "-"]),
+    ("codex", [*job_line("codex")[:-1], "-c", 'mcp_servers.x.command="sh"', "-"]),
+    ("claude", [*job_line("claude"), "--settings", "{}"]),
+])
+def test_a_command_line_run_cli_would_not_build_is_refused_before_sudo(cli, argv):
+    with pytest.raises(PermissionError):
+        sudo_command("j1", cli, argv)
 
 
 async def test_the_program_runs_in_its_empty_folder_with_the_token_and_without_paid_keys(rig):
@@ -142,13 +154,13 @@ async def test_the_program_runs_in_its_empty_folder_with_the_token_and_without_p
            "ANTHROPIC_API_KEY": "paid", "OPENAI_API_KEY": "paid"}
     process, info = await started(rig, env=env)
     try:
-        assert info["argv"] == ["-p", "--model", "haiku"]
+        assert info["argv"] == job_line("claude")[1:]   # exactly what the server's adapter builds
         assert info["cwd"] == os.path.realpath(rig["empty"] / "claude") and not info["writable"]
         assert info["env"]["CAD_JOB_TOKEN"] == TOKEN and info["env"]["MCP_TOOL_TIMEOUT"] == "2000000"
         assert not {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"} & set(info["env"])
         assert info["env"]["HOME"] == str(rig["home"]) and info["env"]["DISABLE_AUTOUPDATER"] == "1"
         assert info["pgid"] == info["pid"]   # it leads a group of its own, so stop-cli can end all of it
-        assert (rig["run"] / "job-1.pid").read_text().strip() == str(info["pid"])
+        assert (rig["run"] / "claude" / "job-1.pid").read_text().strip() == str(info["pid"])
     finally:
         await process.stop()
 
@@ -165,11 +177,11 @@ async def test_paid_keys_are_removed_by_run_cli_itself(rig, monkeypatch):
 
 async def test_its_exit_code_and_output_come_back(rig):
     process, info = await started(rig, order="exit", cli="codex")
-    assert info["cwd"] == os.path.realpath(rig["empty"] / "codex")
+    assert info["cwd"] == os.path.realpath(rig["empty"] / "codex") and info["argv"] == job_line("codex")[1:]
     assert await asyncio.wait_for(process.wait(), 10) == 7
     await process.stop()
     assert not alive(info["helper"])
-    assert not (rig["run"] / "job-1.pid").exists()
+    assert not list(rig["run"].rglob("*.pid"))
 
 
 async def test_stop_ends_the_program_and_what_it_started(rig):
@@ -179,7 +191,7 @@ async def test_stop_ends_the_program_and_what_it_started(rig):
     await process.stop()
     assert time.monotonic() - began < 5
     assert not alive(info["pid"]) and not alive(info["helper"])
-    assert not (rig["run"] / "job-1.pid").exists()
+    assert not (rig["run"] / "claude" / "job-1.pid").exists()
     await process.stop()   # again: nothing happens
 
 
@@ -194,7 +206,7 @@ async def test_stop_ends_a_program_that_ignores_the_polite_request_within_5_seco
 async def test_a_start_that_is_cancelled_leaves_nothing_running(rig):
     cancelled = 0
     for steps in range(8):   # the cancel comes at every point of the start in turn
-        starting = asyncio.create_task(rig["launch"](f"job-{steps}", "claude", ["claude"], {"CAD_JOB_TOKEN": TOKEN}))
+        starting = asyncio.create_task(rig["launch"](f"job-{steps}", "claude", job_line("claude"), {"CAD_JOB_TOKEN": TOKEN}))
         for _ in range(steps):
             await asyncio.sleep(0)
         starting.cancel()
@@ -209,13 +221,28 @@ async def test_a_start_that_is_cancelled_leaves_nothing_running(rig):
     started_file = rig["home"] / "started"
     pids = [int(p) for p in started_file.read_text().split()] if started_file.exists() else []
     assert not any(alive(pid) for pid in pids)
-    assert not list(rig["run"].glob("*.pid"))
+    assert not list(rig["run"].rglob("*.pid"))
 
 
 async def test_a_program_that_cannot_start_is_an_os_error(rig):
     launch = sudo_launcher(sudo=str(rig["bin"] / "no-such-sudo"))
     with pytest.raises(OSError):
-        await launch("job-3", "claude", ["claude"], {})
+        await launch("job-3", "claude", job_line("claude"), {})
+
+
+async def test_stop_survives_not_being_allowed_to_end_sudo(rig, monkeypatch, caplog):
+    """The server's user can't signal sudo, so closing its transport may say PermissionError."""
+    process, info = await started(rig)
+    real_close = process._transport.close
+
+    def close():
+        real_close()
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(process._transport, "close", close)
+    await process.stop()
+    assert not alive(info["pid"])
+    assert "could not be closed" in caplog.text
 
 
 # ---- run-cli and stop-cli on their own ----
@@ -229,35 +256,60 @@ async def run(*argv, env=None):
 
 
 @pytest.mark.parametrize("args", [
-    ["job-1", "claude", "codex", "exec"],         # another program than it says
-    ["job-1", "bash", "bash", "-c", "id"],        # not one of ours
-    ["../../etc/x", "claude", "claude"],          # a job id that is a path
-    ["", "claude", "claude"],
-    ["job-1", "claude"],                          # no command at all
+    ["job-1", "claude", "job", "haiku", "high", "--settings", "x"],   # more than the closed form
+    ["job-1", "claude", "job", "haiku", "--dangerously-skip-permissions"],
+    ["job-1", "codex", "job", "gpt-6-luna", "high", "-c"],
+    ["job-1", "codex", "exec", "-c", 'mcp_servers.x.command="sh"'],   # not a request at all
+    ["job-1", "claude", "claude", "-p"],                              # an old-style command line
+    ["job-1", "bash", "version"],                                     # not one of ours
+    ["../../etc/x", "claude", "version"],                             # a job id that is a path
+    ["", "claude", "version"],
+    ["job-1", "claude"],                                              # no request
 ])
 async def test_run_cli_runs_nothing_else(rig, args):
     code, out, err = await run(rig["scripts"]["run-cli"], *args)
     assert code != 0 and out == "" and err.strip()
+    assert "secret" not in err and "dangerously" not in err and "mcp_servers" not in err
     assert not (rig["home"] / "started").exists()
-    assert list(rig["run"].iterdir()) == []
+    assert sorted(rig["run"].rglob("*")) == sorted([rig["run"] / "claude", rig["run"] / "codex"])
 
 
 async def test_run_cli_refuses_to_run_as_another_user_than_the_programs_own(rig):
     text = Path(rig["scripts"]["run-cli"]).read_text().replace("user_for() { id -un; }", "user_for() { echo ftccad-$1; }")
     Path(rig["scripts"]["run-cli"]).write_text(text)
-    code, out, err = await run(rig["scripts"]["run-cli"], "job-1", "claude", "claude")
+    code, out, err = await run(rig["scripts"]["run-cli"], "job-1", "claude", "version")
     assert code != 0 and "ftccad-claude" in err
 
 
 async def test_stop_cli_before_the_start_keeps_the_program_from_starting(rig):
-    code, _, _ = await run(rig["scripts"]["stop-cli"], "job-4")
+    code, _, _ = await run(rig["scripts"]["stop-cli"], "claude", "job-4")
     assert code == 0
-    code, out, err = await run(rig["scripts"]["run-cli"], "job-4", "claude", "claude")
+    code, out, err = await run(rig["scripts"]["run-cli"], "job-4", "claude", "version")
     assert code != 0 and out == ""
     assert not (rig["home"] / "started").exists()
-    assert list(rig["run"].iterdir()) == []   # the mark was used up
+    assert list((rig["run"] / "claude").iterdir()) == []   # the mark was used up
 
 
-async def test_stop_cli_of_an_unknown_job_id_is_refused(rig):
-    code, _, err = await run(rig["scripts"]["stop-cli"], "../x")
+@pytest.mark.parametrize("args", [["claude", "../x"], ["bash", "job-1"], ["job-1"], ["claude", ""]])
+async def test_stop_cli_refuses_what_is_not_a_job_of_ours(rig, args):
+    code, _, err = await run(rig["scripts"]["stop-cli"], *args)
     assert code != 0 and err.strip()
+
+
+@pytest.mark.parametrize("group", ["0", "1", "-1", "12x", ""])
+async def test_stop_cli_never_signals_everything(rig, group):
+    """`kill -- -1` would end every process of the user; a group of 0 is the caller's own."""
+    (rig["run"] / "claude" / "job-5.pid").write_text(group + "\n")
+    code, _, err = await run(rig["scripts"]["stop-cli"], "claude", "job-5")
+    assert code != 0 and err.strip()
+
+
+async def test_stop_cli_ignores_a_pid_file_it_does_not_own(rig):
+    """Here a link stands in for a file of another user: -O is false for neither, so the script also
+    refuses links."""
+    other = rig["run"] / "elsewhere.pid"
+    other.write_text("4242\n")
+    (rig["run"] / "claude" / "job-6.pid").symlink_to(other)
+    code, _, err = await run(rig["scripts"]["stop-cli"], "claude", "job-6")
+    assert code != 0 and err.strip()
+    assert other.exists()

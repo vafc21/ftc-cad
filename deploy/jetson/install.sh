@@ -14,7 +14,18 @@ REPO=$(cd "$HERE/../.." && pwd)
 # shellcheck source=versions.env
 . "$HERE/versions.env"
 
+# ---- places (the tests replace this block) ----
 OPT=/opt/ftccad
+ETC=/etc/ftccad
+SUDOERS=/etc/sudoers.d/ftccad
+UNITS=/etc/systemd/system
+TMPFILES=/etc/tmpfiles.d/ftccad.conf
+LINK=/usr/local/bin/ftccad-server
+HOME_SERVER=/var/lib/ftccad
+HOME_CLAUDE=/var/lib/ftccad-claude
+HOME_CODEX=/var/lib/ftccad-codex
+# ---- end of places ----
+
 BIN=$OPT/bin
 UV=$OPT/uv/$UV_VERSION/uv
 PYTHONS=$OPT/python
@@ -25,16 +36,8 @@ CODEX_CURRENT=$OPT/codex/current
 CLAUDE_DIR=$OPT/claude/$CLAUDE_VERSION
 CLAUDE_CURRENT=$OPT/claude/current
 EMPTY=$OPT/empty
-ETC=/etc/ftccad
 ENV_FILE=$ETC/ftccad.env
 MCP_FILE=$ETC/claude-mcp.json
-SUDOERS=/etc/sudoers.d/ftccad
-UNITS=/etc/systemd/system
-TMPFILES=/etc/tmpfiles.d/ftccad.conf
-LINK=/usr/local/bin/ftccad-server
-HOME_SERVER=/var/lib/ftccad
-HOME_CLAUDE=/var/lib/ftccad-claude
-HOME_CODEX=/var/lib/ftccad-codex
 DATA=$HOME_SERVER/data
 BACKUPS=$HOME_SERVER/backups
 CLAUDE_SETTINGS=$HOME_CLAUDE/.claude/settings.json
@@ -82,7 +85,7 @@ say ""
 say "This computer:"
 [ "$(uname -s)" = Linux ] || problem "This is not Linux."
 [ "$(uname -m)" = aarch64 ] || problem "This is not an aarch64 computer; the downloads are for the Jetson."
-for tool in systemctl tailscale curl tar sha256sum visudo useradd groupadd usermod getent ss install; do
+for tool in systemctl tailscale curl tar sha256sum visudo useradd getent ss install runuser; do
     command -v "$tool" >/dev/null || problem "The program $tool is missing."
 done
 TAILSCALE_IP=
@@ -101,17 +104,30 @@ if command -v ss >/dev/null && ! systemctl is-active --quiet ftccad-server 2>/de
         fi
     done
 fi
+# A service user can't make root work through a link: what is done in its folders is done as that user,
+# and a link where install.sh expects a folder or file of its own stops the install before any change.
+for path in "$HOME_SERVER" "$DATA" "$BACKUPS" "$HOME_CLAUDE" "$HOME_CLAUDE/.local" "$HOME_CLAUDE/.local/bin" \
+    "$HOME_CLAUDE/.claude" "$CLAUDE_SETTINGS" "$HOME_CODEX" "$HOME_CODEX/.local" "$HOME_CODEX/.local/bin" \
+    "$HOME_CODEX/.codex"; do
+    if [ -L "$path" ]; then
+        problem "$path is a link. A service user may have made it to reach other files: look at it before installing."
+    fi
+done
 if [ $PLAN = 1 ] && [ "$(id -u)" != 0 ]; then
     say "  note    Not run as root: what only root can see is listed as a change, even if it is already right."
 fi
 if [ $PLAN = 0 ] && [ $PROBLEMS -gt 0 ]; then
     die "nothing was changed; fix what is listed above first."
 fi
+WORK= # the downloads and other temporary files; gone when install.sh ends, however it ends
+if [ $PLAN = 0 ]; then
+    WORK=$(mktemp -d)
+    trap 'rm -rf "$WORK"' EXIT
+fi
 
 # ---- the steps ----
 
 CHANGES=0
-RELOAD=0
 # step "what" CHECK ACTION [ARGUMENTS...]: CHECK says whether it is already so, ACTION makes it so.
 step() {
     local what=$1 check=$2 action=$3
@@ -128,31 +144,36 @@ step() {
     fi
 }
 
-has_group() { getent group "$1" >/dev/null 2>&1; }
-add_group() { groupadd --system "$1"; }
-# user NAME HOME SHELL [GROUP]
-has_user() {
-    getent passwd "$1" >/dev/null 2>&1 || return 1
-    [ -z "${4:-}" ] || id -nG "$1" | tr ' ' '\n' | grep -qx "$4"
+# USER COMMAND...: in the service users' folders root does nothing itself, so a link there can't
+# make root change something elsewhere.
+as_user() {
+    local user=$1
+    shift
+    (cd / && runuser -u "$user" -- "$@")
 }
+# user NAME HOME SHELL
+has_user() { getent passwd "$1" >/dev/null 2>&1; }
 add_user() {
-    if ! getent passwd "$1" >/dev/null 2>&1; then
-        # --system: no password (locked), so nobody can log in as it; only root and sudo can be it.
-        useradd --system --create-home --home-dir "$2" --shell "$3" --user-group "$1"
-    fi
-    [ -z "${4:-}" ] || usermod --append --groups "$4" "$1"
-    chmod 0750 "$2"
+    # --system: no password (locked), so nobody can log in as it; only root and sudo can be it.
+    useradd --system --create-home --home-dir "$2" --shell "$3" --user-group "$1"
+}
+# USER HOME: the home is its user's alone, also if something changed it since the last run.
+home_mode_ok() { [ -d "$2" ] && [ ! -L "$2" ] && [ "$(stat -c '%a %U' "$2" 2>/dev/null)" = "750 $1" ]; }
+home_mode() {
+    as_user "$1" chmod 0750 "$2"
+}
+# USER DIR MODE: a folder in a service user's home, made by that user.
+user_dir_ok() { [ -d "$2" ] && [ ! -L "$2" ] && [ "$(stat -c '%a %U' "$2" 2>/dev/null)" = "$3 $1" ]; }
+user_dir() {
+    as_user "$1" mkdir -p "$2"
+    as_user "$1" chmod "$3" "$2"
 }
 # DIR MODE OWNER:GROUP
-dir_ok() { [ -d "$1" ] && [ "$(stat -c '%a %U:%G' "$1")" = "$2 $3" ]; }
+dir_ok() { [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%a %U:%G' "$1" 2>/dev/null)" = "$2 $3" ]; }
 make_dir() { install -d -m "$2" -o "${3%:*}" -g "${3#*:}" "$1"; }
 # SOURCE TARGET MODE OWNER:GROUP
-file_ok() { [ -f "$2" ] && cmp -s "$1" "$2" && [ "$(stat -c '%a %U:%G' "$2")" = "$3 $4" ]; }
+file_ok() { [ -f "$2" ] && cmp -s "$1" "$2" && [ "$(stat -c '%a %U:%G' "$2" 2>/dev/null)" = "$3 $4" ]; }
 put_file() { install -m "$3" -o "${4%:*}" -g "${4#*:}" "$1" "$2"; }
-put_unit() {
-    put_file "$@"
-    RELOAD=1
-}
 exists() { [ -e "$1" ]; }
 put_env() { put_file "$HERE/ftccad.env" "$ENV_FILE" 644 root:root; }
 links_to() { [ "$(readlink "$1" 2>/dev/null)" = "$2" ]; }
@@ -168,17 +189,17 @@ check_sha256() { # FILE PUBLISHED PINNED: both must be the file's SHA-256
 
 uv_ok() { [ -x "$UV" ] && "$UV" --version 2>/dev/null | grep -q "^uv $UV_VERSION "; }
 get_uv() {
-    local tmp
-    tmp=$(mktemp -d)
+    local tmp=$WORK/uv
+    mkdir "$tmp"
     curl -fsSL -o "$tmp/uv.tar.gz" "$UV_URL"
     curl -fsSL -o "$tmp/uv.sha256" "$UV_URL.sha256"
     check_sha256 "$tmp/uv.tar.gz" "$(cut -d' ' -f1 "$tmp/uv.sha256")" "$UV_SHA256"
     tar -xzf "$tmp/uv.tar.gz" -C "$tmp"
     install -D -m 0755 -o root -g root "$tmp/$UV_ASSET/uv" "$UV"
-    rm -rf "$tmp"
 }
 
-uv_env() { env UV_PYTHON_INSTALL_DIR="$PYTHONS" UV_NO_CACHE=1 UV_PYTHON_PREFERENCE=only-managed "$@"; }
+# No config file is read, no cache is kept, and Python's own links go to $PYTHONS/bin, not /root/.local/bin.
+uv_env() { env UV_NO_CONFIG=1 UV_PYTHON_INSTALL_DIR="$PYTHONS" UV_PYTHON_BIN_DIR="$PYTHONS/bin" UV_NO_CACHE=1 UV_PYTHON_PREFERENCE=only-managed "$@"; }
 python_ok() {
     [ -x "$VENV/bin/python" ] &&
         [ "$("$VENV/bin/python" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)" = "$PYTHON_VERSION" ]
@@ -196,19 +217,18 @@ source_hash() {
 }
 server_ok() { [ -f "$SOURCE_STAMP" ] && [ "$(cat "$SOURCE_STAMP")" = "$(source_hash)" ]; }
 install_server() {
-    local tmp
-    tmp=$(mktemp -d)   # built from a copy: a build leaves files that root would own in the checkout
+    local tmp=$WORK/server # built from a copy: a build leaves files that root would own in the checkout
+    mkdir "$tmp"
     cp -R "$REPO/server/src" "$REPO/server/pyproject.toml" "$tmp/"
     uv_env "$UV" pip install --python "$VENV/bin/python" --reinstall-package ftccad-server "$tmp"
-    rm -rf "$tmp"
     source_hash >"$SOURCE_STAMP"
     chmod -R a+rX "$VENV"
 }
 
 codex_ok() { [ -x "$CODEX_DIR/codex" ] && links_to "$CODEX_CURRENT" "$CODEX_VERSION"; }
 get_codex() {
-    local tmp want
-    tmp=$(mktemp -d)
+    local tmp=$WORK/codex want
+    mkdir "$tmp"
     curl -fsSL -o "$tmp/codex.tar.gz" "$CODEX_URL"
     # GitHub keeps a digest for each file of a release.
     want=$(curl -fsSL "$CODEX_RELEASE" | "$VENV/bin/python" -c '
@@ -222,19 +242,19 @@ for asset in json.load(sys.stdin).get("assets", []):
     tar -xzf "$tmp/codex.tar.gz" -C "$tmp"
     install -D -m 0755 -o root -g root "$tmp/$CODEX_ASSET" "$CODEX_DIR/codex"
     ln -sfn "$CODEX_VERSION" "$CODEX_CURRENT"
-    rm -rf "$tmp"
 }
 # USER HOME PROGRAM: the program in the user's ~/.local/bin, for `sudo -u USER -i` (the login).
 link_for_login() {
-    install -d -m 0755 -o "$1" -g "$1" "$2/.local" "$2/.local/bin"
-    ln -sfn "$OPT/$3/current/$3" "$2/.local/bin/$3"
+    as_user "$1" mkdir -p "$2/.local/bin"
+    as_user "$1" ln -sfn "$OPT/$3/current/$3" "$2/.local/bin/$3"
 }
 login_link_ok() { links_to "$2/.local/bin/$3" "$OPT/$3/current/$3"; }
 
 claude_settings_ok() { [ -f "$CLAUDE_SETTINGS" ] && grep -q '"DISABLE_AUTOUPDATER": *"1"' "$CLAUDE_SETTINGS"; }
 claude_settings() {
-    install -d -m 0700 -o ftccad-claude -g ftccad-claude "$HOME_CLAUDE/.claude"
-    "$VENV/bin/python" - "$CLAUDE_SETTINGS" <<'PY'
+    as_user ftccad-claude mkdir -p "$HOME_CLAUDE/.claude"
+    as_user ftccad-claude chmod 0700 "$HOME_CLAUDE/.claude"
+    as_user ftccad-claude "$VENV/bin/python" -I - "$CLAUDE_SETTINGS" <<'PY'
 import json, os, sys
 path = sys.argv[1]
 settings = json.load(open(path)) if os.path.exists(path) else {}
@@ -242,13 +262,12 @@ settings.setdefault("env", {})["DISABLE_AUTOUPDATER"] = "1"   # the version stay
 with open(path, "w") as file:
     json.dump(settings, file, indent=2)
 PY
-    chown ftccad-claude:ftccad-claude "$CLAUDE_SETTINGS"
-    chmod 0600 "$CLAUDE_SETTINGS"
+    as_user ftccad-claude chmod 0600 "$CLAUDE_SETTINGS"
 }
 claude_ok() { [ -x "$CLAUDE_DIR/claude" ] && links_to "$CLAUDE_CURRENT" "$CLAUDE_VERSION"; }
 get_claude() {
-    local tmp want
-    tmp=$(mktemp -d)
+    local tmp=$WORK/claude want
+    mkdir "$tmp"
     curl -fsSL -o "$tmp/manifest.json" "$CLAUDE_BASE/manifest.json"
     want=$("$VENV/bin/python" -c '
 import json, sys
@@ -258,7 +277,6 @@ print(json.load(open(sys.argv[1]))["platforms"]["linux-arm64"]["checksum"])' "$t
     check_sha256 "$tmp/claude" "$want" "$CLAUDE_SHA256"
     install -D -m 0755 -o root -g root "$tmp/claude" "$CLAUDE_DIR/claude"
     ln -sfn "$CLAUDE_VERSION" "$CLAUDE_CURRENT"
-    rm -rf "$tmp"
 }
 
 mcp_text() {
@@ -276,12 +294,10 @@ write_mcp() {
 }
 
 put_sudoers() {
-    local tmp
-    tmp=$(mktemp)
+    local tmp=$WORK/sudoers
     cp "$HERE/ftccad.sudoers" "$tmp"
-    visudo -cqf "$tmp" || die "visudo found a mistake in ftccad.sudoers: nothing was changed."
+    visudo -cqf "$tmp" || die "visudo found a mistake in ftccad.sudoers: the old rule (if any) was kept."
     put_file "$tmp" "$SUDOERS" 0440 root:root
-    rm -f "$tmp"
 }
 put_tmpfiles() {
     put_file "$HERE/ftccad.tmpfiles" "$TMPFILES" 0644 root:root
@@ -295,12 +311,15 @@ enable_now() { systemctl enable --now "$1"; }
 
 say ""
 say "Users (none of them has a password or can log in by itself):"
-step "group ftccad-cli, for the two AI program users" has_group add_group ftccad-cli
 step "user ftccad: runs the server; home $HOME_SERVER" has_user add_user ftccad "$HOME_SERVER" /usr/sbin/nologin
 step "user ftccad-claude: runs Claude Code and keeps its login; home $HOME_CLAUDE" \
-    has_user add_user ftccad-claude "$HOME_CLAUDE" /bin/bash ftccad-cli
+    has_user add_user ftccad-claude "$HOME_CLAUDE" /bin/bash
 step "user ftccad-codex: runs Codex and keeps its login; home $HOME_CODEX" \
-    has_user add_user ftccad-codex "$HOME_CODEX" /bin/bash ftccad-cli
+    has_user add_user ftccad-codex "$HOME_CODEX" /bin/bash
+for user_home in ftccad:"$HOME_SERVER" ftccad-claude:"$HOME_CLAUDE" ftccad-codex:"$HOME_CODEX"; do
+    step "${user_home#*:}: its user's alone (0750), set by that user" \
+        home_mode_ok home_mode "${user_home%%:*}" "${user_home#*:}"
+done
 
 say ""
 say "Folders:"
@@ -312,30 +331,33 @@ step "$EMPTY/claude: Claude Code starts in it and can't write to it (root, 0555,
 step "$EMPTY/codex: Codex starts in it and can't write to it (root, 0555, empty)" \
     dir_ok make_dir "$EMPTY/codex" 555 root:root
 step "$ETC (root, 0755)" dir_ok make_dir "$ETC" 755 root:root
-step "$DATA: the database (ftccad only, 0700)" dir_ok make_dir "$DATA" 700 ftccad:ftccad
-step "$BACKUPS: the nightly copies (ftccad only, 0700)" dir_ok make_dir "$BACKUPS" 700 ftccad:ftccad
-step "$TMPFILES: makes /run/ftccad at every start (root:ftccad-cli, 1770), for run-cli's process ids" \
+step "$DATA: the database (made by ftccad, 0700)" user_dir_ok user_dir ftccad "$DATA" 700
+step "$BACKUPS: the nightly copies (made by ftccad, 0700)" user_dir_ok user_dir ftccad "$BACKUPS" 700
+step "$TMPFILES: makes /run/ftccad/claude and /run/ftccad/codex (each its user's alone, 0700) at every start, for run-cli's process ids" \
     file_ok put_tmpfiles "$HERE/ftccad.tmpfiles" "$TMPFILES" 644 root:root
 
 say ""
 say "Downloads (pinned in versions.env):"
+if [ $PLAN = 1 ]; then
+    say "  note    downloads go to a temporary folder in /tmp, which is removed when install.sh ends"
+fi
 step "uv $UV_VERSION from $UV_URL, checked against its .sha256 file and versions.env, to $UV" uv_ok get_uv
-step "Python $PYTHON_VERSION (uv's build, checked by uv) in $PYTHONS, and the server's own venv $VENV" \
+step "Python $PYTHON_VERSION (uv's build, checked by uv) in $PYTHONS (its links in $PYTHONS/bin, none in /root), and the server's own venv $VENV" \
     python_ok make_venv
-step "the server from $REPO/server, with its packages from PyPI (pydantic, mcp 2.3.0, fastapi, uvicorn, websockets), into $VENV" \
+step "the server from $REPO/server, with its packages from PyPI (pydantic, mcp 2.3.0, fastapi, uvicorn, websockets), into $VENV (and $SOURCE_STAMP)" \
     server_ok install_server
-step "Codex $CODEX_VERSION from $CODEX_URL, checked against GitHub's digest and versions.env, to $CODEX_DIR/codex" \
+step "Codex $CODEX_VERSION from $CODEX_URL, checked against GitHub's digest and versions.env, to $CODEX_DIR/codex, with the link $CODEX_CURRENT" \
     codex_ok get_codex
-step "Claude Code $CLAUDE_VERSION from $CLAUDE_URL, checked against its manifest and versions.env, to $CLAUDE_DIR/claude" \
+step "Claude Code $CLAUDE_VERSION from $CLAUDE_URL, checked against its manifest and versions.env, to $CLAUDE_DIR/claude, with the link $CLAUDE_CURRENT" \
     claude_ok get_claude
-step "$HOME_CODEX/.local/bin/codex -> $CODEX_CURRENT/codex, for the login" \
+step "$HOME_CODEX/.local/bin/codex -> $CODEX_CURRENT/codex, for the login (made by ftccad-codex)" \
     login_link_ok link_for_login ftccad-codex "$HOME_CODEX" codex
-step "$HOME_CLAUDE/.local/bin/claude -> $CLAUDE_CURRENT/claude, for the login" \
+step "$HOME_CLAUDE/.local/bin/claude -> $CLAUDE_CURRENT/claude, for the login (made by ftccad-claude)" \
     login_link_ok link_for_login ftccad-claude "$HOME_CLAUDE" claude
-step "$CLAUDE_SETTINGS: Claude Code does not update itself (env DISABLE_AUTOUPDATER=1)" \
+step "$CLAUDE_SETTINGS: Claude Code does not update itself (env DISABLE_AUTOUPDATER=1; written by ftccad-claude)" \
     claude_settings_ok claude_settings
-step "$HOME_CODEX/.codex: Codex's own folder, for its login (ftccad-codex only, 0700)" \
-    dir_ok make_dir "$HOME_CODEX/.codex" 700 ftccad-codex:ftccad-codex
+step "$HOME_CODEX/.codex: Codex's own folder, for its login (made by ftccad-codex, 0700)" \
+    user_dir_ok user_dir ftccad-codex "$HOME_CODEX/.codex" 700
 
 say ""
 say "Files:"
@@ -354,19 +376,20 @@ grep -v '^#' "$HERE/ftccad.sudoers" | sed 's/^/            /'
 say ""
 say "Services:"
 for unit in ftccad-server.service ftccad-backup.service ftccad-backup.timer; do
-    step "$UNITS/$unit" file_ok put_unit "$HERE/$unit" "$UNITS/$unit" 644 root:root
+    step "$UNITS/$unit" file_ok put_file "$HERE/$unit" "$UNITS/$unit" 644 root:root
 done
-if [ $PLAN = 0 ] && [ $RELOAD = 1 ]; then
-    systemctl daemon-reload
+if [ $PLAN = 0 ]; then
+    systemctl daemon-reload # every time: an earlier run may have stopped after changing a unit
 fi
 step "ftccad-server.service enabled: starts at boot after Tailscale (started only after the logins, see below)" \
     enabled enable ftccad-server.service
 step "ftccad-backup.timer enabled and started: a checked copy of the database every night at 03:30, the last 14 kept" \
     timer_ok enable_now ftccad-backup.timer
+# Every time it runs: an earlier run may have stopped after installing new files.
 if running ftccad-server.service; then
     if [ $PLAN = 1 ]; then
-        say "  change  the running server is restarted, if anything above changed"
-    elif [ $CHANGES -gt 0 ]; then
+        say "  change  the running server is restarted, so that it uses what is installed now"
+    else
         say "  doing   restart the running server"
         systemctl restart ftccad-server.service
     fi

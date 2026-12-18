@@ -87,7 +87,10 @@ def test_run_cli_passes_on_only_what_sudo_keeps():
 
 def test_the_scripts_use_the_places_that_install_sh_makes():
     assert setting("run-cli", "RUN_DIR") == setting("stop-cli", "RUN_DIR") == "/run/ftccad"
-    assert text("ftccad.tmpfiles").splitlines()[-1] == "d /run/ftccad 1770 root ftccad-cli -"
+    rules = [line for line in text("ftccad.tmpfiles").splitlines() if line and not line.startswith("#")]
+    assert rules == ["d /run/ftccad 0755 root root -",   # one folder per program user, its own only
+                     "d /run/ftccad/claude 0700 ftccad-claude ftccad-claude -",
+                     "d /run/ftccad/codex 0700 ftccad-codex ftccad-codex -"]
     assert setting("run-cli", "EMPTY_DIR") == setting("install.sh", "EMPTY").replace("$OPT", "/opt/ftccad")
     assert setting("run-cli", "CLI_BIN_codex") == "/opt/ftccad/codex/current/codex"
     assert setting("run-cli", "CLI_BIN_claude") == "/opt/ftccad/claude/current/claude"
@@ -150,8 +153,9 @@ def test_the_downloads_have_pinned_checksums():
 
 def test_claude_code_comes_from_its_versioned_download_not_from_latest():
     install = text("install.sh")
-    assert "claude.ai/install.sh" not in install and "/latest" not in install and " install " not in install.replace(
-        "install -", "").replace("pip install", "").replace("python install", "")
+    assert "claude.ai/install.sh" not in install and "/latest" not in install
+    assert "claude install" not in install
+    assert not re.search(r'(CLAUDE_\w+|claude)"?(/claude)?"?[ \t]+install\b', install)   # never `claude install`
 
 
 def test_versions_are_pinned_in_one_place():
@@ -204,7 +208,8 @@ def test_plan_lists_every_change_and_changes_nothing(jetson):
         ["uname", "-s"], ["uname", "-m"], ["id", "-u"], ["getent", "group"], ["getent", "passwd"],
         ["tailscale", "ip"], ["systemctl", "is-active"], ["systemctl", "is-enabled"], ["ss", "-ltnH"])]
     assert changed == []
-    for needed in ("user ftccad:", "user ftccad-claude:", "user ftccad-codex:", "group ftccad-cli",
+    for needed in ("user ftccad:", "user ftccad-claude:", "user ftccad-codex:", "/opt/ftccad/python/bin",
+                   "temporary folder", "/run/ftccad/claude", "/opt/ftccad/codex/current", "/opt/ftccad/claude/current",
                    "/opt/ftccad/empty/claude", "/var/lib/ftccad/data", "/var/lib/ftccad/backups", "/run/ftccad",
                    "uv 0.13.16", "Python 3.12.16", "Codex 0.177.1", "Claude Code 2.1.346",
                    "rust-v0.177.1/codex-aarch64-unknown-linux-musl.tar.gz", "/etc/sudoers.d/ftccad",
@@ -298,3 +303,101 @@ def test_another_user_goes_through_sudo_as_ftccad(wrapper, jetson):
     (jetson["stubs"] / "id").write_text('#!/bin/bash\necho mra\n')
     call(wrapper, jetson, "add-laptop", "desk")
     assert f"sudo -u ftccad -- {wrapper['path'].resolve()} add-laptop desk" in jetson["log"].read_text()
+
+
+# ---- Important 1: root never works through a link in a folder a service user owns ----
+
+PLACES = ("OPT", "ETC", "SUDOERS", "UNITS", "TMPFILES", "LINK", "HOME_SERVER", "HOME_CLAUDE", "HOME_CODEX")
+
+
+@pytest.fixture
+def places(tmp_path, jetson):
+    """install.sh with its places in tmp_path, and the three users there already."""
+    root = tmp_path / "root"
+    paths = {name: root / name.lower() for name in PLACES}
+    for home in ("HOME_SERVER", "HOME_CLAUDE", "HOME_CODEX"):
+        paths[home].mkdir(parents=True)
+    block = "".join(f"{name}={paths[name]}\n" for name in PLACES)
+    script, count = re.subn(r"(?s)# ---- places.*?# ---- end of places ----\n", block, text("install.sh"))
+    assert count == 1
+    folder = tmp_path / "repo" / "deploy" / "jetson"   # it reads versions.env and the rest beside itself
+    shutil.copytree(DEPLOY, folder)
+    copy = folder / "install.sh"
+    copy.write_text(script)
+    (jetson["stubs"] / "getent").write_text(f'#!/bin/bash\necho "getent $*" >> "{jetson['log']}"\nexit 0\n')
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "settings.json").write_text("{}")
+    return {"paths": paths, "script": copy, "outside": outside}
+
+
+LINKED = [("HOME_SERVER", "data"), ("HOME_SERVER", "backups"), ("HOME_CLAUDE", ".local"),
+          ("HOME_CODEX", ".local"), ("HOME_CODEX", ".codex"), ("HOME_CLAUDE", ".claude/settings.json")]
+
+
+def run_install(places, jetson, *args, root=False):
+    if root:
+        (jetson["stubs"] / "id").write_text('#!/bin/bash\ncase "$1" in -u) echo 0;; *) echo root;; esac\n')
+    result = subprocess.run(["bash", str(places["script"]), *args], capture_output=True, text=True,
+                            env={"PATH": jetson["path"], "HOME": "/nonexistent", "LANG": "C"}, cwd="/")
+    calls = jetson["log"].read_text().splitlines() if jetson["log"].exists() else []
+    return result, [call for call in calls if call.split()[0] in CHANGING]
+
+
+@pytest.mark.parametrize("home, inside", LINKED)
+@pytest.mark.parametrize("root", [False, True])
+def test_a_link_in_a_service_users_folder_stops_the_install_before_any_change(places, jetson, home, inside, root):
+    link = places["paths"][home] / inside
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target = places["outside"] / ("settings.json" if inside.endswith(".json") else "")
+    link.symlink_to(target)
+    before = sorted(p.name for p in places["outside"].iterdir())
+    result, changed = run_install(places, jetson, *([] if root else ["--plan"]), root=root)
+    assert result.returncode == 1
+    assert f"{link} is a link" in result.stdout
+    assert changed == []
+    assert sorted(p.name for p in places["outside"].iterdir()) == before
+    assert (places["outside"] / "settings.json").read_text() == "{}"
+    if root:
+        assert "nothing was changed" in result.stderr
+
+
+def test_without_links_the_plan_goes_through(places, jetson):
+    result, changed = run_install(places, jetson, "--plan")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert changed == [] and "is a link" not in result.stdout
+
+
+def test_steps_in_a_service_users_folders_run_as_that_user():
+    """Every change in a service user's home goes through `as_user`, never as root."""
+    script = text("install.sh")
+    for function in ("user_dir", "link_for_login", "claude_settings", "home_mode"):
+        body = re.search(rf"(?s)\n{function}\(\) \{{\n(.*?)\n\}}\n", script)
+        assert body, function
+        for line in body.group(1).splitlines():
+            if re.search(r"\b(install|mkdir|chmod|chown|ln|python)\b", line) and "local " not in line:
+                assert "as_user" in line, (function, line)
+
+
+# ---- minors 5 and 6 ----
+
+def test_uv_reads_no_config_and_writes_only_under_opt():
+    script = text("install.sh")
+    uv_env = re.search(r"uv_env\(\) \{(.*?)\}", script).group(1)
+    for setting in ("UV_NO_CONFIG=1", 'UV_PYTHON_BIN_DIR="$PYTHONS/bin"', 'UV_PYTHON_INSTALL_DIR="$PYTHONS"',
+                    "UV_NO_CACHE=1"):
+        assert setting in uv_env
+
+
+def test_temporary_folders_go_away_on_any_exit():
+    script = text("install.sh")
+    assert script.count("mktemp") == 1 and "trap 'rm -rf \"$WORK\"' EXIT" in script
+
+
+def test_a_rerun_always_reloads_systemd_and_restarts_a_running_server():
+    script = text("install.sh")
+    assert "RELOAD" not in script
+    reload = script.index("systemctl daemon-reload")
+    assert script.rfind("if", 0, reload) == script.rfind("if [ $PLAN = 0 ]", 0, reload)
+    restart = script[script.index("running ftccad-server.service"):]
+    assert "CHANGES" not in restart.split("fi\n")[0]
