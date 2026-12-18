@@ -28,6 +28,7 @@ Effort = Literal["medium", "high", "max"]
 View = Literal["iso", "front", "top", "right"]
 JobState = Literal["queued", "running", "waiting_laptop", "done", "failed", "stopped"]
 ToolName = Literal["run_design", "take_pictures"]
+Window = Literal["session", "day", "week", "month", "other"]   # of a plan's usage limit
 
 
 class _Model(BaseModel):
@@ -70,6 +71,19 @@ class ToolError(_Model):
     kind: Annotated[Text, Field(max_length=40)]   # limit after the cleaning, not before
     message: Text
     line: int | None = None
+
+
+class Refusal(_Model):
+    """Why a job may not start, in a fixed form for the app to write in its own words.
+    share_used: FTC CAD has used its share of `window` (for all models when `model` is None);
+    without a window the share is 0. share_unknown: the plan's usage can't be read now."""
+    kind: Literal["share_used", "share_unknown"]
+    cli: Literal["claude", "codex"]
+    share: int = Field(ge=0, le=100)
+    window: Window | None = None
+    model: Text | None = None
+    used: int | None = Field(default=None, ge=0)
+    resets_at: Text | None = None   # UTC, ISO 8601; None: the window does not start again by time
 
 
 # ---- app to server ----
