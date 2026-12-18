@@ -120,7 +120,7 @@ test("the Send button is disabled while a job runs, and Stop is there", async ()
   expect(server.receivedOf("job.stop")).toEqual([{ type: "job.stop", job_id: JOB }]);
   await expect.element(page.getByText("Stopping")).toBeVisible();
   server.send(state("stopped"));
-  await expect.element(chat.getByText("Stopped")).toBeVisible();
+  await expect.element(chat.getByText("Stopped. Nothing was changed, still version 1.")).toBeVisible();
   await expect.element(sendButton).toBeEnabled();
   expect(stopButton.query()).toBeNull();
 });
@@ -138,6 +138,20 @@ test("after Stop and after Use this message again, the message box has the focus
   await expect.element(message).toHaveFocus();
 });
 
+test("a used up plan is told in the app's own words and 24-hour time, and the program's text goes to the log", async () => {
+  const log = vi.spyOn(console, "info").mockReturnValue();
+  await opened();
+  await send("make a plate");
+  const said = "You've hit your session limit · resets 3:45pm";
+  server.send(state("running"), state("failed", said));
+  const alert = page.getByRole("alert");
+  await expect.element(alert).toHaveTextContent(/^Failed: the Claude plan is used up until (\w{3} )?15:45\. Pick a GPT model, or wait until then\.$/);
+  expect(alert.element().textContent).not.toContain("3:45pm");
+  expect(log).toHaveBeenCalledWith(`The AI program said: ${said}`);
+  server.send({ ...state("running"), job_id: JOB_2 } as ServerMessage);
+  await expect.element(chat.getByText(/the Claude plan is used up/)).toBeVisible();
+});
+
 test("the block says in words what happens, and Stop is never where Send is", async () => {
   await opened();
   expect(strip().textContent).toBe("");
@@ -145,7 +159,7 @@ test("the block says in words what happens, and Stop is never where Send is", as
   await send("make a plate");
   await expect.element(page.getByText("Sending")).toBeVisible();
   for (const [value, words] of [
-    ["queued", "Waiting in line"],
+    ["queued", "Waiting in line behind another job on the server"],
     ["running", "Working"],
     ["waiting_laptop", "Waiting for this laptop"],
   ] as const) {
@@ -163,8 +177,8 @@ test("the block says in words what happens, and Stop is never where Send is", as
 test("a failure says why at the message, and stays in the chat after the next message", async () => {
   await opened();
   await send("make a plate");
-  server.send(state("running"), text("I'll make"), state("failed", "You've hit your session limit · resets 3:45pm"));
-  const reason = "Failed. You've hit your session limit · resets 3:45pm. Pick another model or try again.";
+  server.send(state("running"), text("I'll make"), state("failed", "The model is busy"));
+  const reason = "Failed. The model is busy. Pick another model or try again.";
   await expect.element(page.getByRole("alert")).toHaveTextContent(reason);
   await expect.element(chat.getByText("I'll make")).toBeVisible();
   expect(chat.element().textContent).not.toContain("Failed");

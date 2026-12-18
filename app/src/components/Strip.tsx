@@ -3,7 +3,8 @@ import { flushSync } from "react-dom";
 import { whatChanged } from "../lib/changes";
 import { minutes } from "../lib/format";
 import type { JobState } from "../lib/protocol";
-import { type Job, type Proposal, type SessionState, baseReport, failureText, isFinal } from "../state/session";
+import type { FailureText } from "../lib/failure";
+import { type Job, type Proposal, type SessionState, baseReport, isFinal } from "../state/session";
 import type { Workspace, WorkspaceState } from "../state/workspace";
 import type { View } from "./Design";
 import { FailedIcon } from "./FailedIcon";
@@ -22,10 +23,12 @@ interface Props {
   onDecided: () => void;
   /** Puts the focus in the message box. */
   onToMessage: () => void;
+  /** How a failed job reads. */
+  failure: (job: Job) => FailureText;
 }
 
 const RUNNING: Partial<Record<JobState, string>> = {
-  queued: "Waiting in line",
+  queued: "Waiting in line behind another job on the server",
   running: "Working",
   waiting_laptop: "Waiting for this laptop",
 };
@@ -38,7 +41,7 @@ const SEEN = {
 };
 
 export function Strip(props: Props) {
-  const { session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided, onToMessage } = props;
+  const { session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided, onToMessage, failure } = props;
   const { isSending, job, proposal, notice, newer, draft } = session;
   const isOn = connection === "on";
   const trouble = connection === "off" || connection === "no_tailscale" ? connection : null;
@@ -118,7 +121,7 @@ export function Strip(props: Props) {
       )}
       {hasFailed && (
         <Failure>
-          <strong>Failed.</strong> {failureText(job.reason)}
+          <strong>{failure(job).lead}</strong> {failure(job).text}
         </Failure>
       )}
       {hasFailed && job.message !== undefined && !draft && (

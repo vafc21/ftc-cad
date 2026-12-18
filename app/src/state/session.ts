@@ -47,6 +47,8 @@ export interface Job {
   undoneTo?: number;
   /** The version that its change was made on. */
   madeOn?: number;
+  /** The version that was open when it ended. */
+  endedOn?: number;
 }
 
 /** A change that waits for Keep or Undo. */
@@ -164,11 +166,6 @@ export const baseReport = ({ proposal, version, report }: SessionState): Report 
 
 /** Kept for a server that did not say which version is newer. */
 export const CONFLICT = "This project changed on another laptop. Your change was not saved over it.";
-
-export function failureText(reason: string | undefined): string {
-  const text = reason?.trim() || "The job failed";
-  return `${text}${/[.!?…]$/.test(text) ? "" : "."} Pick another model or try again.`;
-}
 
 export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
   const change = (projectId: string, next: (session: SessionState) => SessionState): Sessions => {
@@ -326,6 +323,7 @@ function withMessage(session: SessionState, message: JobStateMessage | JobPropos
       reason: message.reason ?? undefined,
       startedAt: isStart ? at : startedAt,
       endedAt: isEnd && !isFinal(state) && startedAt !== undefined && !wasAway ? at : endedAt,
+      ...(isEnd && !isFinal(state) && { endedOn: session.version ?? undefined }),
       wasAway: false,
       ...(isEnd && { isStopping: false }),
     });

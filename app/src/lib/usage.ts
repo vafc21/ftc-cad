@@ -41,7 +41,7 @@ const LOW_PERCENT = 10;
 const OLD_S = 60 * 60;
 const UNKNOWN = "usage not known";
 /** For a server that can't tell. */
-const PLANS: Record<string, string> = { claude: "Claude", codex: "GPT" };
+export const PLANS: Record<string, string> = { claude: "Claude", codex: "GPT" };
 const WINDOWS = { session: "this session", day: "today", week: "this week", month: "this month", other: "" };
 const isLong = ({ window }: Limit) => window === "week" || window === "month";
 
@@ -58,7 +58,7 @@ const weekday = new Intl.DateTimeFormat("en", { weekday: "short" });
 const date = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" });
 
 /** In this computer's time zone: "15:10", "Mon 9:00", "Mon 28 Dec 9:00" or "1 Jan". */
-function moment(time: number, now: number): string {
+export function moment(time: number, now: number): string {
   const then = new Date(time);
   const today = new Date(now);
   const clock = `${then.getHours()}:${String(then.getMinutes()).padStart(2, "0")}`;

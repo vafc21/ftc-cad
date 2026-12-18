@@ -1,7 +1,9 @@
 import { type KeyboardEvent, useRef } from "react";
 import { flushSync } from "react-dom";
-import { type SessionState, isFinal } from "../state/session";
+import type { FailureText } from "../lib/failure";
+import { type Job, type SessionState, isFinal } from "../state/session";
 import { type Workspace, type WorkspaceState, openSession, whyNotSend } from "../state/workspace";
+import { failureOf } from "../lib/failure";
 import { Chat } from "./Chat";
 import type { View } from "./Design";
 import { ModelPicker } from "./ModelPicker";
@@ -22,6 +24,7 @@ interface Props {
 /** A chat, and one block below it that holds all the user acts on. */
 export function AssistantPanel({ state, workspace, view = null, onOpenSettings, onProjects }: Props) {
   const session = openSession(state);
+  const failure = (job: Job) => failureOf(job, state.models, state.usage, Date.now());
   const { connection, isOpening, models, model, usage } = state;
   return (
     <aside className="assistant" aria-labelledby="assistant">
@@ -30,6 +33,7 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings, 
         <Chat
           key={session.project.id}
           session={session}
+          failure={failure}
           onBringBack={() => {
             flushSync(() => workspace.bringBack());
             document.querySelector<HTMLElement>(".dock textarea")?.focus(); // the button is gone
@@ -54,7 +58,7 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings, 
           <p className="quiet">The plate is only an example.</p>
         </>
       )}
-      {session && <Dock session={session} state={state} workspace={workspace} view={view} />}
+      {session && <Dock session={session} state={state} workspace={workspace} view={view} failure={failure} />}
       {session && <UsageLine usage={usage} model={models.find(({ id }) => id === model)} />}
     </aside>
   );
@@ -98,9 +102,12 @@ function Connection({ state, workspace, onOpenSettings }: Pick<Props, "state" | 
   );
 }
 
-type DockProps = { session: SessionState; view: View | null } & Pick<Props, "state" | "workspace">;
+type DockProps = { session: SessionState; view: View | null; failure: (job: Job) => FailureText } & Pick<
+  Props,
+  "state" | "workspace"
+>;
 
-function Dock({ session, state, workspace, view }: DockProps) {
+function Dock({ session, state, workspace, view, failure }: DockProps) {
   const { draft, isSending, job, proposal } = session;
   const dock = useRef<HTMLDivElement>(null);
   const message = useRef<HTMLTextAreaElement>(null);
@@ -138,6 +145,7 @@ function Dock({ session, state, workspace, view }: DockProps) {
         seen={view?.id === session.project.id && view.source === proposal?.source ? view.step : "drawing"}
         onDecided={backToMessage}
         onToMessage={toMessage}
+        failure={failure}
       />
       <textarea
         ref={message}

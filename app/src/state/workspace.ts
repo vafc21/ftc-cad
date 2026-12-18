@@ -3,6 +3,7 @@
  * with `useSyncExternalStore` and calls the methods; it does not wait for anything itself.
  */
 import { type Report, runDesign } from "../lib/engine";
+import { isLimit } from "../lib/failure";
 import type { Effort, ServerMessage, ToolCall, ToolResult } from "../lib/protocol";
 import {
   type Model,
@@ -613,6 +614,10 @@ export class Workspace {
     if (message.type === "error") return this.#hearError(message.message);
     const before = message.type === "job.state" ? this.#state.sessions[message.project_id]?.job : undefined;
     this.#dispatch({ type: "message", message, at: Date.now() });
+    if (message.type === "job.state" && message.state === "failed" && message.reason && isLimit(message.reason)) {
+      // The screen has a sentence of the app's own for it.
+      if (before?.id === message.job_id && before.state !== "failed") console.info(`The AI program said: ${message.reason}`);
+    }
     if (message.type === "job.state" && isFinal(message.state)) {
       this.#ended.add(message.job_id);
       if (before?.id === message.job_id && !isFinal(before.state)) {

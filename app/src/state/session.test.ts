@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
 import type { Report } from "../lib/engine";
+import { otherFailureText } from "../lib/failure";
 import type { JobState, ServerMessage } from "../lib/protocol";
 import {
   type SessionEvent,
@@ -7,7 +8,6 @@ import {
   type Sessions,
   type Step,
   baseReport,
-  failureText,
   isBusy,
   reduce,
   shownSource,
@@ -92,7 +92,7 @@ test.for([
   ["resets 3:45pm…", "resets 3:45pm… Pick another model or try again."],
   [undefined, "The job failed. Pick another model or try again."],
   ["  ", "The job failed. Pick another model or try again."],
-])("the reason %j reads as %j", ([reason, expected]) => expect(failureText(reason)).toBe(expected));
+])("the reason %j reads as %j", ([reason, expected]) => expect(otherFailureText(reason)).toBe(expected));
 
 test("a stopped job ends without a reason", () => {
   const running = run([...sent, state("running"), { type: "stopping", projectId: A }]);
