@@ -80,6 +80,9 @@ it stops before changing anything and names it.
 - Is it running? `systemctl status ftccad-server`. Its log: `journalctl -u ftccad-server -e`.
 - A health check that uses no plan: `ftccad-server doctor`. `--live` and `--trial` need the server stopped
   (`sudo systemctl stop ftccad-server`), because they use the same port for the tools.
+- How much FTC CAD may use of each plan limit: `sudo ftccad-server limit` (shows it),
+  `sudo ftccad-server limit 50` (both plans), `sudo ftccad-server limit claude 60` (one plan).
+  The next job follows it; no restart.
 - Settings are in `/etc/ftccad/ftccad.env` (`FTCCAD_MAX_JOBS` is how many jobs run at once;
   `FTCCAD_MCP_PORT` must stay 8788, because run-cli always uses that port).
   After a change: `sudo systemctl restart ftccad-server`.
