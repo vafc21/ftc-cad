@@ -53,7 +53,6 @@ export function SettingsDialog({ settings: { url, hasKey, keepsKey, connection }
           <input
             name="address"
             defaultValue={url ?? ""}
-            placeholder="100.101.102.103"
             autoFocus
             spellCheck={false}
             {...problemOf("address")}

@@ -1,4 +1,4 @@
-import { clearMocks } from "@tauri-apps/api/mocks";
+import { clearMocks, mockWindows } from "@tauri-apps/api/mocks";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { commands, page, userEvent } from "vitest/browser";
@@ -16,6 +16,7 @@ const runDesign = vi.fn();
 const save = vi.fn();
 const exportStep = vi.fn();
 let choices: unknown[];
+let titles: string[];
 
 /** The width on screen says which design it is. */
 const WIDTHS: Record<string, number> = { "claw 1": 11, "claw new": 22, "claw from elsewhere": 33, "arm 1": 44, "start design": 55 };
@@ -31,6 +32,7 @@ beforeEach(async () => {
   ];
   settings = savedSettings(server);
   choices = [];
+  titles = [];
   const glb = await plateGlb();
   save.mockReset().mockResolvedValue(null);
   exportStep.mockReset().mockResolvedValue(null);
@@ -45,8 +47,10 @@ beforeEach(async () => {
     if (command === "run_design") return runDesign(args);
     if (command === "plugin:dialog|save") return save(args);
     if (command === "export_step") return exportStep(args);
+    if (command === "plugin:window|set_title") return void titles.push(args.value);
     throw new Error(`unexpected command ${command}`);
   });
+  mockWindows("main");
 });
 
 afterEach(() => {
@@ -188,6 +192,86 @@ test("another project shows nothing of the first one", async () => {
   await expect.element(page.getByText(/claw trouble/)).toBeVisible();
 });
 
+test("a change that is ready in another project shows after the project button, and in the window title", async () => {
+  await opened();
+  await projectButton.click();
+  await menu.getByRole("button", { name: "Arm" }).click();
+  await expect.element(size("arm 1")).toBeVisible();
+  const elsewhere = page.getByRole("button", { name: /change ready/ });
+  expect(elsewhere.query()).toBeNull();
+  server.send(running);
+  await vi.waitFor(() => expect(titles.at(-1)).toBe("FTC CAD · working"));
+  server.send(proposalFor("claw new"), done);
+  await expect.element(elsewhere).toHaveTextContent("1 change ready");
+  await vi.waitFor(() => expect(titles.at(-1)).toBe("FTC CAD · change ready"));
+  expect(document.title).toBe("FTC CAD · change ready");
+  await elsewhere.click();
+  await expect.element(size("claw new")).toBeVisible();
+  await expect.element(projectButton).toHaveTextContent("Claw version 1, changed");
+  expect(elsewhere.query()).toBeNull(); // it is the open one now
+  await keep.click();
+  await vi.waitFor(() => expect(titles.at(-1)).toBe("FTC CAD"));
+});
+
+test("with changes ready in several other projects, the sign opens the list", async () => {
+  server.projects.push({ id: "2d9f0b1c-74a5-4b0c-8e2d-9f6a1b3c5d70", name: "Wrist", versions: ["wrist 1"] });
+  settings = { ...settings, lastProject: "2d9f0b1c-74a5-4b0c-8e2d-9f6a1b3c5d70" };
+  await render(<App />);
+  await expect.element(projectButton).toHaveTextContent("Wrist version 1");
+  const armJob = { ...running, job_id: JOB_2, project_id: ARM } as const;
+  server.send(running, proposalFor("claw new"), done);
+  server.send(armJob, { ...proposalFor("arm new"), job_id: JOB_2, project_id: ARM }, { ...armJob, state: "done" });
+  const elsewhere = page.getByRole("button", { name: /changes ready/ });
+  await expect.element(elsewhere).toHaveTextContent("2 changes ready");
+  await elsewhere.click();
+  await expect.element(menu).toBeVisible();
+  await expect.element(menu.getByRole("button", { name: /Claw/ })).toHaveTextContent("Claw change ready");
+});
+
+test("with no project open, the panel offers to make one or open one", async () => {
+  settings = { ...settings, lastProject: null };
+  await render(<App />);
+  const make = page.getByRole("button", { name: "New project", exact: true });
+  await expect.element(make).toBeVisible();
+  expect(make.element().classList.contains("primary")).toBe(true);
+  await make.click();
+  await expect.element(menu).toBeVisible();
+  await expect.element(menu.getByRole("textbox", { name: "New project" })).toHaveFocus();
+  await userEvent.keyboard("Intake{Enter}");
+  const message = page.getByRole("textbox", { name: "Message" });
+  await expect.element(message).toHaveFocus(); // ready for the first request
+  await expect.element(projectButton).toHaveTextContent("Intake version 1");
+});
+
+test("Open project opens the same list", async () => {
+  settings = { ...settings, lastProject: null };
+  await render(<App />);
+  await page.getByRole("button", { name: "Open project", exact: true }).click();
+  await expect.element(menu).toBeVisible();
+  await menu.getByRole("button", { name: "Arm" }).click();
+  await expect.element(size("arm 1")).toBeVisible();
+});
+
+test("before the server is set up, the list says where to do that", async () => {
+  settings = { ...settings, url: null, key: null };
+  await render(<App />);
+  await projectButton.click();
+  await expect.element(menu.getByText("Set up the server in Settings to see your projects.")).toBeVisible();
+});
+
+test("Export STEP is a plain button, and says when it holds a change that isn't kept", async () => {
+  await proposed();
+  expect(exportButton.element().classList.contains("primary")).toBe(false);
+  save.mockResolvedValue("/home/claw.step");
+  await exportButton.click();
+  await expect.element(page.getByText("Saved to /home/claw.step (with the change that isn't kept yet)")).toBeVisible();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await keep.click();
+  await expect.element(page.getByText("Kept as version 2")).toBeVisible();
+  await exportButton.click();
+  await expect.element(page.getByText("Saved to /home/claw.step", { exact: true })).toBeVisible();
+});
+
 test("a project whose design fails shows nothing of the project before it", async () => {
   await opened();
   runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }));
@@ -254,7 +338,7 @@ test("the list of projects says where a job works or a change waits", async () =
 test("a new project opens with the start design", async () => {
   settings = { ...settings, lastProject: null };
   await render(<App />);
-  await expect.element(page.getByText(/Open a project at the top left/)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "New project", exact: true })).toBeVisible();
   await projectButton.click();
   await menu.getByRole("textbox", { name: "New project" }).fill("Slide mount é");
   await menu.getByRole("button", { name: "Create" }).click();

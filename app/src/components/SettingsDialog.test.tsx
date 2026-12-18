@@ -24,6 +24,7 @@ test("the first time it asks for the address and the key", async () => {
   );
   await expect.element(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
   await expect.element(address).toHaveFocus();
+  expect(address.element().getAttribute("placeholder")).toBeNull(); // the help line says what goes there
   await address.fill("100.101.102.103");
   await expect.element(key).toHaveAttribute("type", "password");
   await key.fill("a-key");

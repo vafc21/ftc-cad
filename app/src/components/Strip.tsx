@@ -20,6 +20,8 @@ interface Props {
   seen: View["step"];
   /** The user pressed a button that goes away. */
   onDecided: () => void;
+  /** Puts the focus in the message box. */
+  onToMessage: () => void;
 }
 
 const RUNNING: Partial<Record<JobState, string>> = {
@@ -35,7 +37,8 @@ const SEEN = {
   failed: "",
 };
 
-export function Strip({ session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided }: Props) {
+export function Strip(props: Props) {
+  const { session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided, onToMessage } = props;
   const { isSending, job, proposal, notice, newer, draft } = session;
   const isOn = connection === "on";
   const trouble = connection === "off" || connection === "no_tailscale" ? connection : null;
@@ -76,7 +79,14 @@ export function Strip({ session, connection, nextTry, isKeyUnchecked, workspace,
         {isRunning && (
           <>
             <Minutes job={job} />
-            <button type="button" disabled={!isOn || job.isStopping} onClick={() => workspace.stopJob()}>
+            <button
+              type="button"
+              disabled={!isOn || job.isStopping}
+              onClick={() => {
+                workspace.stopJob();
+                onToMessage(); // the button is disabled now
+              }}
+            >
               Stop
             </button>
           </>
@@ -112,7 +122,13 @@ export function Strip({ session, connection, nextTry, isKeyUnchecked, workspace,
         </Failure>
       )}
       {hasFailed && job.message !== undefined && !draft && (
-        <button type="button" onClick={() => workspace.type(job.message!)}>
+        <button
+          type="button"
+          onClick={() => {
+            workspace.type(job.message!);
+            onToMessage();
+          }}
+        >
           Use this message again
         </button>
       )}

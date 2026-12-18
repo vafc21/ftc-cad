@@ -2,7 +2,8 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import "./App.css";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { Design, type ExportState, type View } from "./components/Design";
-import { ProjectMenu } from "./components/ProjectMenu";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { CHANGE_READY, ProjectMenu } from "./components/ProjectMenu";
 import { SettingsDialog } from "./components/SettingsDialog";
 import plate from "./lib/plate.py?raw";
 import { type SessionState, isBusy, shownSource } from "./state/session";
@@ -35,6 +36,17 @@ export function App() {
   const session = openSession(state);
   const source = session && shownSource(session);
   const design = source === null ? EXAMPLE : { ...session!.project, source };
+  const title = titleOf(Object.values(state.sessions));
+
+  // For the taskbar, while the user is in another program.
+  useEffect(() => {
+    document.title = title;
+    try {
+      getCurrentWindow().setTitle(title).catch(() => {}); // only a sign
+    } catch {
+      // Outside of the app, as in a browser.
+    }
+  }, [title]);
 
   return (
     <div className="app">
@@ -45,9 +57,11 @@ export function App() {
           openId={state.openId}
           projects={state.projects.map(({ id, name }) => ({ id, name, note: noteOf(state.sessions[id]) }))}
           canUse={state.connection === "on"}
+          isSetUp={state.connection !== "none"}
           onOpen={(id) => workspace.open(id)}
           onCreate={(name) => workspace.create(name)}
           onRefresh={() => void workspace.refreshProjects()}
+          onCreated={focusMessage}
         />
         <p className="quiet">Server: {SERVER[state.connection]}</p>
         <button type="button" disabled={state.url === undefined} onClick={() => setIsSettingsOpen(true)}>
@@ -68,6 +82,7 @@ export function App() {
           exported={exported}
           onExported={setExported}
           hasViewHelp={state.url !== undefined && !state.knowsView}
+          isUnsaved={!!session?.proposal && source === session.proposal.source}
           onViewTurned={workspace.viewTurned}
         />
       )}
@@ -77,6 +92,7 @@ export function App() {
         workspace={workspace}
         view={view}
         onOpenSettings={() => setIsSettingsOpen(true)}
+        onProjects={openProjects}
       />
 
       {isSettingsOpen && (
@@ -92,8 +108,27 @@ export function App() {
 
 /** What waits in a project that is not on screen. */
 function noteOf(session: SessionState | undefined): string | undefined {
-  if (session?.proposal) return "change ready";
+  if (session?.proposal) return CHANGE_READY;
   return session && isBusy(session) ? "working" : undefined;
+}
+
+/** Says whether a change waits or a job runs in any project. */
+function titleOf(sessions: SessionState[]): string {
+  const notes = sessions.map(noteOf);
+  const note = notes.includes(CHANGE_READY) ? CHANGE_READY : notes.includes("working") ? "working" : null;
+  return note ? `FTC CAD · ${note}` : "FTC CAD";
+}
+
+/** The list of projects in the top bar. `isNew`: ready to type a name. */
+function openProjects(isNew: boolean): void {
+  const menu = document.getElementById("projects");
+  menu?.showPopover();
+  if (isNew) menu?.querySelector("input")?.focus();
+}
+
+/** Once it is there: the block appears with the project. */
+function focusMessage(): void {
+  requestAnimationFrame(() => document.querySelector<HTMLElement>(".dock textarea")?.focus());
 }
 
 function shownVersion({ version, proposal }: SessionState): string | null {

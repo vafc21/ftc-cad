@@ -16,6 +16,7 @@ const props = {
     { id: "b", name: ODD },
   ],
   canUse: true,
+  isSetUp: true,
   onOpen: open,
   onCreate: create,
   onRefresh: refresh,
@@ -78,6 +79,12 @@ test("without a server it says so, and nothing can be made", async () => {
   await button.click();
   await expect.element(menu.getByText("The list of projects is on the server, which can't be reached.")).toBeVisible();
   await expect.element(menu.getByRole("textbox", { name: "New project" })).toBeDisabled();
+});
+
+test("the name field shows what a name looks like, which is not a project of the list", async () => {
+  await render(<ProjectMenu {...props} />);
+  await button.click();
+  await expect.element(menu.getByRole("textbox", { name: "New project" })).toHaveAttribute("placeholder", "Name, for example Intake bracket");
 });
 
 test("a server without projects says so", async () => {

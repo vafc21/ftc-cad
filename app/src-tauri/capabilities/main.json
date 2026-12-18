@@ -1,9 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "All that the window may ask of the app, besides the app's own commands in src/lib.rs. http:allow-fetch is added by src/settings.rs while the app runs, for the server's address only.",
+  "description": "All that the window may ask of the app (the window title tells of changes and jobs), besides the app's own commands in src/lib.rs. http:allow-fetch is added by src/settings.rs while the app runs, for the server's address only.",
   "windows": ["main"],
   "permissions": [
+    "core:window:allow-set-title",
     "dialog:allow-save",
     "http:allow-fetch-send",
     "http:allow-fetch-read-body",

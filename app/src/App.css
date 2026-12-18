@@ -449,6 +449,25 @@ input[aria-invalid="true"] {
 }
 
 /* As the top of the block, also where there is no block yet. */
+.first {
+  display: flex;
+  gap: 8px;
+}
+
+/* After the project button: a change waits in another project. */
+.elsewhere {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.elsewhere .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
 .trouble-box {
   justify-items: stretch;
   padding: 8px;

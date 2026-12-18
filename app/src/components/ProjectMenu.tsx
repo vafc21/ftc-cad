@@ -1,5 +1,8 @@
 import { type SubmitEvent, useRef, useState } from "react";
 
+/** The note of a project whose change waits for Keep or Undo. */
+export const CHANGE_READY = "change ready";
+
 interface Props {
   title: string;
   /** Such as "version 3". */
@@ -9,14 +12,19 @@ interface Props {
   projects: { id: string; name: string; note?: string }[];
   /** Whether the server can be reached. */
   canUse: boolean;
+  /** Whether the server's address and the key are there. */
+  isSetUp: boolean;
   /** Both return what is wrong, in words. */
   onOpen: (id: string) => Promise<string | null>;
   onCreate: (name: string) => Promise<string | null>;
   onRefresh: () => void;
+  /** A new project was made and is open. */
+  onCreated?: () => void;
 }
 
 /** The name of the open project. It opens a list of all projects, where a new one can be made. */
-export function ProjectMenu({ title, version, openId, projects, canUse, onOpen, onCreate, onRefresh }: Props) {
+export function ProjectMenu(props: Props) {
+  const { title, version, openId, projects, canUse, isSetUp, onOpen, onCreate, onRefresh, onCreated } = props;
   const menu = useRef<HTMLDivElement>(null);
   const [name, setName] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
@@ -37,7 +45,11 @@ export function ProjectMenu({ title, version, openId, projects, canUse, onOpen, 
     if (problem !== null) return;
     setName("");
     menu.current?.hidePopover();
+    onCreated?.();
   }
+
+  /** Changes that wait in projects that are not open, which the user would not see. */
+  const ready = projects.filter(({ id, note }) => id !== openId && note === CHANGE_READY);
 
   return (
     <>
@@ -50,6 +62,17 @@ export function ProjectMenu({ title, version, openId, projects, canUse, onOpen, 
           </svg>
         </button>
       </h1>
+      {ready.length > 0 && (
+        <button
+          type="button"
+          className="elsewhere"
+          title={ready.map(({ name }) => name).join(", ")}
+          onClick={() => (ready.length === 1 ? void open(ready[0].id) : menu.current?.showPopover())}
+        >
+          <span className="dot" aria-hidden="true" />
+          {ready.length === 1 ? "1 change ready" : `${ready.length} changes ready`}
+        </button>
+      )}
       <div
         className="menu"
         id="projects"
@@ -76,7 +99,11 @@ export function ProjectMenu({ title, version, openId, projects, canUse, onOpen, 
           </ul>
         ) : (
           <p className="quiet">
-            {canUse ? "There are no projects yet." : "The list of projects is on the server, which can't be reached."}
+            {!isSetUp
+              ? "Set up the server in Settings to see your projects."
+              : canUse
+                ? "There are no projects yet."
+                : "The list of projects is on the server, which can't be reached."}
           </p>
         )}
         <form onSubmit={create}>
@@ -85,7 +112,7 @@ export function ProjectMenu({ title, version, openId, projects, canUse, onOpen, 
             <input
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="Claw"
+              placeholder="Name, for example Intake bracket"
               maxLength={100}
               disabled={!canUse}
             />

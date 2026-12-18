@@ -125,6 +125,19 @@ test("the Send button is disabled while a job runs, and Stop is there", async ()
   expect(stopButton.query()).toBeNull();
 });
 
+test("after Stop and after Use this message again, the message box has the focus", async () => {
+  await opened();
+  await send("make a plate");
+  server.send(state("running"));
+  await stopButton.click();
+  await expect.element(message).toHaveFocus();
+  server.send(state("failed", "The model broke."));
+  const again = page.getByRole("button", { name: "Use this message again" });
+  await again.click();
+  await expect.element(message).toHaveValue("make a plate");
+  await expect.element(message).toHaveFocus();
+});
+
 test("the block says in words what happens, and Stop is never where Send is", async () => {
   await opened();
   expect(strip().textContent).toBe("");

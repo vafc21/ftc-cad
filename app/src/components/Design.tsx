@@ -21,6 +21,8 @@ interface Props {
   hasViewHelp?: boolean;
   /** The user turned the 3D view. */
   onViewTurned?: () => void;
+  /** The design is a change that isn't kept yet. */
+  isUnsaved?: boolean;
 }
 
 export interface View {
@@ -36,7 +38,11 @@ interface Shown {
   glb: ArrayBuffer;
 }
 
-export type ExportState = { step: "saving" } | { step: "saved"; path: string } | { step: "failed"; error: EngineError };
+export type ExportState =
+  | { step: "saving" }
+  /** `isUnsaved`: it holds a change that wasn't kept when it was exported. */
+  | { step: "saved"; path: string; isUnsaved?: boolean }
+  | { step: "failed"; error: EngineError };
 
 /** The 3D view, its numbers and the export. Runs the project's design whenever it changes. */
 export const Design = memo(function Design({
@@ -47,6 +53,7 @@ export const Design = memo(function Design({
   onView,
   hasViewHelp,
   onViewTurned,
+  isUnsaved = false,
   ...props
 }: Props) {
   const [shown, setShown] = useState<Shown | null>(null);
@@ -90,7 +97,7 @@ export const Design = memo(function Design({
       });
       if (path === null) return setExported(null);
       await exportStep(id, design.source, path);
-      setExported({ step: "saved", path });
+      setExported({ step: "saved", path, isUnsaved });
     } catch (error) {
       setExported({ step: "failed", error: toEngineError(error) });
     }
@@ -112,7 +119,6 @@ export const Design = memo(function Design({
       <div className="export">
         <button
           type="button"
-          className="primary"
           disabled={!shown || exported?.step === "saving"}
           onClick={() => shown && exportShown(shown)}
         >
@@ -162,7 +168,10 @@ export const Design = memo(function Design({
         )}
         {exported?.step === "saved" && (
           <div className="message" role="status">
-            <p>Saved to {exported.path}</p>
+            <p>
+              Saved to {exported.path}
+              {exported.isUnsaved && " (with the change that isn't kept yet)"}
+            </p>
             <CloseButton onClick={() => setExported(null)} />
           </div>
         )}

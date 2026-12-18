@@ -15,10 +15,12 @@ interface Props {
   /** What the 3D view shows. */
   view?: View | null;
   onOpenSettings: () => void;
+  /** Opens the list of projects. `isNew`: to make one. */
+  onProjects?: (isNew: boolean) => void;
 }
 
 /** A chat, and one block below it that holds all the user acts on. */
-export function AssistantPanel({ state, workspace, view = null, onOpenSettings }: Props) {
+export function AssistantPanel({ state, workspace, view = null, onOpenSettings, onProjects }: Props) {
   const session = openSession(state);
   const { connection, isOpening, models, model, usage } = state;
   return (
@@ -39,7 +41,16 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings }
       )}
       {!session && !isOpening && (
         <>
-          {connection === "on" && <p>Open a project at the top left, or make a new one there.</p>}
+          {connection === "on" && (
+            <div className="first">
+              <button type="button" className="primary" onClick={() => onProjects?.(true)}>
+                New project
+              </button>
+              <button type="button" onClick={() => onProjects?.(false)}>
+                Open project
+              </button>
+            </div>
+          )}
           <p className="quiet">The plate is only an example.</p>
         </>
       )}
@@ -111,6 +122,11 @@ function Dock({ session, state, workspace, view }: DockProps) {
     if (document.activeElement === document.body) message.current?.focus();
   }
 
+  /** What comes next happens there. */
+  function toMessage() {
+    message.current?.focus();
+  }
+
   return (
     <div className="dock" ref={dock}>
       <Strip
@@ -121,6 +137,7 @@ function Dock({ session, state, workspace, view }: DockProps) {
         workspace={workspace}
         seen={view?.id === session.project.id && view.source === proposal?.source ? view.step : "drawing"}
         onDecided={backToMessage}
+        onToMessage={toMessage}
       />
       <textarea
         ref={message}
