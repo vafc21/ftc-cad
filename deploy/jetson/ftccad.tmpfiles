@@ -1,0 +1,3 @@
+# FTC CAD: where run-cli keeps the process ids of the running AI programs. Only the two program
+# users (group ftccad-cli) can write there, and the sticky bit keeps each from removing the other's files.
+d /run/ftccad 1770 root ftccad-cli -

@@ -1,0 +1,82 @@
+#!/bin/bash
+# Starts Claude Code or Codex for the FTC CAD server, as that program's own Linux user.
+# The server runs it through sudo (see ftccad.sudoers):
+#
+#     run-cli JOB_ID claude|codex claude|codex [ARGUMENTS...]
+#
+# It leads a process group of its own, writes its process id to RUN_DIR/JOB_ID.pid, and then becomes
+# the program, in an empty folder that the program can't write to and with nothing of the
+# environment but what is listed below: no paid API key can reach the program. stop-cli ends it.
+set -euo pipefail
+
+# ---- settings (the tests replace this block) ----
+RUN_DIR=/run/ftccad
+EMPTY_DIR=/opt/ftccad/empty
+# shellcheck disable=SC2034  # read as ${!bin_name} below
+CLI_BIN_claude=/opt/ftccad/claude/current/claude
+# shellcheck disable=SC2034
+CLI_BIN_codex=/opt/ftccad/codex/current/codex
+SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+user_for() { echo "ftccad-$1"; }
+home_of() { getent passwd "$1" | cut -d: -f6; }
+# ---- end of settings ----
+
+PATH=$SAFE_PATH
+export PATH
+# Only these come from the server (through sudo); ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
+# OPENAI_API_KEY, CODEX_API_KEY and everything else are left out.
+PASSED="CAD_JOB_TOKEN MCP_TOOL_TIMEOUT CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"
+
+fail() {
+    echo "run-cli: $*" >&2
+    exit 2
+}
+
+[ $# -ge 3 ] || fail "usage: run-cli JOB_ID claude|codex claude|codex [ARGUMENTS...]"
+job=$1
+cli=$2
+program=$3
+shift 3
+case $job in
+    '' | *[!A-Za-z0-9-]*) fail "the job id must be letters, digits and dashes" ;;
+esac
+[ ${#job} -le 64 ] || fail "the job id is too long"
+case $cli in
+    claude | codex) ;;
+    *) fail "unknown program: $cli" ;;
+esac
+[ "$program" = "$cli" ] || fail "the command must be $cli"
+me=$(id -un)
+[ "$me" = "$(user_for "$cli")" ] || fail "$cli must run as $(user_for "$cli"), not as $me"
+
+# A group of its own, so that stop-cli can end the program and everything it starts. sudo's
+# child is not a group leader, so setsid does not fork and the process id stays the same.
+if [ "$(ps -o pgid= -p $$ | tr -d ' ')" != "$$" ]; then
+    exec setsid -w "$0" "$job" "$cli" "$program" "$@"
+fi
+
+pidfile=$RUN_DIR/$job.pid
+mark=$RUN_DIR/$job.stop
+set -o noclobber
+echo $$ >"$pidfile" || fail "job $job has already started"
+set +o noclobber
+# stop-cli writes the mark before it looks for the pid file, and this looks for the mark after the
+# pid file is written: so a stop that came before the start is never missed.
+if [ -e "$mark" ]; then
+    rm -f "$mark" "$pidfile"
+    echo "run-cli: job $job was stopped before it started" >&2
+    exit 143
+fi
+
+home=$(home_of "$me")
+[ -n "$home" ] || fail "$me has no home folder"
+cd "$EMPTY_DIR/$cli"
+keep=()
+for name in $PASSED; do
+    if [ -n "${!name+set}" ]; then
+        keep+=("$name=${!name}")
+    fi
+done
+bin_name=CLI_BIN_$cli
+exec env -i ${keep[@]+"${keep[@]}"} HOME="$home" USER="$me" LOGNAME="$me" PATH="$SAFE_PATH" \
+    LANG=C.UTF-8 LC_ALL=C.UTF-8 DISABLE_AUTOUPDATER=1 "${!bin_name}" "$@"

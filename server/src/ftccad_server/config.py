@@ -60,7 +60,7 @@ class Settings:
             data_dir,
             host,
             _number(env, "FTCCAD_PUBLIC_PORT", 8787, 1, 65535),
-            _number(env, "FTCCAD_MCP_PORT", 8788, 1, 65535),
+            mcp_port_from_env(env),
             _number(env, "FTCCAD_MAX_JOBS", 2, 1, 1000),
             _number(env, "FTCCAD_LAPTOP_WAIT_S", 1800, 1, 10**7),
         )
@@ -71,6 +71,16 @@ def data_dir_from_env(env: Mapping[str, str]) -> Path:
     if not value:
         raise ConfigError("Set FTCCAD_DATA_DIR to the folder for the server's data.")
     return Path(value)
+
+
+def mcp_port_from_env(env: Mapping[str, str]) -> int:
+    return _number(env, "FTCCAD_MCP_PORT", 8788, 1, 65535)
+
+
+def backup_dir_from_env(env: Mapping[str, str]) -> Path:
+    """Where the nightly copies of the database go: FTCCAD_BACKUP_DIR, else `backups` next to the data."""
+    value = env.get("FTCCAD_BACKUP_DIR", "").strip()
+    return Path(value) if value else data_dir_from_env(env).parent / "backups"
 
 
 def _number(env: Mapping[str, str], name: str, default: int, low: int, high: int) -> int:

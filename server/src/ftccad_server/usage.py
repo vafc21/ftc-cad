@@ -92,6 +92,12 @@ class Usage:
         program.again = True
         self._start(program)
 
+    async def check_now(self) -> list[dict]:
+        """Asks each program once, now, and waits for the answers. For `doctor`, which uses no `answer`."""
+        for program in self._programs.values():
+            await self._check(program)
+        return [program.row() for program in self._programs.values()]
+
     async def close(self) -> None:
         """Ends the checks and their programs. No new ones start."""
         self._closing.set()

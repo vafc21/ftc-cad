@@ -1,0 +1,8 @@
+[Unit]
+Description=FTC CAD: a checked copy of the database (the last 14 are kept)
+
+[Service]
+Type=oneshot
+User=ftccad
+Group=ftccad
+ExecStart=/opt/ftccad/bin/ftccad-server backup

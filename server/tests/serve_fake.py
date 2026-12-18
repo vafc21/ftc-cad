@@ -14,10 +14,11 @@ import os
 from fake_cli import MODES, fake_adapters
 from ftccad_server.admin import run_server
 from ftccad_server.config import Settings
+from ftccad_server.launch import local_launcher
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES, nargs="?", default="plate")
     mode = parser.parse_args().mode
     settings = Settings.from_env({"FTCCAD_PUBLIC_HOST": "127.0.0.1", **os.environ})
-    run_server(settings, fake_adapters(mode, settings.mcp_port))
+    run_server(settings, fake_adapters(mode, settings.mcp_port), local_launcher)

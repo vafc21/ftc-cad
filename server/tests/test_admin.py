@@ -130,3 +130,47 @@ def test_logged_errors_name_the_place_but_not_the_text():
     assert "secret" not in text
     assert text.startswith("It broke\nExceptionGroup at ") and "ValueError" in text and "KeyError" in text
     assert "test_admin.py:" in text
+
+
+# ---- Task 11: doctor, backup, the real launcher, the layout ----
+
+def test_doctor_runs_the_checks_and_gives_their_exit_code(env, capsys, monkeypatch):
+    import ftccad_server.doctor as doctor
+    calls = []
+    monkeypatch.setattr(doctor, "main", lambda env, live: calls.append(live) or 3)
+    assert main(["doctor"], env) == 3
+    assert main(["doctor", "--live"], env) == 3
+    assert calls == [False, True]
+
+
+def test_serve_starts_the_programs_through_sudo(env, monkeypatch):
+    import ftccad_server.admin as admin
+    seen = {}
+    monkeypatch.setattr(admin, "run_server", lambda settings, adapters, launch: seen.update(launch=launch))
+    assert main(["serve"], {**env, "FTCCAD_PUBLIC_HOST": "127.0.0.1"}) == 0
+    assert seen["launch"].__qualname__.startswith("sudo_launcher.")
+
+
+def test_backup_makes_a_copy_in_the_backup_folder(env, tmp_path, capsys):
+    run(["add-laptop", "desk"], env, capsys)
+    env = {**env, "FTCCAD_BACKUP_DIR": str(tmp_path / "copies")}
+    code, out, err = run(["backup"], env, capsys)
+    copies = list((tmp_path / "copies").glob("ftccad-*.db"))
+    assert code == 0 and err == "" and len(copies) == 1
+    assert out == f"Saved {copies[0]}.\n"
+    assert Store(copies[0]).laptop_for_key("nothing") is None
+
+
+def test_backup_without_a_database_makes_nothing(env, tmp_path, capsys):
+    code, out, err = run(["backup"], env, capsys)
+    assert code == 0 and "nothing" in out.lower()
+    assert not (tmp_path / "data").exists() and not (tmp_path / "backups").exists()
+
+
+def test_a_database_from_a_newer_server_is_a_plain_message(env, capsys):
+    import sqlite3
+    run(["add-laptop", "desk"], env, capsys)
+    with sqlite3.connect(Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db") as db:
+        db.execute("PRAGMA user_version = 42")
+    code, out, err = run(["add-laptop", "other"], env, capsys)
+    assert code == 1 and "newer" in err and "Traceback" not in err

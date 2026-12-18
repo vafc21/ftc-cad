@@ -1,0 +1,5 @@
+# FTC CAD: the server's user (ftccad) may start and stop the two AI programs as their own users, and
+# nothing else. install.sh checks this file with visudo and installs it as /etc/sudoers.d/ftccad.
+# run-cli passes only these three variables on to the program; no paid API key gets through.
+Defaults!/opt/ftccad/bin/run-cli env_keep += "CAD_JOB_TOKEN MCP_TOOL_TIMEOUT CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"
+ftccad ALL = (ftccad-claude, ftccad-codex) NOPASSWD: /opt/ftccad/bin/run-cli, /opt/ftccad/bin/stop-cli

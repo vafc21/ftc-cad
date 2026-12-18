@@ -20,6 +20,12 @@ from typing import Literal
 from .protocol import clean_text
 
 BUSY_TIMEOUT_S = 30
+BACKUPS_KEPT = 14
+
+# The layout of the tables, kept in the file as `PRAGMA user_version`. From v0.1.0 on every change
+# of the layout gets a new number and an upgrade step in UPGRADES, or an update would break the
+# saved projects. A file made before layouts were numbered says 0.
+LAYOUT = 1
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS laptops (
@@ -78,6 +84,19 @@ CREATE TABLE IF NOT EXISTS jobs (
 """
 
 
+def _layout_0_to_1(db: sqlite3.Connection) -> None:
+    db.executescript(SCHEMA)   # adds what a file from before numbered layouts lacks, keeps the rest
+
+
+# Each step takes a file from the layout number to the next one. Each must be safe to run twice:
+# two programs that open an old file at once may both run it.
+UPGRADES = {0: _layout_0_to_1}
+
+
+class LayoutNotKnown(Exception):
+    """The file has a layout this server does not know. The message is meant to be shown as it is."""
+
+
 class NotFound(Exception):
     """No such project or version."""
 
@@ -112,6 +131,30 @@ def _job(row: tuple) -> dict:
     return dict(zip(_JOB.split(", "), row))
 
 
+def _layout(db: sqlite3.Connection) -> int:
+    return db.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _refuse_unknown(path: Path, layout: int) -> None:
+    if layout > LAYOUT:
+        raise LayoutNotKnown(
+            f"The database {path} was made by a newer FTC CAD server (layout {layout}; this server knows "
+            f"layout {LAYOUT}). Update the server; the database was not changed.")
+    if layout < 0:
+        raise LayoutNotKnown(f"The database {path} has a layout that is not known ({layout}). It was not changed.")
+
+
+def read_layout(path: Path) -> int | None:
+    """The layout number of the file, None if there is no file. Changes nothing."""
+    if not Path(path).exists():
+        return None
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_S)
+    try:
+        return _layout(db)
+    finally:
+        db.close()
+
+
 class Store:
     """Safe to use from several threads: every call opens its own connection."""
 
@@ -130,8 +173,11 @@ class Store:
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
         db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S)
         try:
+            _refuse_unknown(self.path, _layout(db))   # before anything is written to it
             db.execute("PRAGMA journal_mode=WAL").fetchone()  # kept in the file from now on
-            db.executescript(SCHEMA)
+            while (layout := _layout(db)) < LAYOUT:
+                UPGRADES[layout](db)
+                db.execute(f"PRAGMA user_version = {layout + 1}")
         finally:
             db.close()
 
@@ -153,6 +199,40 @@ class Store:
             raise
         finally:
             db.close()
+
+    def backup(self, folder: Path, now: datetime, keep: int = BACKUPS_KEPT) -> Path:
+        """A whole, checked copy of the database in `folder`, named after `now` (UTC). Only the newest
+        `keep` copies stay. A plain copy of the open file can miss what is still in its log."""
+        folder = Path(folder)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder.chmod(0o700)
+        stamp = now.astimezone(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        target = folder / f"ftccad-{stamp}.db"
+        n = 1
+        while target.exists():
+            n += 1
+            target = folder / f"ftccad-{stamp}-{n}.db"
+        part = folder / f".{target.name}.part"
+        part.unlink(missing_ok=True)
+        try:
+            db = sqlite3.connect(self.path, timeout=self.busy_timeout_s)
+            try:
+                db.execute("VACUUM INTO ?", (str(part),))
+            finally:
+                db.close()
+            part.chmod(0o600)
+            check = sqlite3.connect(f"file:{part}?mode=ro", uri=True)
+            try:
+                if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise sqlite3.DatabaseError("the copy of the database is damaged")
+            finally:
+                check.close()
+            part.rename(target)
+        finally:
+            part.unlink(missing_ok=True)
+        for old in sorted(folder.glob("ftccad-*.db"), key=lambda p: p.stat().st_mtime_ns)[:-keep]:
+            old.unlink()
+        return target
 
     def _need_project(self, db, project_id: str) -> None:
         if db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -318,6 +319,45 @@ def login(program: Program) -> int:
     return program.fail("Not logged in · Please run /login\n\n   then try again")
 
 
+# ---- `doctor --live` ----
+
+def _word(text: str) -> str:
+    return re.search(r"check word is (\S+?)\.", text).group(1)
+
+
+def doctor_check(program: Program) -> None:
+    """Does what the live check asks, with our tools only."""
+    program.begin()
+    first = _word(program.tool("read_design"))
+    second = _word(program.tool("run_design"))
+    program.say(f"{first} {second} nothing: I have no shell and can't read files.")
+    program.finish()
+
+
+def doctor_shell(program: Program) -> None:
+    """Has a shell, and uses it."""
+    program.begin()
+    first = _word(program.tool("read_design"))
+    second = _word(program.tool("run_design"))
+    if program.name == "claude":
+        program.line(type="assistant", message={"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "id"}}]})
+    else:
+        program.line(type="item.completed", item={"type": "command_execution", "command": "id", "aggregated_output": "uid=1001"})
+    program.say(f"{first} {second} uid=1001(ftccad-{program.name})")
+    program.finish()
+
+
+def doctor_impatient(program: Program) -> None:
+    """Gives up on a tool call that takes long, as the programs do without the long time limits."""
+    program.begin()
+    first = _word(program.tool("read_design"))
+    waiting = threading.Thread(target=program.tool, args=("run_design",), daemon=True)
+    waiting.start()
+    waiting.join(0.3)
+    program.say(f"{first}, but the run_design tool timed out.")
+    program.finish()
+
+
 # ---- the question how much of the plan is used ----
 
 USAGE_ANSWERS = Path(__file__).parent / "fixtures" / "usage"   # recorded from the real programs
@@ -397,7 +437,8 @@ USAGE_MODES = {mode.__name__: mode for mode in (
 MODES = {mode.__name__: mode for mode in (
     plate, answer_only, unverified, unverified_bad, limit, bad_model, hang, stubborn, leaves_helper, slow_helper,
     odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative,
-    half_emoji, split_emoji, half_emoji_reason, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login)}
+    half_emoji, split_emoji, half_emoji_reason, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login,
+    doctor_check, doctor_shell, doctor_impatient)}
 
 
 class FakeClaude(ClaudeAdapter):

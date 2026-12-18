@@ -1,0 +1,393 @@
+#!/bin/bash
+# Installs or updates the FTC CAD server on the Jetson (Ubuntu 22.04, aarch64, systemd, Tailscale).
+# Run it from this folder of the checkout:
+#
+#     ./install.sh --plan    shows what it would change, and changes nothing
+#     sudo ./install.sh      does it; safe to run again: what is already right is left alone
+#
+# It never touches docker, the desktop, Tailscale's settings or the system's Python. The pinned
+# versions of what it downloads are in versions.env. See README.md for what comes after it.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+# shellcheck source=versions.env
+. "$HERE/versions.env"
+
+OPT=/opt/ftccad
+BIN=$OPT/bin
+UV=$OPT/uv/$UV_VERSION/uv
+PYTHONS=$OPT/python
+VENV=$OPT/venv
+SOURCE_STAMP=$VENV/ftccad-source.sha256
+CODEX_DIR=$OPT/codex/$CODEX_VERSION
+CODEX_CURRENT=$OPT/codex/current
+CLAUDE_DIR=$OPT/claude/$CLAUDE_VERSION
+CLAUDE_CURRENT=$OPT/claude/current
+EMPTY=$OPT/empty
+ETC=/etc/ftccad
+ENV_FILE=$ETC/ftccad.env
+MCP_FILE=$ETC/claude-mcp.json
+SUDOERS=/etc/sudoers.d/ftccad
+UNITS=/etc/systemd/system
+TMPFILES=/etc/tmpfiles.d/ftccad.conf
+LINK=/usr/local/bin/ftccad-server
+HOME_SERVER=/var/lib/ftccad
+HOME_CLAUDE=/var/lib/ftccad-claude
+HOME_CODEX=/var/lib/ftccad-codex
+DATA=$HOME_SERVER/data
+BACKUPS=$HOME_SERVER/backups
+CLAUDE_SETTINGS=$HOME_CLAUDE/.claude/settings.json
+
+UV_ASSET=uv-aarch64-unknown-linux-gnu
+UV_URL=https://github.com/astral-sh/uv/releases/download/$UV_VERSION/$UV_ASSET.tar.gz
+CODEX_ASSET=codex-aarch64-unknown-linux-musl
+CODEX_URL=https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/$CODEX_ASSET.tar.gz
+CODEX_RELEASE=https://api.github.com/repos/openai/codex/releases/tags/rust-v$CODEX_VERSION
+# The versioned download that Anthropic's own installer uses; that installer always takes the newest
+# version, so it is not used. The manifest has the SHA-256 of each platform's file.
+CLAUDE_BASE=https://downloads.claude.ai/claude-code-releases/$CLAUDE_VERSION
+CLAUDE_URL=$CLAUDE_BASE/linux-arm64/claude
+
+PLAN=0
+case "${1:-}" in
+    --plan) PLAN=1 ;;
+    "") ;;
+    *)
+        echo "usage: ./install.sh --plan    or    sudo ./install.sh" >&2
+        exit 2
+        ;;
+esac
+
+say() { printf '%s\n' "$*"; }
+die() {
+    printf 'install.sh: %s\n' "$*" >&2
+    exit 1
+}
+
+if [ $PLAN = 0 ] && [ "$(id -u)" != 0 ]; then
+    die "run it with sudo: sudo ./install.sh   (./install.sh --plan only shows what it would do)"
+fi
+
+# ---- before anything: is this the right computer? ----
+
+PROBLEMS=0
+problem() {
+    say "  STOP    $1"
+    PROBLEMS=$((PROBLEMS + 1))
+}
+
+say "FTC CAD server: install.sh$([ $PLAN = 1 ] && echo ' --plan (nothing is changed)')"
+say ""
+say "This computer:"
+[ "$(uname -s)" = Linux ] || problem "This is not Linux."
+[ "$(uname -m)" = aarch64 ] || problem "This is not an aarch64 computer; the downloads are for the Jetson."
+for tool in systemctl tailscale curl tar sha256sum visudo useradd groupadd usermod getent ss install; do
+    command -v "$tool" >/dev/null || problem "The program $tool is missing."
+done
+TAILSCALE_IP=
+if command -v tailscale >/dev/null; then
+    TAILSCALE_IP=$(tailscale ip -4 2>/dev/null | head -n 1) || TAILSCALE_IP=
+fi
+if [ -n "$TAILSCALE_IP" ]; then
+    say "  ok      Tailscale address $TAILSCALE_IP"
+else
+    problem "Tailscale has no address for this computer: is it on and logged in?"
+fi
+if command -v ss >/dev/null && ! systemctl is-active --quiet ftccad-server 2>/dev/null; then
+    for port in 8787 8788; do
+        if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+            problem "Port $port is used by another program."
+        fi
+    done
+fi
+if [ $PLAN = 1 ] && [ "$(id -u)" != 0 ]; then
+    say "  note    Not run as root: what only root can see is listed as a change, even if it is already right."
+fi
+if [ $PLAN = 0 ] && [ $PROBLEMS -gt 0 ]; then
+    die "nothing was changed; fix what is listed above first."
+fi
+
+# ---- the steps ----
+
+CHANGES=0
+RELOAD=0
+# step "what" CHECK ACTION [ARGUMENTS...]: CHECK says whether it is already so, ACTION makes it so.
+step() {
+    local what=$1 check=$2 action=$3
+    shift 3
+    if "$check" "$@"; then
+        say "  ok      $what"
+    elif [ $PLAN = 1 ]; then
+        say "  change  $what"
+        CHANGES=$((CHANGES + 1))
+    else
+        say "  doing   $what"
+        "$action" "$@"
+        CHANGES=$((CHANGES + 1))
+    fi
+}
+
+has_group() { getent group "$1" >/dev/null 2>&1; }
+add_group() { groupadd --system "$1"; }
+# user NAME HOME SHELL [GROUP]
+has_user() {
+    getent passwd "$1" >/dev/null 2>&1 || return 1
+    [ -z "${4:-}" ] || id -nG "$1" | tr ' ' '\n' | grep -qx "$4"
+}
+add_user() {
+    if ! getent passwd "$1" >/dev/null 2>&1; then
+        # --system: no password (locked), so nobody can log in as it; only root and sudo can be it.
+        useradd --system --create-home --home-dir "$2" --shell "$3" --user-group "$1"
+    fi
+    [ -z "${4:-}" ] || usermod --append --groups "$4" "$1"
+    chmod 0750 "$2"
+}
+# DIR MODE OWNER:GROUP
+dir_ok() { [ -d "$1" ] && [ "$(stat -c '%a %U:%G' "$1")" = "$2 $3" ]; }
+make_dir() { install -d -m "$2" -o "${3%:*}" -g "${3#*:}" "$1"; }
+# SOURCE TARGET MODE OWNER:GROUP
+file_ok() { [ -f "$2" ] && cmp -s "$1" "$2" && [ "$(stat -c '%a %U:%G' "$2")" = "$3 $4" ]; }
+put_file() { install -m "$3" -o "${4%:*}" -g "${4#*:}" "$1" "$2"; }
+put_unit() {
+    put_file "$@"
+    RELOAD=1
+}
+exists() { [ -e "$1" ]; }
+put_env() { put_file "$HERE/ftccad.env" "$ENV_FILE" 644 root:root; }
+links_to() { [ "$(readlink "$1" 2>/dev/null)" = "$2" ]; }
+ln_link() { ln -sfn "$2" "$1"; }
+
+check_sha256() { # FILE PUBLISHED PINNED: both must be the file's SHA-256
+    local got
+    got=$(sha256sum "$1" | cut -d' ' -f1)
+    [ "$got" = "$2" ] || die "the SHA-256 of $(basename "$1") is $got, not $2 as published: not installed."
+    [ "$got" = "$3" ] || die "the SHA-256 of $(basename "$1") is $got, not $3 as pinned in versions.env: not installed."
+    say "          SHA-256 checked: $got"
+}
+
+uv_ok() { [ -x "$UV" ] && "$UV" --version 2>/dev/null | grep -q "^uv $UV_VERSION "; }
+get_uv() {
+    local tmp
+    tmp=$(mktemp -d)
+    curl -fsSL -o "$tmp/uv.tar.gz" "$UV_URL"
+    curl -fsSL -o "$tmp/uv.sha256" "$UV_URL.sha256"
+    check_sha256 "$tmp/uv.tar.gz" "$(cut -d' ' -f1 "$tmp/uv.sha256")" "$UV_SHA256"
+    tar -xzf "$tmp/uv.tar.gz" -C "$tmp"
+    install -D -m 0755 -o root -g root "$tmp/$UV_ASSET/uv" "$UV"
+    rm -rf "$tmp"
+}
+
+uv_env() { env UV_PYTHON_INSTALL_DIR="$PYTHONS" UV_NO_CACHE=1 UV_PYTHON_PREFERENCE=only-managed "$@"; }
+python_ok() {
+    [ -x "$VENV/bin/python" ] &&
+        [ "$("$VENV/bin/python" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)" = "$PYTHON_VERSION" ]
+}
+make_venv() {
+    uv_env "$UV" python install "$PYTHON_VERSION"
+    rm -rf "$VENV"
+    uv_env "$UV" venv --python "$PYTHON_VERSION" "$VENV"
+    chmod -R a+rX "$PYTHONS" "$VENV"
+}
+
+source_hash() {
+    (cd "$REPO/server" && find src pyproject.toml -type f ! -path '*/__pycache__/*' ! -path '*.egg-info/*' ! -name '*.pyc' | LC_ALL=C sort |
+        xargs sha256sum | sha256sum | cut -d' ' -f1)
+}
+server_ok() { [ -f "$SOURCE_STAMP" ] && [ "$(cat "$SOURCE_STAMP")" = "$(source_hash)" ]; }
+install_server() {
+    local tmp
+    tmp=$(mktemp -d)   # built from a copy: a build leaves files that root would own in the checkout
+    cp -R "$REPO/server/src" "$REPO/server/pyproject.toml" "$tmp/"
+    uv_env "$UV" pip install --python "$VENV/bin/python" --reinstall-package ftccad-server "$tmp"
+    rm -rf "$tmp"
+    source_hash >"$SOURCE_STAMP"
+    chmod -R a+rX "$VENV"
+}
+
+codex_ok() { [ -x "$CODEX_DIR/codex" ] && links_to "$CODEX_CURRENT" "$CODEX_VERSION"; }
+get_codex() {
+    local tmp want
+    tmp=$(mktemp -d)
+    curl -fsSL -o "$tmp/codex.tar.gz" "$CODEX_URL"
+    # GitHub keeps a digest for each file of a release.
+    want=$(curl -fsSL "$CODEX_RELEASE" | "$VENV/bin/python" -c '
+import json, sys
+name = sys.argv[1]
+for asset in json.load(sys.stdin).get("assets", []):
+    if asset.get("name") == name and str(asset.get("digest", "")).startswith("sha256:"):
+        print(asset["digest"][7:])' "$CODEX_ASSET.tar.gz") || want=
+    [ -n "$want" ] || die "GitHub gave no SHA-256 for $CODEX_ASSET.tar.gz: not installed."
+    check_sha256 "$tmp/codex.tar.gz" "$want" "$CODEX_SHA256"
+    tar -xzf "$tmp/codex.tar.gz" -C "$tmp"
+    install -D -m 0755 -o root -g root "$tmp/$CODEX_ASSET" "$CODEX_DIR/codex"
+    ln -sfn "$CODEX_VERSION" "$CODEX_CURRENT"
+    rm -rf "$tmp"
+}
+# USER HOME PROGRAM: the program in the user's ~/.local/bin, for `sudo -u USER -i` (the login).
+link_for_login() {
+    install -d -m 0755 -o "$1" -g "$1" "$2/.local" "$2/.local/bin"
+    ln -sfn "$OPT/$3/current/$3" "$2/.local/bin/$3"
+}
+login_link_ok() { links_to "$2/.local/bin/$3" "$OPT/$3/current/$3"; }
+
+claude_settings_ok() { [ -f "$CLAUDE_SETTINGS" ] && grep -q '"DISABLE_AUTOUPDATER": *"1"' "$CLAUDE_SETTINGS"; }
+claude_settings() {
+    install -d -m 0700 -o ftccad-claude -g ftccad-claude "$HOME_CLAUDE/.claude"
+    "$VENV/bin/python" - "$CLAUDE_SETTINGS" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+settings = json.load(open(path)) if os.path.exists(path) else {}
+settings.setdefault("env", {})["DISABLE_AUTOUPDATER"] = "1"   # the version stays the tested one
+with open(path, "w") as file:
+    json.dump(settings, file, indent=2)
+PY
+    chown ftccad-claude:ftccad-claude "$CLAUDE_SETTINGS"
+    chmod 0600 "$CLAUDE_SETTINGS"
+}
+claude_ok() { [ -x "$CLAUDE_DIR/claude" ] && links_to "$CLAUDE_CURRENT" "$CLAUDE_VERSION"; }
+get_claude() {
+    local tmp want
+    tmp=$(mktemp -d)
+    curl -fsSL -o "$tmp/manifest.json" "$CLAUDE_BASE/manifest.json"
+    want=$("$VENV/bin/python" -c '
+import json, sys
+print(json.load(open(sys.argv[1]))["platforms"]["linux-arm64"]["checksum"])' "$tmp/manifest.json") ||
+        die "the manifest of Claude Code $CLAUDE_VERSION has no SHA-256 for linux-arm64: not installed."
+    curl -fsSL -o "$tmp/claude" "$CLAUDE_URL"
+    check_sha256 "$tmp/claude" "$want" "$CLAUDE_SHA256"
+    install -D -m 0755 -o root -g root "$tmp/claude" "$CLAUDE_DIR/claude"
+    ln -sfn "$CLAUDE_VERSION" "$CLAUDE_CURRENT"
+    rm -rf "$tmp"
+}
+
+mcp_text() {
+    local port
+    # shellcheck source=ftccad.env
+    port=$(. "$ENV_FILE" && echo "${FTCCAD_MCP_PORT:-8788}")
+    "$VENV/bin/python" -c 'import json, sys
+from ftccad_server.adapters import claude_mcp_config
+print(json.dumps(claude_mcp_config(int(sys.argv[1])), indent=2))' "$port"
+}
+mcp_ok() { [ -f "$MCP_FILE" ] && [ -x "$VENV/bin/python" ] && [ "$(cat "$MCP_FILE")" = "$(mcp_text 2>/dev/null)" ]; }
+write_mcp() {
+    mcp_text >"$MCP_FILE"
+    chmod 0644 "$MCP_FILE"
+}
+
+put_sudoers() {
+    local tmp
+    tmp=$(mktemp)
+    cp "$HERE/ftccad.sudoers" "$tmp"
+    visudo -cqf "$tmp" || die "visudo found a mistake in ftccad.sudoers: nothing was changed."
+    put_file "$tmp" "$SUDOERS" 0440 root:root
+    rm -f "$tmp"
+}
+put_tmpfiles() {
+    put_file "$HERE/ftccad.tmpfiles" "$TMPFILES" 0644 root:root
+    systemd-tmpfiles --create "$TMPFILES"
+}
+enabled() { systemctl is-enabled --quiet "$1" 2>/dev/null; }
+running() { systemctl is-active --quiet "$1" 2>/dev/null; }
+timer_ok() { enabled "$1" && running "$1"; }
+enable() { systemctl enable "$1"; }
+enable_now() { systemctl enable --now "$1"; }
+
+say ""
+say "Users (none of them has a password or can log in by itself):"
+step "group ftccad-cli, for the two AI program users" has_group add_group ftccad-cli
+step "user ftccad: runs the server; home $HOME_SERVER" has_user add_user ftccad "$HOME_SERVER" /usr/sbin/nologin
+step "user ftccad-claude: runs Claude Code and keeps its login; home $HOME_CLAUDE" \
+    has_user add_user ftccad-claude "$HOME_CLAUDE" /bin/bash ftccad-cli
+step "user ftccad-codex: runs Codex and keeps its login; home $HOME_CODEX" \
+    has_user add_user ftccad-codex "$HOME_CODEX" /bin/bash ftccad-cli
+
+say ""
+say "Folders:"
+step "$OPT (root, 0755)" dir_ok make_dir "$OPT" 755 root:root
+step "$BIN (root, 0755)" dir_ok make_dir "$BIN" 755 root:root
+step "$EMPTY (root, 0755)" dir_ok make_dir "$EMPTY" 755 root:root
+step "$EMPTY/claude: Claude Code starts in it and can't write to it (root, 0555, empty)" \
+    dir_ok make_dir "$EMPTY/claude" 555 root:root
+step "$EMPTY/codex: Codex starts in it and can't write to it (root, 0555, empty)" \
+    dir_ok make_dir "$EMPTY/codex" 555 root:root
+step "$ETC (root, 0755)" dir_ok make_dir "$ETC" 755 root:root
+step "$DATA: the database (ftccad only, 0700)" dir_ok make_dir "$DATA" 700 ftccad:ftccad
+step "$BACKUPS: the nightly copies (ftccad only, 0700)" dir_ok make_dir "$BACKUPS" 700 ftccad:ftccad
+step "$TMPFILES: makes /run/ftccad at every start (root:ftccad-cli, 1770), for run-cli's process ids" \
+    file_ok put_tmpfiles "$HERE/ftccad.tmpfiles" "$TMPFILES" 644 root:root
+
+say ""
+say "Downloads (pinned in versions.env):"
+step "uv $UV_VERSION from $UV_URL, checked against its .sha256 file and versions.env, to $UV" uv_ok get_uv
+step "Python $PYTHON_VERSION (uv's build, checked by uv) in $PYTHONS, and the server's own venv $VENV" \
+    python_ok make_venv
+step "the server from $REPO/server, with its packages from PyPI (pydantic, mcp 2.3.0, fastapi, uvicorn, websockets), into $VENV" \
+    server_ok install_server
+step "Codex $CODEX_VERSION from $CODEX_URL, checked against GitHub's digest and versions.env, to $CODEX_DIR/codex" \
+    codex_ok get_codex
+step "Claude Code $CLAUDE_VERSION from $CLAUDE_URL, checked against its manifest and versions.env, to $CLAUDE_DIR/claude" \
+    claude_ok get_claude
+step "$HOME_CODEX/.local/bin/codex -> $CODEX_CURRENT/codex, for the login" \
+    login_link_ok link_for_login ftccad-codex "$HOME_CODEX" codex
+step "$HOME_CLAUDE/.local/bin/claude -> $CLAUDE_CURRENT/claude, for the login" \
+    login_link_ok link_for_login ftccad-claude "$HOME_CLAUDE" claude
+step "$CLAUDE_SETTINGS: Claude Code does not update itself (env DISABLE_AUTOUPDATER=1)" \
+    claude_settings_ok claude_settings
+step "$HOME_CODEX/.codex: Codex's own folder, for its login (ftccad-codex only, 0700)" \
+    dir_ok make_dir "$HOME_CODEX/.codex" 700 ftccad-codex:ftccad-codex
+
+say ""
+say "Files:"
+for script in run-cli stop-cli ftccad-server; do
+    step "$BIN/$script (root, 0755)" file_ok put_file "$HERE/$script" "$BIN/$script" 755 root:root
+done
+step "$ENV_FILE: the settings, FTCCAD_MAX_JOBS=2 (kept as it is if it exists)" exists put_env "$ENV_FILE"
+step "$MCP_FILE: Claude Code's way to our tools on 127.0.0.1:8788, tool calls up to 2000 s" mcp_ok write_mcp
+step "$LINK -> $BIN/ftccad-server, so that ftccad-server works for every user" \
+    links_to ln_link "$LINK" "$BIN/ftccad-server"
+say ""
+say "Rights:"
+step "$SUDOERS (0440, checked with visudo first):" file_ok put_sudoers "$HERE/ftccad.sudoers" "$SUDOERS" 440 root:root
+grep -v '^#' "$HERE/ftccad.sudoers" | sed 's/^/            /'
+
+say ""
+say "Services:"
+for unit in ftccad-server.service ftccad-backup.service ftccad-backup.timer; do
+    step "$UNITS/$unit" file_ok put_unit "$HERE/$unit" "$UNITS/$unit" 644 root:root
+done
+if [ $PLAN = 0 ] && [ $RELOAD = 1 ]; then
+    systemctl daemon-reload
+fi
+step "ftccad-server.service enabled: starts at boot after Tailscale (started only after the logins, see below)" \
+    enabled enable ftccad-server.service
+step "ftccad-backup.timer enabled and started: a checked copy of the database every night at 03:30, the last 14 kept" \
+    timer_ok enable_now ftccad-backup.timer
+if running ftccad-server.service; then
+    if [ $PLAN = 1 ]; then
+        say "  change  the running server is restarted, if anything above changed"
+    elif [ $CHANGES -gt 0 ]; then
+        say "  doing   restart the running server"
+        systemctl restart ftccad-server.service
+    fi
+fi
+
+say ""
+if [ $PLAN = 1 ]; then
+    say "$CHANGES changes. Nothing has been changed."
+    if [ $PROBLEMS -gt 0 ]; then
+        say "$PROBLEMS problems (STOP above): install.sh would stop before changing anything."
+        exit 1
+    fi
+    say "To do it: sudo ./install.sh"
+    exit 0
+fi
+
+say "Installed. The server's address, to type in the app: $TAILSCALE_IP"
+say ""
+say "Next (see README.md):"
+say "  1. Log in Claude Code with Vlad's plan:  sudo -u ftccad-claude -i claude    (then /login, then /exit)"
+say "  2. Log in Codex with ChatGPT:            sudo -u ftccad-codex -i codex login --device-auth"
+say "  3. Check everything (about 7 minutes):   ftccad-server doctor --live"
+say "  4. Start the server:                     sudo systemctl start ftccad-server"
+say "  5. Let a laptop in:                      ftccad-server add-laptop NAME    (prints its key once)"

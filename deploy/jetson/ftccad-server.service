@@ -1,0 +1,22 @@
+[Unit]
+Description=FTC CAD server (the AI assistant of the FTC CAD app)
+# It listens on the Tailscale address, so it starts after Tailscale; the wrapper waits for the address.
+Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=ftccad
+Group=ftccad
+ExecStart=/opt/ftccad/bin/ftccad-server serve
+# It exits if it can't start, for example while the database is locked: then it is tried again.
+Restart=on-failure
+RestartSec=10
+# The server ends its AI programs itself (through stop-cli) before systemd ends what is left.
+KillMode=mixed
+TimeoutStopSec=20
+# No NoNewPrivileges, ProtectSystem, PrivateUsers or the like: the AI programs are started through
+# sudo, which those would break, and they run as their own users with their own limits.
+
+[Install]
+WantedBy=multi-user.target

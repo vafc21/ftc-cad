@@ -1,7 +1,12 @@
-"""Starts the AI programs, reads their lines, and ends them with everything they started."""
+"""Starts the AI programs, reads their lines, and ends them with everything they started.
+
+On the Jetson each program runs as its own Linux user (`sudo_launcher`, with run-cli and stop-cli of
+deploy/jetson); `local_launcher` runs it as this user, for tests and trying things on one computer.
+"""
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shutil
 import signal
@@ -9,6 +14,8 @@ import tempfile
 from asyncio.subprocess import PIPE, SubprocessStreamProtocol
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Protocol
+
+log = logging.getLogger(__name__)
 
 POLITE_S = 2.0   # how long a program may tidy up after SIGTERM
 FORCED_S = 1.0   # how long the system gets to clear away what was killed
@@ -102,6 +109,110 @@ async def local_launcher(job_id: str, cli: str, argv: list[str], env: dict[str, 
         shutil.rmtree(folder, ignore_errors=True)
         raise
     return _LocalProcess(transport, pipes, folder)
+
+# ---- as the program's own user, through sudo ----
+
+SUDO = "/usr/bin/sudo"
+RUN_CLI = "/opt/ftccad/bin/run-cli"
+STOP_CLI = "/opt/ftccad/bin/stop-cli"
+CLIS = ("claude", "codex")
+# What sudo lets through to run-cli; run-cli passes on only these too.
+PRESERVED_ENV = ("CAD_JOB_TOKEN", "MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT")
+STOP_CLI_S = POLITE_S + FORCED_S + 1   # stop-cli itself waits at most POLITE_S + FORCED_S
+SUDO_ENDS_S = 1.0                      # for sudo to end once its program has ended
+
+_cleaning: set[asyncio.Task] = set()   # starts that were cancelled, being undone
+
+
+def sudo_command(job_id: str, cli: str, argv: list[str], sudo: str = SUDO, run_cli: str = RUN_CLI) -> list[str]:
+    if cli not in CLIS:
+        raise ValueError(f"unknown program: {cli!r}")
+    return [sudo, "-n", "-u", f"ftccad-{cli}", "--preserve-env=" + ",".join(PRESERVED_ENV),
+            run_cli, job_id, cli, *argv]
+
+
+class _SudoProcess:
+    """The program as another user. This user can't signal it, nor sudo, so stop-cli ends it."""
+
+    def __init__(self, transport: asyncio.SubprocessTransport, pipes: _Pipes, stop_command: list[str]):
+        self.stdin, self.stdout, self.stderr = pipes.stdin, pipes.stdout, pipes.stderr
+        self._transport = transport
+        self._pipes = pipes
+        self._stop_command = stop_command
+        self._stopped = False
+
+    async def wait(self) -> int:
+        await asyncio.shield(self._pipes.ended)
+        return self._transport.get_returncode()
+
+    async def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            # Also after the program ended by itself: a helper it started may still run, and the
+            # pid file must go.
+            await _stop_cli(self._stop_command)
+            try:
+                await asyncio.wait_for(self.wait(), SUDO_ENDS_S)
+            except TimeoutError:
+                log.error("the program of job %s did not end when it was stopped", self._stop_command[-1])
+        finally:
+            self._transport.close()
+
+
+async def _stop_cli(command: list[str]) -> None:
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"}, cwd="/")
+    except OSError as error:
+        log.error("stop-cli for job %s did not start: %s", command[-1], type(error).__name__)
+        return
+    try:
+        code = await asyncio.wait_for(process.wait(), STOP_CLI_S)
+    except TimeoutError:
+        log.error("stop-cli for job %s did not end in time", command[-1])
+        return
+    if code != 0:
+        log.error("stop-cli for job %s ended with %d", command[-1], code)
+
+
+def sudo_launcher(sudo: str = SUDO, run_cli: str = RUN_CLI, stop_cli: str = STOP_CLI) -> Launcher:
+    """Runs each program as its own user (ftccad-claude, ftccad-codex) through run-cli. Raises
+    OSError if sudo can't be started; if sudo refuses, the program ends at once with sudo's words
+    on stderr."""
+
+    async def launch(job_id: str, cli: str, argv: list[str], env: dict[str, str]) -> Process:
+        command = sudo_command(job_id, cli, argv, sudo, run_cli)
+        stop_command = [sudo, "-n", "-u", f"ftccad-{cli}", stop_cli, job_id]
+        loop = asyncio.get_running_loop()
+        # Shielded: if the start is cancelled, sudo may already run, and only stop-cli can end it.
+        spawn = asyncio.ensure_future(loop.subprocess_exec(
+            lambda: _Pipes(loop), *command, stdin=PIPE, stdout=PIPE, stderr=PIPE,
+            cwd="/", env=env, start_new_session=True))
+        try:
+            transport, pipes = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            undo = asyncio.ensure_future(_undo_start(spawn, stop_command))
+            _cleaning.add(undo)
+            undo.add_done_callback(_cleaning.discard)
+            await asyncio.shield(undo)
+            raise
+        return _SudoProcess(transport, pipes, stop_command)
+
+    return launch
+
+
+async def _undo_start(spawn: asyncio.Future, stop_command: list[str]) -> None:
+    try:
+        transport, pipes = await spawn
+    except BaseException:   # nothing was started
+        return
+    await _SudoProcess(transport, pipes, stop_command).stop()
+
+
+# ---- reading ----
 
 async def lines(stream: asyncio.StreamReader) -> AsyncIterator[str]:
     """Whole lines. One longer than MAX_LINE is skipped, and not kept in memory."""

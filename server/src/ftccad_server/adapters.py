@@ -32,6 +32,22 @@ CODEX_DISABLED_FEATURES = (
 )
 _CODEX_DISABLE = [arg for feature in CODEX_DISABLED_FEATURES for arg in ("--disable", feature)]
 
+# Codex features that stay on with the list above and are known not to give the AI anything but our
+# tools (seen with `codex features list` on 0.164.0; Task 11 records the Jetson's own list in
+# deploy/jetson/README.md). `ftccad-server doctor` fails for any other feature that is on, so a new one
+# that comes with an update is looked at before it is used. Add a name here only after checking it.
+CODEX_ALLOWED_FEATURES = (
+    "api_key_cyber_access_programs", "api_key_model_discovery", "auth_elicitation", "bedrock_setup_wizard",
+    "browser_annotation_api", "cli_daybreak", "code_mode_host", "code_mode_interrupt", "collaboration_modes",
+    "compaction_image_budget", "content_item_kinds", "daemon_auto_start", "enable_request_compression",
+    "fast_mode", "guardian_approval", "guardian_reuse_parent_compaction", "in_app_chat", "in_app_dictation",
+    "in_app_updates", "in_app_voice", "incremental_tools", "instant_interrupt", "item_ids",
+    "mcp_oauth_refresh_coordination", "mentions_v2", "realtime_conversation", "resize_all_images", "sqlite",
+    "steer", "system_proxy_fallback", "terminal_resize_reflow", "tool_call_mcp_elicitation",
+    "tool_search_always_defer_mcp_tools", "tui_app_server", "ultrafast_mode", "unbounded_connection_retries",
+    "worktrees", "write_stdin_approval",
+)
+
 # Only these names are copied from the server's environment. Paid-key names and
 # things like ANTHROPIC_BASE_URL can therefore never reach a CLI.
 _ENV_ALLOW = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR")

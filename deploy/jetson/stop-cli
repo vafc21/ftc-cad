@@ -1,0 +1,58 @@
+#!/bin/bash
+# Ends the program that run-cli started for a job, and everything that program started. The server
+# runs it through sudo as the program's own user (see ftccad.sudoers), because the server's user
+# can't end another user's processes:
+#
+#     stop-cli JOB_ID
+#
+# First it asks politely (SIGTERM), after 2 seconds it kills (SIGKILL). Safe to run more than once,
+# and also before run-cli has started: then run-cli does not start the program at all.
+set -euo pipefail
+
+# ---- settings (the tests replace this block) ----
+RUN_DIR=/run/ftccad
+SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# ---- end of settings ----
+
+PATH=$SAFE_PATH
+export PATH
+POLITE_TICKS=40   # of 0.05 seconds: 2 seconds to tidy up
+FORCED_TICKS=20   # 1 second for the system to clear away what was killed
+
+fail() {
+    echo "stop-cli: $*" >&2
+    exit 2
+}
+
+[ $# -eq 1 ] || fail "usage: stop-cli JOB_ID"
+job=$1
+case $job in
+    '' | *[!A-Za-z0-9-]*) fail "the job id must be letters, digits and dashes" ;;
+esac
+[ ${#job} -le 64 ] || fail "the job id is too long"
+pidfile=$RUN_DIR/$job.pid
+mark=$RUN_DIR/$job.stop
+
+# The mark first, then the pid file: see run-cli.
+: >"$mark"
+[ -f "$pidfile" ] || exit 0
+group=$(cat "$pidfile")
+case $group in
+    '' | *[!0-9]*) fail "the pid file of job $job is damaged" ;;
+esac
+
+ends_within() {
+    local ticks=$1
+    while kill -0 -- "-$group" 2>/dev/null; do
+        [ "$ticks" -gt 0 ] || return 1
+        ticks=$((ticks - 1))
+        sleep 0.05
+    done
+    return 0
+}
+
+if kill -s TERM -- "-$group" 2>/dev/null && ! ends_within $POLITE_TICKS; then
+    kill -s KILL -- "-$group" 2>/dev/null || true
+    ends_within $FORCED_TICKS || true
+fi
+rm -f "$pidfile" "$mark"

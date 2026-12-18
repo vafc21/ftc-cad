@@ -1,0 +1,44 @@
+#!/bin/bash
+# The ftccad-server command on the Jetson: serve, doctor, add-laptop NAME, remove-laptop NAME, backup.
+# It always runs as the ftccad user (through sudo when someone else types it), with the settings in
+# /etc/ftccad/ftccad.env. Laptops connect to this computer's Tailscale address unless that file sets one.
+set -euo pipefail
+
+ENV_FILE=/etc/ftccad/ftccad.env
+VENV=/opt/ftccad/venv
+SERVER_USER=ftccad
+
+if [ "$(id -un)" != "$SERVER_USER" ]; then
+    exec sudo -u "$SERVER_USER" -- "$(readlink -f "$0")" "$@"
+fi
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -a
+# shellcheck source=ftccad.env
+. "$ENV_FILE"
+set +a
+
+if [ -z "${FTCCAD_PUBLIC_HOST:-}" ]; then
+    tries=1
+    if [ "${1:-}" = serve ]; then
+        tries=60   # just after a start of the Jetson Tailscale may need a while
+    fi
+    address=
+    for try in $(seq "$tries"); do
+        address=$(tailscale ip -4 2>/dev/null | head -n 1) || address=
+        if [ -n "$address" ]; then
+            break
+        fi
+        if [ "$try" -lt "$tries" ]; then
+            sleep 2
+        fi
+    done
+    if [ -n "$address" ]; then
+        export FTCCAD_PUBLIC_HOST=$address
+    elif [ "${1:-}" = serve ]; then
+        echo "Tailscale has no address for this computer yet; the server can't start." >&2
+        exit 1
+    fi
+fi
+cd /
+exec "$VENV/bin/ftccad-server" "$@"

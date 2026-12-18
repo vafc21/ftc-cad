@@ -1,4 +1,4 @@
-"""The `ftccad-server` command: run the server, add and remove laptops."""
+"""The `ftccad-server` command: run the server, add and remove laptops, check the server, back it up."""
 from __future__ import annotations
 
 import argparse
@@ -10,12 +10,13 @@ import sqlite3
 import sys
 import traceback
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 
 from .adapters import Adapter, ClaudeAdapter, CodexAdapter
-from .config import DB_NAME, ConfigError, Settings, data_dir_from_env
-from .launch import local_launcher
+from .config import DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env
+from .launch import Launcher, sudo_launcher
 from .protocol import clean_text
-from .store import NameInUse, Store
+from .store import LayoutNotKnown, NameInUse, Store
 
 
 class LogFormat(logging.Formatter):
@@ -37,7 +38,7 @@ def _set_up_logging() -> None:
     logging.getLogger("ftccad_server").setLevel(logging.INFO)
 
 
-def run_server(settings: Settings, adapters: Mapping[str, Adapter]) -> None:
+def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher) -> None:
     """Runs until Ctrl+C or SIGTERM."""
     _set_up_logging()   # before the app is built
     from .app import create_app, serve   # not needed, and slow to load, for the other commands
@@ -46,7 +47,7 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter]) -> None:
         stop = asyncio.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             asyncio.get_running_loop().add_signal_handler(sig, stop.set)
-        await serve(create_app(settings, adapters, local_launcher), settings, stop)
+        await serve(create_app(settings, adapters, launch), settings, stop)
 
     asyncio.run(run())
 
@@ -57,6 +58,10 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("serve", help="run the server until it is stopped")
     sub.add_parser("add-laptop", help="let a laptop connect; prints its key once").add_argument("name")
     sub.add_parser("remove-laptop", help="stop a laptop's key from working").add_argument("name")
+    doctor = sub.add_parser("doctor", help="check that the installed server is ready; exit code 0 if it is")
+    doctor.add_argument("--live", action="store_true",
+                        help="also send one small request to each AI program (about 7 minutes; uses the plans a little)")
+    sub.add_parser("backup", help="save a checked copy of the database; the last 14 are kept")
     return parser
 
 
@@ -66,9 +71,19 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
     try:
         if args.command == "serve":
             settings = Settings.from_env(env)
-            run_server(settings, {"claude": ClaudeAdapter(), "codex": CodexAdapter(settings.mcp_port)})
+            run_server(settings, {"claude": ClaudeAdapter(), "codex": CodexAdapter(settings.mcp_port)}, sudo_launcher())
             return 0
+        if args.command == "doctor":
+            from . import doctor
+            _set_up_logging()
+            return doctor.main(env, live=args.live)
         db_path = data_dir_from_env(env) / DB_NAME
+        if args.command == "backup":
+            if not db_path.exists():   # do not make one just to copy it
+                print("No database yet: nothing to back up.")
+                return 0
+            print(f"Saved {Store(db_path).backup(backup_dir_from_env(env), datetime.now(UTC))}.")
+            return 0
         name = clean_text(args.name).strip()   # Linux allows arguments that can't be printed
         if args.command == "add-laptop":
             key = Store(db_path).add_laptop(name)
@@ -79,7 +94,7 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
         else:  # no database yet means no laptops; do not create the folder just to say so
             print(f"No laptop named {name} is active.", file=sys.stderr)
             return 1
-    except (ConfigError, NameInUse, ValueError) as error:
+    except (ConfigError, NameInUse, LayoutNotKnown, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
     except (OSError, sqlite3.Error) as error:

@@ -1,0 +1,10 @@
+[Unit]
+Description=FTC CAD: a copy of the database every night
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+# A night when the Jetson was off is made up for at the next start.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
