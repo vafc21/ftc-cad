@@ -1,12 +1,12 @@
 import { type KeyboardEvent, useRef } from "react";
 import { flushSync } from "react-dom";
-import { NO_TAILSCALE } from "../lib/serverClient";
 import { type SessionState, isFinal } from "../state/session";
 import { type Workspace, type WorkspaceState, openSession, whyNotSend } from "../state/workspace";
 import { Chat } from "./Chat";
 import type { View } from "./Design";
 import { ModelPicker } from "./ModelPicker";
 import { Strip } from "./Strip";
+import { Trouble } from "./Trouble";
 import { UsageLine } from "./UsageLine";
 
 interface Props {
@@ -34,8 +34,8 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings }
           }}
         />
       )}
-      {connection !== "on" && (
-        <Connection connection={connection} keyProblem={state.keyProblem} onOpenSettings={onOpenSettings} />
+      {connection !== "on" && !(session && isTrouble(connection)) && (
+        <Connection state={state} workspace={workspace} onOpenSettings={onOpenSettings} />
       )}
       {!session && !isOpening && (
         <>
@@ -49,23 +49,24 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings }
   );
 }
 
-/** Why there is no assistant right now. */
-function Connection({
-  connection,
-  keyProblem,
-  onOpenSettings,
-}: {
-  connection: Exclude<WorkspaceState["connection"], "on">;
-  keyProblem: string | null;
-  onOpenSettings: () => void;
-}) {
+const isTrouble = (connection: WorkspaceState["connection"]) => connection === "off" || connection === "no_tailscale";
+
+/** Why there is no assistant right now. With a project open, the block tells it. */
+function Connection({ state, workspace, onOpenSettings }: Pick<Props, "state" | "workspace" | "onOpenSettings">) {
+  const { connection, keyProblem, nextTry } = state;
+  if (connection === "on") return null;
+  if (connection === "off" || connection === "no_tailscale") {
+    return (
+      <div className="connection trouble-box">
+        <Trouble connection={connection} nextTry={nextTry} isRunning={false} onTryNow={() => workspace.tryNow()} />
+      </div>
+    );
+  }
   const text = {
     none:
       keyProblem ??
       "The assistant runs on your server. Enter the server's address and this laptop's key to use it.",
     connecting: "Connecting to the server.",
-    off: "The server can't be reached. The app keeps trying.",
-    no_tailscale: NO_TAILSCALE,
     bad_key: "The server doesn't know this laptop's key. Enter a new one in the settings.",
   }[connection];
   return (
@@ -108,7 +109,8 @@ function Dock({ session, state, workspace, view }: DockProps) {
     <div className="dock" ref={dock}>
       <Strip
         session={session}
-        isOn={isOn}
+        connection={state.connection}
+        nextTry={state.nextTry}
         workspace={workspace}
         seen={view?.id === session.project.id && view.source === proposal?.source ? view.step : "drawing"}
         onDecided={backToMessage}

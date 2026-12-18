@@ -152,6 +152,8 @@ export class ServerClient {
   #connection: Connection | null = null;
   #failedTries = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
+  /** When it tries to connect next, by this computer's clock. `null` while it is connected or trying. */
+  nextTryAt: number | null = null;
   #waiting = new Map<string, ClientMessage>();
 
   constructor({ url, key }: { url: string; key: string }) {
@@ -180,6 +182,14 @@ export class ServerClient {
   close(): void {
     this.#leave();
     this.status = "off";
+  }
+
+  /** Tries to connect at once, rather than when the wait is over. */
+  tryNow(): void {
+    if (this.nextTryAt === null) return;
+    clearTimeout(this.#timer);
+    this.nextTryAt = null;
+    void this.#open();
   }
 
   /**
@@ -336,13 +346,18 @@ export class ServerClient {
     if (Date.now() - openedAt >= WORKED_MS) this.#failedTries = 0;
     if (status !== "bad_key") {
       const wait = WAITS_MS[Math.min(this.#failedTries++, WAITS_MS.length - 1)];
-      this.#timer = setTimeout(() => void this.#open(), wait);
+      this.nextTryAt = Date.now() + wait;
+      this.#timer = setTimeout(() => {
+        this.nextTryAt = null;
+        void this.#open();
+      }, wait);
     }
     this.#setStatus(status);
   }
 
   #leave(): void {
     clearTimeout(this.#timer);
+    this.nextTryAt = null;
     const id = this.#connection?.id;
     this.#connection = null;
     if (id !== undefined) closeSocket(id);

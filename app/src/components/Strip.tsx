@@ -4,14 +4,16 @@ import { whatChanged } from "../lib/changes";
 import { minutes } from "../lib/format";
 import type { JobState } from "../lib/protocol";
 import { type Job, type Proposal, type SessionState, baseReport, failureText, isFinal } from "../state/session";
-import type { Workspace } from "../state/workspace";
+import type { Workspace, WorkspaceState } from "../state/workspace";
 import type { View } from "./Design";
 import { FailedIcon } from "./FailedIcon";
+import { Trouble } from "./Trouble";
 import { useMinutes } from "./useMinutes";
 
 interface Props {
   session: SessionState;
-  isOn: boolean;
+  connection: WorkspaceState["connection"];
+  nextTry: WorkspaceState["nextTry"];
   workspace: Workspace;
   /** How far the 3D view is with the change. */
   seen: View["step"];
@@ -32,18 +34,23 @@ const SEEN = {
   failed: "",
 };
 
-export function Strip({ session, isOn, workspace, seen, onDecided }: Props) {
+export function Strip({ session, connection, nextTry, workspace, seen, onDecided }: Props) {
   const { isSending, job, proposal, notice, newer, draft } = session;
+  const isOn = connection === "on";
+  const trouble = connection === "off" || connection === "no_tailscale" ? connection : null;
   const isRunning = !isSending && !!job && !isFinal(job.state);
   const isReady = !isSending && !isRunning && !!proposal;
   const hasFailed = !isSending && !isRunning && !proposal && job?.state === "failed";
   const isOffered = !proposal && !!newer && !isSending && !isRunning; // the running job is based on this one
   const isUnchecked = isOn && session.isUnchecked;
-  const isEmpty = ![isSending, isRunning, isReady, hasFailed, notice, isOffered, isUnchecked].some(Boolean);
+  const isEmpty = ![trouble, isSending, isRunning, isReady, hasFailed, notice, isOffered, isUnchecked].some(Boolean);
   const state = isSending ? "Sending" : isRunning ? (job.isStopping ? "Stopping" : RUNNING[job.state]) : null;
 
   return (
     <div className={isEmpty ? "strip empty" : "strip"}>
+      {trouble && (
+        <Trouble connection={trouble} nextTry={nextTry} isRunning={isRunning} onTryNow={() => workspace.tryNow()} />
+      )}
       <div className="line">
         {/* It is always there, so that screen readers notice what changes in it. */}
         <p role="status">

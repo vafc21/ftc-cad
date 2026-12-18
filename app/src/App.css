@@ -426,6 +426,19 @@ input:disabled {
   justify-items: start;
 }
 
+/* As the top of the block, also where there is no block yet. */
+.trouble-box {
+  justify-items: stretch;
+  padding: 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--control);
+}
+
+.trouble svg {
+  flex: none;
+}
+
 /* ---- chat ---- */
 
 .chat {

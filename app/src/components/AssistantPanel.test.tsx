@@ -516,14 +516,49 @@ test("a server that can't be reached, and a key that it doesn't know, are told i
   await message.fill("hello");
   server.isUp = false;
   server.drop();
-  await expect.element(page.getByText("The server can't be reached. The app keeps trying.")).toBeVisible();
+  const top = page.getByRole("status").filter({ hasText: "Can't reach the server." });
+  await expect.element(top).toBeVisible();
+  expect(top.element().closest(".dock .strip")).not.toBeNull(); // not a line of the chat
+  expect(top.element().closest(".trouble")!.querySelector("svg")).not.toBeNull();
+  await expect.element(page.getByText(/^Trying again (in \d+ s|now)\.$/)).toBeVisible();
   await expect.element(sendButton).toBeDisabled();
   await expect.element(message).toHaveValue("hello");
+  const attempts = server.attempts;
+  await page.getByRole("button", { name: "Try now" }).click();
+  await vi.waitFor(() => expect(server.attempts).toBeGreaterThan(attempts));
   server.isUp = true;
   server.key = "another-key";
+  await page.getByRole("button", { name: "Try now" }).click();
   await expect.element(page.getByText(/doesn't know this laptop's key/)).toBeVisible();
+  expect(top.query()).toBeNull();
   await page.getByRole("button", { name: "Open settings" }).click();
   expect(openSettings).toHaveBeenCalledOnce();
+});
+
+test("the seconds until the next try count down", async () => {
+  await opened();
+  server.isUp = false;
+  server.drop();
+  const seconds = () => Number(/in (\d+) s/.exec(document.querySelector(".dock .strip")!.textContent!)?.[1] ?? 0);
+  await vi.waitFor(() => expect(seconds()).toBeGreaterThanOrEqual(2), { timeout: 6000 });
+  const first = seconds();
+  await vi.waitFor(() => expect(seconds()).toBe(first - 1), { timeout: 1500 });
+});
+
+test("while a job runs it says that the job goes on without this laptop", async () => {
+  await opened();
+  await send("make a plate");
+  server.send(state("running"));
+  await expect.element(stopButton).toBeVisible();
+  server.isUp = false;
+  server.drop();
+  const goesOn = page.getByText("The job goes on on the server and waits up to 30 min for this laptop.");
+  await expect.element(goesOn).toBeVisible();
+  server.hasTailscale = false;
+  await expect.element(page.getByText("Not connected.", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("Turn on Tailscale on this laptop.", { exact: false })).toBeVisible();
+  await expect.element(goesOn).toBeVisible();
+  expect(page.getByRole("button", { name: "Try now" }).query()).toBeNull();
 });
 
 test("without Tailscale it says what to do", async () => {
@@ -531,7 +566,8 @@ test("without Tailscale it says what to do", async () => {
   workspace = new Workspace({ runDesign, takePictures });
   workspace.start();
   await render(<Panel />);
-  await expect.element(page.getByText("Turn on Tailscale to reach the server.")).toBeVisible();
+  await expect.element(page.getByText("Turn on Tailscale on this laptop.", { exact: false })).toBeVisible();
+  await expect.element(page.getByText("Not connected.", { exact: true })).toBeVisible();
 });
 
 test("a refused message stays in the box, with the reason", async () => {

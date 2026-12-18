@@ -30,6 +30,8 @@ export interface WorkspaceState {
   keyProblem: string | null;
   /** "none": there is no address or no key yet. "connecting": the first try is not over. */
   connection: "none" | "connecting" | Status;
+  /** When the app tries to reach the server next, by this computer's clock. `null`: now, or never. */
+  nextTry: number | null;
   models: Model[];
   projects: ProjectInfo[];
   openId: string | null;
@@ -105,6 +107,7 @@ export class Workspace {
     keepsKey: true,
     keyProblem: null,
     connection: "none",
+    nextTry: null,
     models: [],
     projects: [],
     openId: null,
@@ -235,6 +238,12 @@ export class Workspace {
 
   // ---- connection ----
 
+  /** Rather than wait for the next try. */
+  tryNow(): void {
+    this.#client?.tryNow();
+    this.#set({ nextTry: null });
+  }
+
   /** A message that is on its way is still given up on after its time. */
   #disconnect(): void {
     this.#client?.close();
@@ -246,7 +255,7 @@ export class Workspace {
   }
 
   #connectionIs(status: Status): void {
-    this.#set({ connection: status });
+    this.#set({ connection: status, nextTry: this.#client?.nextTryAt ?? null });
     clearTimeout(this.#timers.retry);
     clearTimeout(this.#timers.usage);
     if (status === "on") {

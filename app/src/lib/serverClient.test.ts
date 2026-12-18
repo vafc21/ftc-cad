@@ -113,6 +113,25 @@ test("it waits 1, 2, 4, 8 and then 15 seconds between its tries", async () => {
   expect(client.status).toBe("off");
 });
 
+test("it tells when it tries next, and tries at once when asked to", async () => {
+  server.isUp = false;
+  client.connect();
+  await seconds(0);
+  expect(client.nextTryAt).toBe(Date.now() + 1000);
+  await seconds(1 + 2 + 4);
+  expect(client.nextTryAt).toBe(Date.now() + 8000);
+  const before = server.attempts;
+  server.isUp = true;
+  client.tryNow();
+  await seconds(0);
+  expect(server.attempts).toBe(before + 1);
+  expect(client.status).toBe("on");
+  expect(client.nextTryAt).toBeNull();
+  client.tryNow(); // nothing to do
+  await seconds(0);
+  expect(server.attempts).toBe(before + 1);
+});
+
 test("after a connection that worked it starts again with 1 second", async () => {
   server.isUp = false;
   client.connect();

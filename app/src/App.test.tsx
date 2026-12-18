@@ -98,6 +98,10 @@ test("a server that is off leaves the example, until it is back", async () => {
   await render(<App />);
   await expect.element(size("the plate")).toBeVisible();
   await expect.element(page.getByText("Server: off")).toBeVisible();
+  server.hasTailscale = false; // the laptop's side
+  await page.getByRole("button", { name: "Try now" }).click();
+  await expect.element(page.getByText("Server: Tailscale is off")).toBeVisible();
+  server.hasTailscale = true;
   server.isUp = true;
   await expect.element(size("claw 1")).toBeVisible();
 });
