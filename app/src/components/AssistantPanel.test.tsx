@@ -129,11 +129,16 @@ test("after Stop and after Use this message again, the message box has the focus
   await opened();
   await send("make a plate");
   server.send(state("running"));
-  await stopButton.click();
+  await expect.element(stopButton).toBeEnabled();
+  stopButton.element().focus();
+  await userEvent.keyboard("{Enter}");
+  expect(server.receivedOf("job.stop")).toHaveLength(1);
   await expect.element(message).toHaveFocus();
   server.send(state("failed", "The model broke."));
   const again = page.getByRole("button", { name: "Use this message again" });
-  await again.click();
+  await expect.element(again).toBeVisible();
+  again.element().focus();
+  await userEvent.keyboard("{Enter}");
   await expect.element(message).toHaveValue("make a plate");
   await expect.element(message).toHaveFocus();
 });
