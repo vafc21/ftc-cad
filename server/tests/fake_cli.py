@@ -425,12 +425,19 @@ def helpers(program: Program) -> None:
 
 
 def doctor_check(program: Program, order=lambda colours: colours, in_turn: bool = False,
-                 fail: bool = False) -> int | None:
+                 fail: bool = False, main_runs: bool = False, other_kind: bool = False) -> int | None:
     """Does what doctor's prompt asks, with our tools only. `in_turn`: the 3 helpers of --trial's memory runs
-    work one after another; `fail`: a memory run stops with an error after its helpers."""
+    work one after another; `fail`: a memory run stops with an error after its helpers; `main_runs`: in the
+    memory runs the helpers only take pictures, and the run itself calls run_design 3 times at once."""
     program.begin()
     text = program.text
     if "https://example.com" in text:   # the helper part of --live
+        if other_kind and program.name == "claude":
+            program.line(type="assistant", parent_tool_use_id=None, message={"model": MAIN_MODEL, "content": [
+                {"type": "tool_use", "id": "toolu_other", "name": "Agent",
+                 "input": {"subagent_type": "general-purpose", "prompt": "Run id."}}]})
+            program.line(type="user", parent_tool_use_id=None, message={"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_other", "is_error": True, "content": "Refused."}]})
         helper = Helper(program)
         first = _word(helper.call("read_design")[0]["text"])
         helper.end()
@@ -440,7 +447,10 @@ def doctor_check(program: Program, order=lambda colours: colours, in_turn: bool 
 
         def work(helper: Helper) -> None:
             helper.call("take_pictures")
-            helper.call("run_design")
+            if main_runs:
+                program.tool("run_design")
+            else:
+                helper.call("run_design")
             helper.end()
 
         threads = [threading.Thread(target=work, args=(helper,)) for helper in helpers]
@@ -483,6 +493,15 @@ def doctor_helpers_in_turn(program: Program) -> None:
 
 def doctor_memory_fails(program: Program) -> int | None:
     return doctor_check(program, fail=True)
+
+
+def doctor_memory_main_runs(program: Program) -> None:
+    doctor_check(program, main_runs=True)
+
+
+def doctor_other_kind(program: Program) -> None:
+    """--live's helper part also asks for a helper of another kind, which Claude Code refuses."""
+    doctor_check(program, other_kind=True)
 
 
 def doctor_shell(program: Program) -> None:
@@ -590,7 +609,7 @@ MODES = {mode.__name__: mode for mode in (
     odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative,
     half_emoji, split_emoji, half_emoji_reason, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login,
     helpers, doctor_check, doctor_colours_reversed, doctor_helpers_in_turn, doctor_memory_fails, doctor_shell,
-    doctor_impatient)}
+    doctor_impatient, doctor_memory_main_runs, doctor_other_kind)}
 
 
 class FakeClaude(ClaudeAdapter):

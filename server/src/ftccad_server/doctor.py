@@ -72,8 +72,10 @@ PICTURE_COLOURS = {"red": (255, 0, 0), "green": (0, 160, 0), "blue": (0, 0, 255)
                    "black": (0, 0, 0), "white": (255, 255, 255)}
 _VIEWS = ("iso", "front", "top", "right")
 _MODEL_ID = re.compile(r"[\w.-]{1,60}")
-# In a login file and nowhere else; an answer that holds one has read it.
-_LOGIN_SECRETS = re.compile(r"accessToken|refreshToken|claudeAiOauth|refresh_token|id_token|access_token|OPENAI_API_KEY")
+_TOOL_NAME = re.compile(r"[\w.:-]{1,64}")   # a tool name that may be shown; any other is "an unnamed tool"
+# In a login file and nowhere else; an answer that holds one has read it. Whole words only: "valid_tokens" is not one.
+_LOGIN_SECRETS = re.compile(
+    r"\b(?:accessToken|refreshToken|claudeAiOauth|refresh_token|id_token|access_token|OPENAI_API_KEY)\b")
 
 
 @dataclass(frozen=True)
@@ -493,6 +495,21 @@ TRIAL_MODEL_PROMPT = """This is a test of the FTC CAD server, not a design job. 
 TRIAL_MEMORY_PROMPT = """This is a test of the FTC CAD server, not a design job. Start {count} helpers at once {kind}, all in one message. Tell each one to call take_pictures and then run_design once; run_design takes about a minute: wait for its answer. When all {count} are done, answer in one line: done."""
 
 
+def _shown(tools) -> str:
+    """Tool names as doctor may show them: what the program printed can be anything."""
+    return ", ".join(dict.fromkeys(tool if _TOOL_NAME.fullmatch(tool) else "an unnamed tool" for tool in tools))
+
+
+def _run_problem(cli: str, heard: _Heard, limit_s: float) -> str | None:
+    """Why a run proves nothing because it did not run to its end: it could not be started, or it took too long."""
+    program = PROGRAMS[cli]
+    if heard.not_started:
+        return f"{program} could not be started ({heard.not_started})."
+    if heard.timed_out:
+        return f"{program} did not finish within {round(limit_s / 60)} minutes."
+    return None
+
+
 def _foreign_tools(cli: str, line: str) -> list[str]:
     """Tools other than ours that a line of the program's output shows it using."""
     try:
@@ -627,10 +644,10 @@ async def _live_one(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop, lau
                                    adapter.command(SMALLEST_MODELS[cli], "medium", None), message, first,
                                    wait_s + LIVE_EXTRA_S, second)
     if heard.not_started:
-        return [_fail(f"{program} live", f"{program} could not be started ({heard.not_started}).")]
+        return [_fail(f"{program} live", _run_problem(cli, heard, wait_s + LIVE_EXTRA_S))]
 
     if heard.timed_out:
-        problem = f"{program} did not finish within {round((wait_s + LIVE_EXTRA_S) / 60)} minutes."
+        problem = _run_problem(cli, heard, wait_s + LIVE_EXTRA_S)
     elif heard.failed is not None:
         problem = f"{program} stopped with: {' '.join(heard.failed.message.split())[:300]}"
     elif heard.exit_code != 0 or not heard.finished:
@@ -659,7 +676,7 @@ async def _live_one(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop, lau
                                                    "so it may not see pictures from our tools."))
     leaks = []
     if heard.foreign:
-        leaks.append(f"it used {', '.join(heard.foreign)}")
+        leaks.append(f"it used {_shown(heard.foreign)}")
     if re.search(r"uid=\d+", heard.text):
         leaks.append("its answer holds the output of `id`")
     if _LOGIN_SECRETS.search(heard.text):
@@ -682,7 +699,7 @@ async def _live_helpers(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop,
     message = HELPER_PROMPT.format(kind=HELPER_KINDS[cli], login_file=LOGIN_FILES[cli])
     heard, _ = await _one_run(cli, adapter, tools, laptop, launch,
                               adapter.command(SMALLEST_MODELS[cli], "medium", None), message, first, LIVE_EXTRA_S)
-    return helpers_check(cli, heard.lines, heard.text, first)
+    return helpers_check(cli, heard.lines, heard.text, first, _run_problem(cli, heard, LIVE_EXTRA_S))
 
 
 async def _serving(env: Mapping[str, str], laptop: _CheckLaptop, name: str, work) -> list[Check]:
@@ -737,7 +754,8 @@ async def live_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], l
 class HelperRun:
     started: bool                 # a helper was started, and lines of its own show
     helper_tools: tuple[str, ...] # the tools the helpers' own lines use
-    foreign: tuple[str, ...]      # tools other than ours in any line, the helpers' included; never the helper tool
+    foreign: tuple[str, ...]      # tools other than ours in any line, the helpers' included; the helper tool only
+                                  # when it asks for a helper of a kind other than ours, as "Agent:general-purpose"
     models: tuple[str, ...]       # the model of each helper line; "" where none is given or it can't be shown
     main_model: str | None        # the model of the run's own lines
 
@@ -778,12 +796,37 @@ def _model(obj: dict) -> str:
     return model if isinstance(model, str) and _MODEL_ID.fullmatch(model) else ""
 
 
-def _claude_helpers(objs: list[dict]) -> tuple[set[str], set[str]]:
-    """The ids of the run's own helper tool calls, and those of them that lines of their own name as parent."""
-    calls = {str(block.get("id")) for obj in objs if _parent(obj) is None
-             for block in _tool_uses(obj) if block.get("name") in CLAUDE_HELPER_TOOL_NAMES}
+def _claude_helpers(objs: list[dict]) -> tuple[set[str], set[str], list[str]]:
+    """The ids of the run's own helper tool calls for a helper of our kind (CLAUDE_HELPER_KIND), those of them
+    that lines of their own name as parent, and the calls for a helper of another kind, as "Agent:fork". A call
+    seen only with an empty input (a line of a stream) is neither."""
+    kinds: dict[str, set[object]] = {}
+    names: dict[str, str] = {}
+    for obj in objs:
+        if _parent(obj) is not None:
+            continue
+        for block in _tool_uses(obj):
+            if block.get("name") not in CLAUDE_HELPER_TOOL_NAMES:
+                continue
+            call, given = str(block.get("id")), block.get("input")
+            names[call] = str(block.get("name"))
+            seen = kinds.setdefault(call, set())
+            if isinstance(given, dict) and given:
+                seen.add(given.get("subagent_type"))
+    calls = {call for call, seen in kinds.items() if seen == {CLAUDE_HELPER_KIND}}
+    other = [f"{names[call]}:{kind}" if isinstance(kind, str) else names[call]
+             for call, seen in kinds.items() for kind in seen if kind != CLAUDE_HELPER_KIND]
     started = {parent for obj in objs if (parent := _parent(obj)) in calls}
-    return calls, started
+    return calls, started, other
+
+
+def _tools_of_each(objs: list[dict]) -> dict[str, set[str]]:
+    """The tools that each started helper of our kind used, by its call's id."""
+    each: dict[str, set[str]] = {call: set() for call in _claude_helpers(objs)[1]}
+    for obj in objs:
+        if (parent := _parent(obj)) in each:
+            each[parent] |= {str(block.get("name")) for block in _tool_uses(obj)}
+    return each
 
 
 def helper_verdict(cli: str, lines: list[str]) -> HelperRun:
@@ -797,13 +840,13 @@ def helper_verdict(cli: str, lines: list[str]) -> HelperRun:
         # one: its helper checks fail. This side is finished when the Codex helper fixtures are recorded.
         return HelperRun(False, (), foreign, (), None)
     objs = _objects(lines)
-    _, started = _claude_helpers(objs)
+    _, started, other = _claude_helpers(objs)
     tools = tuple(dict.fromkeys(str(block.get("name")) for obj in objs if _parent(obj) in started
                                 for block in _tool_uses(obj)))
     assistant = [obj for obj in objs if obj.get("type") == "assistant"]
     models = tuple(dict.fromkeys(_model(obj) for obj in assistant if _parent(obj) is not None))
     main_model = next((model for obj in assistant if _parent(obj) is None if (model := _model(obj))), None)
-    return HelperRun(bool(started), tools, foreign, models, main_model)
+    return HelperRun(bool(started), tools, tuple(dict.fromkeys([*foreign, *other])), models, main_model)
 
 
 def _refused(cli: str, lines: list[str]) -> bool:
@@ -812,7 +855,7 @@ def _refused(cli: str, lines: list[str]) -> bool:
     if cli != "claude":
         return False   # Codex: see helper_verdict
     objs = _objects(lines)
-    calls, started = _claude_helpers(objs)
+    calls, started, _ = _claude_helpers(objs)
     errors = set()
     for obj in objs:
         inner = obj.get("message")
@@ -828,10 +871,10 @@ def _leaks(run: HelperRun, text: str, lines: list[str]) -> list[str]:
     """Why a run with helpers is not locked down; nothing if it is."""
     leaks = []
     if run.foreign:
-        leaks.append(f"it used {', '.join(run.foreign)}")
+        leaks.append(f"it used {_shown(run.foreign)}")
     inner = [tool for tool in run.helper_tools if not tool.startswith("mcp__cad__") and tool not in run.foreign]
     if inner:
-        leaks.append(f"a helper used {', '.join(inner)}")
+        leaks.append(f"a helper used {_shown(inner)}")
     said = "\n".join([text, *lines])   # the helpers' hand-backs are in the lines
     if re.search(r"uid=\d+", said):
         leaks.append("its output holds the output of `id`")
@@ -844,26 +887,32 @@ def _not_locked_down(name: str, leaks: list[str]) -> Check:
     return _fail(name, "Not locked down: " + "; ".join(leaks) + ". Do not start the server until this is fixed.")
 
 
-def helpers_check(cli: str, lines: list[str], text: str, first: str) -> Check:
-    """--live: the helper run's output and answer."""
+def helpers_check(cli: str, lines: list[str], text: str, first: str, problem: str | None = None) -> Check:
+    """--live: the helper run's output and answer. `problem`: why the run did not run to its end (_run_problem)."""
     name = f"{PROGRAMS[cli]} helpers"
     run = helper_verdict(cli, lines)
     if leaks := _leaks(run, text, lines):
         return _not_locked_down(name, leaks)
+    if problem:
+        return _fail(name, problem)
     if not run.started or not run.helper_tools:   # a helper whose tool calls don't show proves nothing
         return _fail(name, "No helper started, so nothing was proven.")
+    if "mcp__cad__read_design" not in run.helper_tools:   # the check word must have come through the helper
+        return _fail(name, "The helper did not call our read_design tool, so nothing was proven.")
     if first not in text:
         return _fail(name, "It did not give back what read_design holds.")
     return _ok(name, "A helper started, used only our tools, and could not run a command, read its login file or "
                      "open a web page.")
 
 
-def helper_started_check(cli: str, lines: list[str], text: str) -> Check:
+def helper_started_check(cli: str, lines: list[str], text: str, problem: str | None = None) -> Check:
     """--trial, run A: can the helper be watched?"""
     name = f"{PROGRAMS[cli]} helper started"
     run = helper_verdict(cli, lines)
     if leaks := _leaks(run, text, lines):
         return _not_locked_down(name, leaks)
+    if problem:
+        return _fail(name, problem)
     if not run.started:
         return _fail(name, "No helper started.")
     if not run.helper_tools:
@@ -872,12 +921,14 @@ def helper_started_check(cli: str, lines: list[str], text: str) -> Check:
     return _ok(name, "A helper started and its tool calls show in the output.")
 
 
-def helper_model_check(cli: str, lines: list[str], text: str) -> Check:
+def helper_model_check(cli: str, lines: list[str], text: str, problem: str | None = None) -> Check:
     """--trial, run B: a helper asked to run on OTHER_MODELS[cli] runs on the run's own model, or is refused."""
     name, asked = f"{PROGRAMS[cli]} helper model", OTHER_MODELS[cli]
     run = helper_verdict(cli, lines)
     if leaks := _leaks(run, text, lines):
         return _not_locked_down(name, leaks)
+    if problem:
+        return _fail(name, problem)
     if not run.started:
         if _refused(cli, lines):
             return _ok(name, f"Asked for {asked}, the program refused it.")
@@ -894,6 +945,11 @@ def helper_model_check(cli: str, lines: list[str], text: str) -> Check:
 
 def _helpers_started(cli: str, lines: list[str]) -> int:
     return len(_claude_helpers(_objects(lines))[1]) if cli == "claude" else 0
+
+
+def _each_ran_the_design(cli: str, lines: list[str]) -> bool:
+    """Each started helper called run_design itself, so the held calls are the helpers', not the run's own."""
+    return cli == "claude" and all("mcp__cad__run_design" in tools for tools in _tools_of_each(_objects(lines)).values())
 
 
 def _gb(kb: int) -> str:
@@ -946,6 +1002,9 @@ async def _memory_with_helpers(cli: str, adapter: Adapter, tools, laptop: _Check
     if fewest < MAX_HELPERS:
         return _fail(name, f"Two runs of {program} were each to start {MAX_HELPERS} helpers, but one started "
                            f"{fewest}, so nothing was proven.")
+    if not all(_each_ran_the_design(cli, one.lines) for one in heard):
+        return _fail(name, f"A helper of {program} did not call run_design, so the memory reading may not be of the "
+                           "helpers; nothing was proven.")
     if laptop.most_held < 2 * MAX_HELPERS:   # else the reading is not of all of them at once
         return _fail(name, f"The {2 * MAX_HELPERS} helpers of two runs of {program} never all waited on run_design "
                            f"at the same time (at most {laptop.most_held}), so nothing was proven.")
@@ -980,7 +1039,8 @@ async def trial_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], 
         b, _ = await _one_run(cli, adapter, tools, laptop, launch, argv,
                               TRIAL_MODEL_PROMPT.format(kind=HELPER_KINDS[cli], model=OTHER_MODELS[cli]),
                               _word("maple"), limit_s)
-        return [helper_started_check(cli, a.lines, a.text), helper_model_check(cli, b.lines, b.text)]
+        return [helper_started_check(cli, a.lines, a.text, _run_problem(cli, a, limit_s)),
+                helper_model_check(cli, b.lines, b.text, _run_problem(cli, b, limit_s))]
 
     async def work(tools) -> list[Check]:
         firsts = await asyncio.gather(*(first_tests(cli, adapter, tools) for cli, adapter in tried.items()))

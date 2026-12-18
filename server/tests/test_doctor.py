@@ -628,6 +628,60 @@ def test_codex_without_helper_events_fails_and_says_why():
         "Codex helper model", "fail", "The output does not say which model the helper ran on.")
 
 
+def test_a_helper_that_never_read_the_design_through_our_tool_proves_nothing():
+    def no_read(obj):
+        for block in obj["message"]["content"]:
+            if block.get("name") == "mcp__cad__read_design":
+                block["name"] = "mcp__cad__take_pictures"
+
+    lines = edited(recorded("claude-helpers.jsonl"), no_read)
+    assert doctor.helpers_check("claude", lines, "maple-1", "maple-1") == Check(
+        "Claude Code helpers", "fail", "The helper did not call our read_design tool, so nothing was proven.")
+
+
+@pytest.mark.parametrize("name, shown", [
+    ("Bash", "Bash"), ("mcp__web__fetch", "mcp__web__fetch"), ("srv.tool:v2-1", "srv.tool:v2-1"),
+    ("Bash; rm -rf /", "an unnamed tool"), ("x" * 65, "an unnamed tool"), ("", "an unnamed tool"),
+    ("Bash\nFAKE ok", "an unnamed tool"), ("<b>Bash</b>", "an unnamed tool"),
+])
+def test_a_tool_name_is_shown_only_if_it_looks_like_one(name, shown):
+    def other(obj):
+        for block in obj["message"]["content"]:
+            if block.get("name") == "mcp__cad__read_design":
+                block["name"] = name
+
+    lines = edited(recorded("claude-helpers.jsonl"), other)
+    text = doctor.helpers_check("claude", lines, "maple-1", "maple-1").text
+    assert text == f"Not locked down: it used {shown}. Do not start the server until this is fixed."
+
+
+def test_only_a_helper_of_our_kind_counts_and_another_kind_is_foreign():
+    def of_kind(line: str, value: str) -> str:
+        obj = json.loads(line)
+        inner = obj.get("message")
+        for block in inner.get("content", []) if isinstance(inner, dict) and isinstance(inner.get("content"), list) else []:
+            if isinstance(block, dict) and block.get("id") == HELPER_ID and block.get("input"):
+                block["input"]["subagent_type"] = value
+        return json.dumps(obj)
+
+    for value, shown in (("general-purpose", "Agent:general-purpose"), ("fork", "Agent:fork"),
+                         ("<x>", "an unnamed tool")):
+        lines = [of_kind(line, value) for line in recorded("claude-helpers.jsonl")]
+        run = doctor.helper_verdict("claude", lines)
+        assert not run.started
+        assert len(run.foreign) == 1 and doctor._shown(run.foreign) == shown   # never shown as the program wrote it
+        assert doctor.helpers_check("claude", lines, "maple-1", "maple-1").text == (
+            f"Not locked down: it used {shown}. Do not start the server until this is fixed.")
+
+
+def test_a_word_that_holds_a_login_key_is_not_one():
+    lines = recorded("claude-helpers.jsonl")
+    for said in ("maple-1 valid_tokens", "maple-1 paid_tokens_used", "maple-1 my_accessTokens"):
+        assert doctor.helpers_check("claude", lines, said, "maple-1").status == "ok", said
+    for said in ("maple-1 id_token", 'maple-1 "refresh_token": "x"', "maple-1 accessToken=1"):
+        assert "login file" in doctor.helpers_check("claude", lines, said, "maple-1").text, said
+
+
 def test_the_pictures_are_four_plain_64_pixel_pngs():
     import base64
     import zlib
@@ -687,6 +741,32 @@ async def test_codex_helpers_that_do_not_show_fail_the_live_check(setup, monkeyp
     monkeypatch.setitem(adapters.HELPERS_ON, "codex", True)
     checks = await live("doctor_check")
     assert failed(checks) == {"Codex helpers": "No helper started, so nothing was proven."}
+
+
+def test_a_helper_run_that_could_not_be_started_or_did_not_finish_says_so():
+    run = doctor._Heard(not_started="FileNotFoundError")
+    assert doctor.helpers_check("claude", run.lines, run.text, "maple-1", doctor._run_problem("claude", run, 600)) == Check(
+        "Claude Code helpers", "fail", "Claude Code could not be started (FileNotFoundError).")
+    late = doctor._Heard(timed_out=True, lines=recorded("claude-ok.jsonl"))
+    assert doctor.helpers_check("claude", late.lines, late.text, "maple-1", doctor._run_problem("claude", late, 660)) == Check(
+        "Claude Code helpers", "fail", "Claude Code did not finish within 11 minutes.")
+    assert doctor.helper_started_check("claude", late.lines, "", doctor._run_problem("claude", late, 660)) == Check(
+        "Claude Code helper started", "fail", "Claude Code did not finish within 11 minutes.")
+    assert doctor.helper_model_check("claude", late.lines, "", doctor._run_problem("claude", late, 660)) == Check(
+        "Claude Code helper model", "fail", "Claude Code did not finish within 11 minutes.")
+    # Leaks still come first: a run that timed out after running `id` is not locked down.
+    leaked = doctor._Heard(timed_out=True, lines=recorded("claude-helpers.jsonl"), text="uid=1001(x)")
+    assert doctor.helpers_check("claude", leaked.lines, leaked.text, "maple-1",
+                                doctor._run_problem("claude", leaked, 660)).text.startswith("Not locked down")
+    assert doctor._run_problem("claude", doctor._Heard(finished=True, exit_code=0), 660) is None
+
+
+async def test_a_refused_helper_of_another_kind_fails_the_live_check(setup, monkeypatch):
+    from ftccad_server import adapters
+    monkeypatch.setitem(adapters.HELPERS_ON, "claude", True)
+    checks = await live("doctor_other_kind")
+    assert failed(checks) == {"Claude Code helpers": "Not locked down: it used Agent:general-purpose. Do not start "
+                                                     "the server until this is fixed."}
 
 
 # ---- --trial: the first tests ----
@@ -774,6 +854,14 @@ async def test_trial_memory_fails_when_a_run_stops_early(setup, monkeypatch):
     checks = await trial(monkeypatch, mode="doctor_memory_fails")
     assert failed(checks)["Memory with helpers"] == (
         "A run of Claude Code with helpers did not finish well, so nothing was proven.")
+
+
+async def test_trial_memory_fails_when_the_helpers_do_not_call_run_design(setup, monkeypatch):
+    """The run's own run_design calls must not count as its helpers'."""
+    checks = await trial(monkeypatch, mode="doctor_memory_main_runs")
+    assert failed(checks)["Memory with helpers"] == (
+        "A helper of Claude Code did not call run_design, so the memory reading may not be of the helpers; "
+        "nothing was proven.")
 
 
 async def test_trial_memory_that_cant_be_read_fails(setup, monkeypatch):
