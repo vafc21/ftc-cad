@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { count, minutes } from "../lib/format";
 import type { FailureText } from "../lib/failure";
-import { type Job, type SessionState, type Step, isFinal } from "../state/session";
+import { type Helper, type Job, type SessionState, type Step, isFinal } from "../state/session";
 import { FailedIcon } from "./FailedIcon";
 
 /** What was asked and answered. What the user acts on is in the block below it. */
@@ -49,7 +49,7 @@ interface ChatJobProps {
 }
 
 function ChatJob({ job, isOver, onBringBack, failure }: ChatJobProps) {
-  const { message, text, state, steps } = job;
+  const { message, text, state, steps, helpers } = job;
   const hasEnded = isFinal(state);
   const worked = hasEnded ? workedText(job) : null;
   return (
@@ -60,6 +60,17 @@ function ChatJob({ job, isOver, onBringBack, failure }: ChatJobProps) {
         <details className="worked">
           <summary>{worked}</summary>
           <Steps steps={steps} />
+        </details>
+      )}
+      {/* Their text is their own: it stays in here, never in the answer. */}
+      {helpers.length > 0 && (
+        <details className="worked helpers">
+          <summary>Used {count(helpers.length, "helper")}</summary>
+          <ol>
+            {helpers.map((helper) => (
+              <HelperLines key={helper.number} helper={helper} isWorking={!hasEnded && helper.state === "working"} />
+            ))}
+          </ol>
         </details>
       )}
       {text && <p className="answer">{text}</p>}
@@ -102,6 +113,35 @@ function Steps({ steps, isWorking = false }: { steps: Step[]; isWorking?: boolea
   );
 }
 
+function HelperLines({ helper: { number, task, tools, text }, isWorking }: { helper: Helper; isWorking: boolean }) {
+  // On one line, whatever line breaks the AI wrote into it.
+  const oneLine = task.replace(/\s+/g, " ").trim();
+  return (
+    <li>
+      <p className="task">{oneLine || `Helper ${number}`}</p>
+      {(tools.length > 0 || isWorking) && (
+        <ul className="steps">
+          {tools.map((tool, i) => (
+            <li key={i}>{helperToolText(tool)}</li>
+          ))}
+          {isWorking && <li className="now">Still working</li>}
+        </ul>
+      )}
+      {text && <p className="said">{text}</p>}
+    </li>
+  );
+}
+
+const HELPER_TOOLS: Record<string, string> = {
+  read_design: "Read the design",
+  write_design: "Changed the design",
+  run_design: "Ran the design",
+  take_pictures: "Took pictures of it",
+};
+
+const helperToolText = (tool: string) =>
+  Object.hasOwn(HELPER_TOOLS, tool) ? HELPER_TOOLS[tool] : "Did a step this app doesn't know";
+
 function stepText({ tool, isOk, pictures }: Step): string {
   if (tool === "take_pictures") return isOk ? `Took ${count(pictures, "picture")} of it` : "Could not take pictures of it";
   if (tool === "run_design") return isOk ? "Ran the design: no errors" : "Ran the design: it had an error";
@@ -130,7 +170,8 @@ function endText({ state, settled, keptAs, undoneTo, madeOn, endedOn }: Job): st
 
 /**
  * Scrolls along with what is new. An answer that is longer than the chat stays at its first line, since
- * it is read from there. Whoever scrolls elsewhere is left alone, until the next job.
+ * it is read from there. Whoever scrolls elsewhere, or opens a folded line to read it, is left alone,
+ * until the next job.
  */
 function useFollow(jobId: string | undefined) {
   const chat = useRef<HTMLDivElement>(null);
@@ -162,10 +203,16 @@ function useFollow(jobId: string | undefined) {
       if (Math.abs(log.scrollTop - place.current) < 2) return;
       mode.current = log.scrollHeight - log.clientHeight - log.scrollTop < 2 ? "end" : "off";
     };
+    // It does not bubble.
+    const opened = (event: Event) => {
+      if ((event.target as HTMLDetailsElement).open) mode.current = "off";
+    };
     log.addEventListener("scroll", scrolled);
+    log.addEventListener("toggle", opened, true);
     return () => {
       size.disconnect();
       log.removeEventListener("scroll", scrolled);
+      log.removeEventListener("toggle", opened, true);
     };
   }, []);
 

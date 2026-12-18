@@ -73,6 +73,13 @@ test.for([
   ["error.json", "message", undefined],
   ["error.share.json", "message", undefined],
   ["job.state.refused.json", "state", "refused"],
+  ["job.helper.json", "number", 0],
+  ["job.helper.json", "number", 1.5],
+  ["job.helper.json", "state", "lost"],
+  ["job.helper.json", "task", undefined],
+  ["job.helper.json", "tools", "read_design"],
+  ["job.helper.json", "tools.0", 5],
+  ["job.helper.json", "text", null],
 ] as const)("%s with %s = %j is refused", ([file, path, value]) => {
   expect(parseServerMessage(changed(file, path, value))).toBeNull();
 });

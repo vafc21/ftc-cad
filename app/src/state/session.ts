@@ -7,7 +7,7 @@
  */
 import type { Report } from "../lib/engine";
 import { shareRefusalOf } from "../lib/failure";
-import type { Effort, JobProposal, JobState, JobStateMessage, JobText, Refusal } from "../lib/protocol";
+import type { Effort, JobHelper, JobProposal, JobState, JobStateMessage, JobText, Refusal } from "../lib/protocol";
 
 /** A tool call of the assistant that was answered. */
 export interface Step {
@@ -16,6 +16,18 @@ export interface Step {
   isOk: boolean;
   /** How many were taken. */
   pictures: number;
+}
+
+/** A second AI that the job's AI started for part of its work. Its text is its own, never the job's. */
+export interface Helper {
+  number: number;
+  /** What it was asked, at most 200 characters. It may have line breaks. */
+  task: string;
+  state: "working" | "done";
+  /** Our tools it called, in order, by their short names. */
+  tools: string[];
+  /** What it said it found, at most 4,000 characters. */
+  text: string;
 }
 
 export interface Job {
@@ -30,6 +42,8 @@ export interface Job {
   model?: string;
   effort?: Effort;
   steps: Step[];
+  /** By number. */
+  helpers: Helper[];
   /** In ms, by this computer's clock. */
   startedAt?: number;
   endedAt?: number;
@@ -120,7 +134,7 @@ export interface SessionState {
 export type Sessions = Readonly<Record<string, SessionState>>;
 
 export type SessionEvent =
-  | { type: "message"; message: JobStateMessage | JobText | JobProposal; at: number }
+  | { type: "message"; message: JobStateMessage | JobText | JobHelper | JobProposal; at: number }
   | { type: "stepped"; projectId: string; jobId: string; step: Step }
   | { type: "measured"; projectId: string; source: string; report: Report }
   /**
@@ -191,10 +205,13 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
   switch (event.type) {
     case "message": {
       const { message, at } = event;
-      if (message.type !== "job.text") return change(message.project_id, (s) => withMessage(s, message, at));
-      // It only names its job. The state of a job always comes before its text.
+      if (message.type !== "job.text" && message.type !== "job.helper") {
+        return change(message.project_id, (s) => withMessage(s, message, at));
+      }
+      // It only names its job. The state of a job always comes before its text and its helpers.
       const owner = Object.values(sessions).find(({ job }) => job?.id === message.job_id);
-      return owner ? change(owner.project.id, (s) => withText(s, message)) : sessions;
+      if (!owner) return sessions;
+      return change(owner.project.id, (s) => (message.type === "job.text" ? withText(s, message) : withHelper(s, message)));
     }
     case "stepped":
       return change(event.projectId, (s) => withStep(s, event.jobId, event.step));
@@ -371,7 +388,7 @@ function withNewJob(session: SessionState, id: string, hasEnded: boolean): Sessi
   return {
     ...session,
     earlier: job ? [...earlier, job] : earlier,
-    job: { id, isWhole: !!own, wasAway: false, ...own, state: "queued", text: "", steps: [], isStopping: false },
+    job: { id, isWhole: !!own, wasAway: false, ...own, state: "queued", text: "", steps: [], helpers: [], isStopping: false },
     proposal: undefined,
     undone: undefined,
     ...(isOlder
@@ -384,6 +401,16 @@ function withText(session: SessionState, { text, reset }: JobText): SessionState
   const job = session.job!;
   if (isDone(job)) return session;
   return withJob(session, { text: reset ? text : job.text + text });
+}
+
+/** A newer message of the same helper replaces the older one. */
+function withHelper(session: SessionState, { number, task, state, tools, text }: JobHelper): SessionState {
+  const job = session.job!;
+  if (isDone(job)) return session;
+  const helper: Helper = { number, task, state, tools, text };
+  const others = job.helpers.filter((known) => known.number !== number);
+  const helpers = [...others, helper].sort((a, b) => a.number - b.number);
+  return withJob(session, { helpers });
 }
 
 /** Keep had worked, and only its answer got lost. */

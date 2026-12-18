@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { whatChanged } from "../lib/changes";
-import { minutes } from "../lib/format";
+import { count, minutes } from "../lib/format";
 import type { JobState } from "../lib/protocol";
 import { type FailureText, NOT_STARTED, STILL_IN_BOX } from "../lib/failure";
 import { type Job, type Proposal, type SessionState, baseReport, isFinal, isStillInBox } from "../state/session";
@@ -42,6 +42,9 @@ function runningText(job: Job, planOf: Props["planOf"]): string | undefined {
   if (job.isStopping) return "Stopping";
   // The server waits for a reading of the plan before the job may start.
   if (job.state === "checking") return `Checking FTC CAD's share of ${planOf(job) ?? "the plan"}...`;
+  // So that a long wait is explained. Helpers are not runs.
+  const helpers = job.helpers.filter(({ state }) => state === "working").length;
+  if (job.state === "running" && helpers > 0) return `Working · ${count(helpers, "helper")}`;
   return RUNNING[job.state];
 }
 

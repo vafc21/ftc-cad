@@ -902,3 +902,159 @@ test.for(["light", "dark"] as const)("at 911 x 480 in %s the hint and the refusa
     await commands.setTheme("light");
   }
 });
+
+// ---- helpers ----
+
+const helper = (number: number, change: Partial<Extract<ServerMessage, { type: "job.helper" }>> = {}): ServerMessage => ({
+  type: "job.helper",
+  job_id: JOB,
+  number,
+  task: `Measure part ${number}`,
+  state: "working",
+  tools: [],
+  text: "",
+  ...change,
+});
+const helpersLine = () => document.querySelector<HTMLDetailsElement>(".chat details.helpers");
+
+test("helpers show as one folded line above the answer, and open with the keyboard", async () => {
+  await opened();
+  await send("make a plate");
+  const task = "Measure the\n  motor holes\tand say how far apart";
+  server.send(state("running"), helper(1, { task }));
+  const one = chat.getByText("Used 1 helper", { exact: true });
+  await expect.element(one).toBeVisible();
+  server.send(helper(2), text("The plate now has 4 holes for the motor."));
+  server.send(helper(1, { task, state: "done", tools: ["read_design", "take_pictures"], text: "They are 40 mm apart.\nBoth 5 mm." }));
+  const line = chat.getByText("Used 2 helpers", { exact: true });
+  await expect.element(line).toBeVisible();
+  expect(document.querySelectorAll(".chat details.helpers")).toHaveLength(1);
+  const answer = chat.getByText("The plate now has 4 holes for the motor.").element();
+  expect(line.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(answer.getBoundingClientRect().top);
+  expect(helpersLine()!.open).toBe(false);
+  expect(chat.getByText("They are 40 mm apart.", { exact: false }).element().checkVisibility()).toBe(false);
+
+  line.element().focus();
+  await expect.element(line).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(helpersLine()!.open).toBe(true));
+  // The task is on one line, whatever line breaks it had.
+  const oneLine = chat.getByText("Measure the motor holes and say how far apart", { exact: true });
+  await expect.element(oneLine).toBeVisible();
+  expect(oneLine.element().textContent).toBe("Measure the motor holes and say how far apart");
+  expect(oneLine.element().getBoundingClientRect().height).toBeLessThan(30);
+  await expect.element(chat.getByText("Read the design", { exact: true })).toBeVisible();
+  await expect.element(chat.getByText("Took pictures of it", { exact: true })).toBeVisible();
+  await expect.element(chat.getByText("They are 40 mm apart.\nBoth 5 mm.", { exact: true })).toBeVisible();
+  // The one that still works says so in words.
+  const second = chat.getByText("Measure part 2", { exact: true }).element().closest("li")!;
+  expect(second.textContent).toContain("Still working");
+
+  await userEvent.keyboard(" ");
+  await vi.waitFor(() => expect(helpersLine()!.open).toBe(false));
+
+  server.send(helper(2, { state: "done" }), state("done"));
+  await expect.element(chat.getByText("Done", { exact: true })).toBeVisible();
+  await expect.element(chat.getByText("Used 2 helpers", { exact: true })).toBeVisible();
+  expect(chat.element().textContent).not.toContain("Still working");
+});
+
+test("no helper text is in the chat outside the folded line", async () => {
+  await opened();
+  await send("make a plate");
+  const words = ["HELPER-TASK", "HELPER-SUMMARY", "Read the design", "Changed the design"];
+  server.send(
+    state("running"),
+    text("Main answer."),
+    helper(1, { task: words[0], state: "done", tools: ["read_design", "write_design"], text: words[1] }),
+    helper(2, { task: `${words[0]} 2`, text: `${words[1]} 2` }),
+    text(" More of it."),
+    state("done"),
+  );
+  await expect.element(chat.getByText("Used 2 helpers", { exact: true })).toBeVisible();
+  await expect.element(chat.getByText("Main answer. More of it.", { exact: true })).toBeVisible();
+  const outside = chat.element().cloneNode(true) as HTMLElement;
+  outside.querySelectorAll("details.helpers").forEach((line) => line.remove());
+  for (const word of words) expect(outside.textContent).not.toContain(word);
+  expect([...document.querySelectorAll(".chat .answer")].map((answer) => answer.textContent)).toEqual([
+    "Main answer. More of it.",
+  ]);
+  expect(chat.getByText("Used 2 helpers").element().closest("summary")).not.toBeNull();
+});
+
+test("the strip says how many helpers are working", async () => {
+  await opened();
+  await send("make a plate");
+  const strip = (words: string) => page.getByRole("status").getByText(words, { exact: true });
+  server.send(state("running"));
+  await expect.element(strip("Working")).toBeVisible();
+  server.send(helper(1));
+  await expect.element(strip("Working · 1 helper")).toBeVisible();
+  server.send(helper(2), helper(3));
+  await expect.element(strip("Working · 3 helpers")).toBeVisible();
+  server.send(helper(1, { state: "done" }));
+  await expect.element(strip("Working · 2 helpers")).toBeVisible();
+  server.send(state("waiting_laptop"));
+  await expect.element(strip("Waiting for this laptop")).toBeVisible();
+  server.send(state("running"), helper(2, { state: "done" }), helper(3, { state: "done" }));
+  await expect.element(strip("Working")).toBeVisible();
+  server.send(helper(4));
+  await expect.element(strip("Working · 1 helper")).toBeVisible();
+  await stopButton.click();
+  await expect.element(strip("Stopping")).toBeVisible();
+});
+
+test.for(["light", "dark"] as const)("at 911 x 480 in %s three helpers with long summaries fit and can be read", async (theme) => {
+  await commands.setTheme(theme);
+  try {
+    await page.viewport(911, 480);
+    await opened();
+    await send("make a plate");
+    const long = "The motor plate needs four holes on a 40 mm square, and the bearing sits 12 mm off the edge. ".repeat(40);
+    server.send(state("running"), text("The plate now has 4 holes for the motor."));
+    for (const number of [1, 2, 3]) {
+      const tools = ["read_design", "run_design", "take_pictures", "measure_gears"];
+      server.send(helper(number, { task: "t".repeat(199) + "…", tools, text: long.slice(0, 3999) + "…" }));
+    }
+    const line = chat.getByText("Used 3 helpers", { exact: true });
+    await expect.element(line).toBeVisible();
+    await expect.element(page.getByText("Working · 3 helpers", { exact: true })).toBeVisible();
+    await line.click();
+    await vi.waitFor(() => expect(helpersLine()!.open).toBe(true));
+    const readable = (element: Element) =>
+      expect(contrast(getComputedStyle(element).color, backgroundOf(element)), element.textContent!).toBeGreaterThanOrEqual(4.5);
+    readable(line.element());
+    for (const element of document.querySelectorAll(".chat .helpers li p, .chat .helpers .steps li")) readable(element);
+    const assistant = document.querySelector(".assistant")!;
+    expect(assistant.scrollWidth).toBe(assistant.clientWidth);
+    expect(chat.element().scrollWidth).toBe(chat.element().clientWidth);
+    for (const element of [message.element(), sendButton.element(), stopButton.element()]) {
+      const { left, right, top, bottom } = element.getBoundingClientRect();
+      expect(left >= 0 && right <= 911 && top >= 0 && bottom <= 480, element.textContent!).toBe(true);
+    }
+  } finally {
+    await commands.setTheme("light");
+  }
+});
+
+test("helpers opened while the job runs stay in sight as its text comes", async () => {
+  await page.viewport(911, 480);
+  await opened();
+  await send("make a plate");
+  server.send(state("running"), helper(1, { state: "done", tools: ["read_design"], text: "Found it.\n".repeat(15) }));
+  server.send(text("I'll make it.\n"));
+  const line = chat.getByText("Used 1 helper", { exact: true });
+  await expect.element(line).toBeVisible();
+  const log = chat.element();
+  expect(log.scrollHeight).toBe(log.clientHeight); // the user had no need to scroll
+  await line.click();
+  await vi.waitFor(() => expect(helpersLine()!.open).toBe(true));
+  await frames(2);
+  expect(log.scrollHeight).toBeGreaterThan(log.clientHeight);
+  const top = () => Math.round(line.element().getBoundingClientRect().top);
+  const before = top();
+  server.send(text("more\n".repeat(30)));
+  await expect.element(chat.getByText(/more/)).toBeInTheDocument();
+  await frames(3);
+  expect(top()).toBe(before);
+});

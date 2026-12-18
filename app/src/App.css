@@ -591,6 +591,31 @@ input[aria-invalid="true"] {
   margin-top: 4px;
 }
 
+/* Each helper, with what it did and said, set off from the answer by a line on its side. */
+.helpers ol {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+  margin-top: 4px;
+  list-style: none;
+}
+
+.helpers ol > li {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--rule);
+}
+
+.helpers .steps {
+  margin-top: 0;
+}
+
+.helpers .said {
+  white-space: pre-wrap;
+}
+
 /* ---- the block that holds all the user acts on ---- */
 
 .dock {

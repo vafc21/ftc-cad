@@ -430,3 +430,39 @@ test("a refusal after a restart of the server has only its reason, and still put
   expect(other.draft).toBe("");
   expect(isStillInBox(other)).toBe(false);
 });
+
+// ---- helpers ----
+
+const helper = (number: number, change: { state?: "working" | "done"; tools?: string[]; text?: string; task?: string } = {}, job = JOB) =>
+  message({ type: "job.helper", job_id: job, number, task: `part ${number}`, state: "working", tools: [], text: "", ...change });
+
+test("job.helper parses, and a newer one replaces the older of the same number", () => {
+  const { job } = run([
+    ...sent,
+    state("running"),
+    helper(2),
+    helper(1),
+    helper(1, { tools: ["read_design"] }),
+    text("I'll make it."),
+    helper(1, { state: "done", tools: ["read_design", "take_pictures"], text: "40 mm apart." }),
+    helper(3, {}, JOB_2), // of a job that is not here
+  ])[A];
+  expect(job!.helpers).toEqual([
+    { number: 1, task: "part 1", state: "done", tools: ["read_design", "take_pictures"], text: "40 mm apart." },
+    { number: 2, task: "part 2", state: "working", tools: [], text: "" },
+  ]);
+  expect(job!.text).toBe("I'll make it."); // a helper's text never goes into the job's own
+  expect(job!.steps).toEqual([]);
+});
+
+test("helpers come again after a reconnect without changing anything, and a new job starts without them", () => {
+  const events = [state("running"), helper(1, { state: "done", tools: ["run_design"], text: "ok" }), state("done")];
+  const all = run([...sent, ...events]);
+  expect(run([state("done"), text("", true), ...events.slice(1, 2)], all)).toEqual(all);
+  const next = run(
+    [{ type: "typed", projectId: A, text: "again" }, { type: "sent", projectId: A, model: "opus", effort: "high" }, state("running", { job: JOB_2 })],
+    all,
+  )[A];
+  expect(next.job!.helpers).toEqual([]);
+  expect(next.earlier[0].helpers).toHaveLength(1);
+});
