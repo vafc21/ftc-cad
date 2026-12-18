@@ -1,6 +1,7 @@
 """FTC CAD's share of each plan window: the counting core. The clock is plain datetimes."""
 import asyncio
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -281,6 +282,7 @@ class StandIn:
         self.asking = {"claude": True, "codex": True}
         self.checks = []           # (cli, minutes) of each check
         self.fresh_asked = []      # (cli, timeout)
+        self.since = []            # what each fresh call took for its "since"
 
     def can_ask(self, cli):
         return self.asking[cli]
@@ -290,8 +292,9 @@ class StandIn:
         if self.answering and self.asking[cli]:
             self.on_answer(cli, list(self.plan[cli]), self.clock.at)
 
-    async def fresh(self, cli, timeout):
+    async def fresh(self, cli, timeout, since=None):
         self.fresh_asked.append((cli, timeout))
+        self.since.append(since)
         self.check_soon(cli)
         return list(self.plan[cli]) if self.answering and self.asking[cli] else None
 
@@ -389,6 +392,7 @@ async def test_an_old_reading_or_one_taken_during_a_job_needs_a_new_one(rig):
     await rig.clock.advance(300)
     assert await rig.share.before_job("claude", "opus") is None
     assert rig.usage.fresh_asked == [("claude", BEFORE_WAIT_S)]
+    assert rig.usage.since == [at(5) - timedelta(seconds=FRESH_S)]   # Ruling K: a check of the last 5 minutes
     rig.share.job_started("claude")
     await rig.clock.advance(60)
     rig.share.job_ended("claude")
@@ -411,6 +415,7 @@ async def test_while_counting_a_reading_older_than_10_minutes_needs_a_new_one(ri
     assert len(rig.usage.fresh_asked) == 1
     await rig.clock.advance(1)
     assert await rig.share.before_job("claude", "opus") == Refusal(kind="share_unknown", cli="claude", share=50)
+    assert rig.usage.since[-1] is None   # being counted: only a check that starts now will do
 
 
 async def test_no_reading_within_20_seconds_refuses_with_share_unknown(rig):
@@ -531,6 +536,26 @@ async def test_a_saved_book_that_cannot_be_read_starts_empty_and_counts_the_next
     rig.store.set_share("claude", 25)
     assert rig.share.known_refusal("claude", "opus").used == 30
     assert ShareBook(rig.store.load_book("claude")).counts(at(1))[0].used == 30
+
+
+async def test_a_saved_book_that_is_not_json_starts_empty_and_counts_the_next_reading_whole(rig, db_path, caplog):
+    """Ruling I, also when the row itself can't be read: the server still starts."""
+    await rig.share.close()
+    rig.store.save_book("claude", ShareBook().saved())
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE share_books SET book='not JSON {' WHERE cli='claude'")
+    db.close()
+    caplog.clear()
+    rig.share = rig.new_share()
+    assert len([r for r in caplog.records if "claude" in r.getMessage()]) == 1
+    assert rig.share.plans()["claude"]["counts"] == []
+    rig.usage.plan["claude"] = [week(30)]
+    assert await rig.share.before_job("claude", "opus") is None
+    assert rig.used() == 30
+    rig.usage.plan["claude"] = [week(33)]
+    rig.usage.check_soon("claude")
+    assert rig.used() == 30
+    assert rig.store.load_book("claude")["counting"] is False
 
 
 async def test_a_window_the_plan_no_longer_reports_does_not_refuse_but_keeps_its_count(rig):

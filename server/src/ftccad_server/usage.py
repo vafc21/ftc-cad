@@ -64,6 +64,7 @@ class _Program:
     never: bool = False              # asking used the plan
     unproven: int = 0                # Claude's checks in a row that did not prove that asking was free
     started: int = 0                 # checks started so far; each check has its number
+    checking_since: datetime | None = None   # when the check that runs now started
     waiters: list[tuple[int, asyncio.Future]] = field(default_factory=list)   # `fresh`: (checks started before it, answer)
 
     def row(self) -> dict:
@@ -107,16 +108,19 @@ class Usage:
         """False after asking used the plan, in the once-a-day pause, and when the server stops."""
         return self._may_ask(self._programs[cli])
 
-    async def fresh(self, cli: str, timeout: float) -> list[Limit] | None:
-        """The limits from a check that started after this call, or None: that check failed, none
-        could start, or it did not end within `timeout` seconds."""
+    async def fresh(self, cli: str, timeout: float, since: datetime | None = None) -> list[Limit] | None:
+        """The limits from a check that started after this call or, with `since`, from the check that
+        runs now if it started at or after `since`. None: that check failed, none could start, or it
+        did not end within `timeout` seconds, the whole wait."""
         program = self._programs[cli]
         if not self._may_ask(program):
             return None
-        waiter = (program.started, asyncio.get_running_loop().create_future())
+        running = since is not None and program.checking_since is not None and program.checking_since >= since
+        waiter = (program.started - 1 if running else program.started, asyncio.get_running_loop().create_future())
         program.waiters.append(waiter)
         try:
-            self.check_soon(cli)
+            if not running:
+                self.check_soon(cli)
             return await asyncio.wait_for(asyncio.shield(waiter[1]), timeout)
         except TimeoutError:
             return None
@@ -168,6 +172,7 @@ class Usage:
         cli, unproven = program.adapter.cli, program.unproven
         program.started += 1
         number, started_at, good = program.started, _now(), None
+        program.checking_since = started_at
         try:
             limits = await self._ask(program)
             if not limits:
@@ -184,6 +189,7 @@ class Usage:
         except Exception as error:   # without its text and traceback: they can hold what the program printed
             log.error("the plan usage of %s is not known: %s", cli, type(error).__name__)
         program.tried = monotonic()
+        program.checking_since = None
         if good is not None:
             try:
                 self._on_answer(cli, list(good), started_at)

@@ -11,6 +11,7 @@ import ftccad_server.usage as usage_module
 from fake_cli import USAGE_ANSWERS, fake_adapters
 from ftccad_server.adapters import ClaudeAdapter, CodexAdapter
 from ftccad_server.models import load_models
+from ftccad_server.share import FRESH_S, Share
 from ftccad_server.usage import Limit, Usage, read_claude, read_codex
 from test_jobs import Launches, running
 
@@ -781,3 +782,41 @@ async def test_close_answers_fresh_at_once(rig):
     began = time.monotonic()
     await rig.usage.close()
     assert await fresh is None and time.monotonic() - began < 6
+
+
+async def test_fresh_since_takes_the_check_that_runs_if_it_started_then_or_later(rig, tmp_path):
+    rig.says("claude", tmp_path / "claude", None)
+    rig.usage.check_soon("claude")      # started at NOW
+    while not rig.launches:
+        await asyncio.sleep(0.01)
+    later = asyncio.ensure_future(rig.usage.fresh("claude", 5, since=NOW + timedelta(seconds=1)))   # too old: a new one
+    running = asyncio.ensure_future(rig.usage.fresh("claude", 5, since=NOW))
+    await asyncio.sleep(0.05)
+    assert not running.done() and not later.done()
+    rig.says("claude", tmp_path / "claude", json.dumps(CLAUDE))
+    assert await running == [Limit(**limit) for limit in CLAUDE_LIMITS]
+    assert await later == [Limit(**limit) for limit in CLAUDE_LIMITS]
+    await rig.settled()
+    assert rig.asked().count("claude") == 2
+
+
+async def test_a_job_starts_on_the_answer_of_a_check_that_was_already_running(rig, store, tmp_path):
+    """Ruling K: the model list opened (GET /usage started a check), then Send. No second check."""
+    share = Share(store, rig.usage, now=lambda: NOW + timedelta(seconds=3))
+    rig.usage._on_answer = share.answer
+    try:
+        rig.says("claude", tmp_path / "claude", None)
+        rig.usage.answer()
+        while "claude" not in rig.asked():
+            await asyncio.sleep(0.01)
+        before = asyncio.ensure_future(share.before_job("claude", "claude-opus-5-5"))
+        await asyncio.sleep(0.05)
+        assert not before.done()
+        rig.says("claude", tmp_path / "claude", json.dumps(CLAUDE))
+        assert await before is None
+        await rig.settled()
+        assert rig.asked().count("claude") == 1
+        assert share._plans["claude"].book.last_reading() == (NOW, True)
+        assert FRESH_S == 300
+    finally:
+        await share.close()

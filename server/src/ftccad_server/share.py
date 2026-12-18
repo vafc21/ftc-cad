@@ -235,8 +235,13 @@ class Share:
             return self._refusal(cli, model, share)
         if not self._usage.can_ask(cli):   # nothing a job uses could be counted
             return Refusal(kind="share_unknown", cli=cli, share=share)
-        if not self._recent(self._plans[cli]) and await self._usage.fresh(cli, BEFORE_WAIT_S) is None:
-            return Refusal(kind="share_unknown", cli=cli, share=share)
+        plan = self._plans[cli]
+        if not self._recent(plan):
+            # Not being counted: no job ran since the mark was cleared, so a check that started in the last
+            # FRESH_S is idle, also one that runs now (spec 3.2). Being counted: only a new one will do.
+            since = None if plan.counting else self._now() - timedelta(seconds=FRESH_S)
+            if await self._usage.fresh(cli, BEFORE_WAIT_S, since=since) is None:
+                return Refusal(kind="share_unknown", cli=cli, share=share)
         return self._refusal(cli, model, share)
 
     def job_started(self, cli: str) -> None:
@@ -271,8 +276,8 @@ class Share:
     # ---- inside ----
 
     def _load(self, cli: str) -> _Plan:
-        saved = self._store.load_book(cli)
         try:
+            saved = self._store.load_book(cli)   # raises too if the row is not JSON
             if saved is not None and not isinstance(saved, dict):
                 raise ValueError("not a book")
             counting = False if saved is None else saved.get("counting", False)
