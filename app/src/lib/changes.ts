@@ -59,14 +59,17 @@ export function whatChanged(before: Report | null, after: Report): Changes {
   const kept = after.parts.filter(({ name }) => oldParts.has(name));
   if (kept.length * 2 < Math.max(before.parts.length, after.parts.length)) {
     // Comparing single holes and parts would mislead.
+    // Here not every new name could be paired, so it is not known that only names changed.
     const isSameCount = before.parts.length === after.parts.length;
     const parts = counts("Parts", before.parts.length, after.parts.length);
     const holes = counts("Holes", before.holes.length, after.holes.length);
-    const intro = isSameCount ? null : "The parts were made again, so single changes can't be listed.";
+    const intro = isSameCount
+      ? "The parts have new names, so single changes can't be listed."
+      : "The parts were made again, so single changes can't be listed.";
     return { intro, lines: [parts, holes, size], more: 0 };
   }
 
-  const { pairs, added, removed } = matchHoles(old.holes, after.holes);
+  const { pairs, added, removed, renamedParts } = matchHoles(old.holes, after.holes);
   const wider = pairs.filter(([a, b]) => differs(a.diameter, b.diameter));
   const deeper = pairs.filter(([a, b]) => !differs(a.diameter, b.diameter) && differs(a.depth, b.depth));
   const lines = [
@@ -76,9 +79,10 @@ export function whatChanged(before: Report | null, after: Report): Changes {
   ];
   if (before.parts.length !== after.parts.length) {
     lines.push(counts("Parts", before.parts.length, after.parts.length));
-  } else if (kept.length < after.parts.length) {
-    const other = after.parts.length - kept.length;
-    lines.push({ what: "Parts", how: `${other} of ${after.parts.length} with another name` });
+  } else if (kept.length < after.parts.length || renamedParts.size > 0) {
+    // Names that went to other parts, such as two that were swapped, count too.
+    const other = new Set([...after.parts.filter(({ name }) => !oldParts.has(name)).map(({ name }) => name), ...renamedParts]);
+    lines.push({ what: "Parts", how: `${other.size} of ${after.parts.length} with another name` });
   }
   if (before.holes.length !== after.holes.length) {
     lines.push(counts("Holes", before.holes.length, after.holes.length));
@@ -119,12 +123,12 @@ function findRenames(before: Report, after: Report): Map<string, string> {
 
   const goneNames = new Set(gone.map(({ name }) => name));
   const addedNames = new Set(added.map(({ name }) => name));
-  const byPlace = new Set<string>();
+  // Sorted by place, see matchBy, so that a part with thousands of holes is quick.
   const oldHoles = before.holes.filter(({ part }) => goneNames.has(part));
-  for (const hole of after.holes.filter(({ part }) => addedNames.has(part))) {
-    for (const old of oldHoles) {
-      if (isSame(old.center, hole.center) && isSame(old.axis, hole.axis)) byPlace.add(JSON.stringify([old.part, hole.part]));
-    }
+  const newHoles = after.holes.filter(({ part }) => addedNames.has(part));
+  const byPlace = new Set<string>();
+  for (const [old, hole] of matchBy(({ center }) => center, oldHoles, newHoles, true, false).pairs) {
+    byPlace.add(JSON.stringify([old.part, hole.part]));
   }
   take([...byPlace].map((pair) => JSON.parse(pair)));
 
@@ -193,7 +197,14 @@ function matchHoles(before: Hole[], after: Hole[]) {
       added.push(b);
     }
   }
-  return { pairs, removed, added };
+  // At the same place, but on a part of another name: the names moved, not the holes.
+  const named = matchBy(({ center }) => center, removed, added, true, false);
+  const renamedParts = new Set<string>();
+  for (const [a, b] of named.pairs) {
+    pairs.push([a, b]);
+    renamedParts.add(b.part);
+  }
+  return { pairs, removed: named.removed, added: named.added, renamedParts };
 }
 
 /** The point of the axis that is nearest to the origin. */
@@ -202,11 +213,12 @@ function pointOnAxis({ center, axis }: Hole): number[] {
   return center.map((value, i) => value - along * axis[i]);
 }
 
-function matchBy(placeOf: (hole: Hole) => number[], before: Hole[], after: Hole[], onlyUnique: boolean) {
+/** `byPart`: only holes of parts of the same name. */
+function matchBy(placeOf: (hole: Hole) => number[], before: Hole[], after: Hole[], onlyUnique: boolean, byPart = true) {
   const alikeIn = (holes: Hole[]) => {
     // Sorted into slices 1 mm wide, so that not every hole is compared with every other.
     const slices = new Map<string, { hole: Hole; place: number[] }[]>();
-    const key = (part: string, x: number) => JSON.stringify([part, x]);
+    const key = (part: string, x: number) => JSON.stringify([byPart ? part : "", x]);
     for (const hole of holes) {
       const place = placeOf(hole);
       const name = key(hole.part, Math.floor(place[0]));

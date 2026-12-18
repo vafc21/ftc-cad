@@ -70,14 +70,38 @@ test("a renamed part still shows what changed in its holes", () => {
   ]);
 });
 
-test("parts that are only named anew, with nothing to pair them by, are counted", () => {
+const NEW_NAMES = "The parts have new names, so single changes can't be listed.";
+
+test("parts that are only named anew, with nothing to pair them by, keep the caveat", () => {
   const after = structuredClone(reports.plate);
   after.parts[0].name = "base";
   after.parts[0].volume += 50;
   after.holes = after.holes.map((hole) => ({ ...hole, part: "base", center: [hole.center[0] + 3, 0, 0] }));
   const { intro, lines } = whatChanged(reports.plate, after);
-  expect(intro).toBeNull(); // the same number of parts
+  expect(intro).toBe(NEW_NAMES); // the holes moved and the volume changed, which is not listed
   expect(lines.map(({ what, how }) => `${what}: ${how}`)).toEqual(["Parts: 1 (same)", "Holes: 2 (same)", "Size: no change"]);
+});
+
+test("all parts renamed while the fingers moved is not told as no change", () => {
+  const after = renamed("clawOpen", { base: "plate", "left finger": "jaw a", "right finger": "jaw b" });
+  const { intro } = whatChanged(reports.claw, after);
+  expect(intro).toBe(NEW_NAMES);
+});
+
+test("two part names swapped, with nothing moved, are not holes in other places", () => {
+  const after = renamed("claw", { "left finger": "right finger", "right finger": "left finger" });
+  const { intro, lines } = whatChanged(reports.claw, after);
+  expect(intro).toBeNull();
+  expect(lines.map(({ what, how }) => `${what}: ${how}`)).toEqual(["Parts: 2 of 3 with another name", "Size: no change"]);
+});
+
+test("a renamed part with very many holes is paired quickly", () => {
+  const holes = grid.slice(0, 1600).map((center) => ({ center }));
+  const before = design(holes);
+  const after = design(holes.map((hole) => ({ ...hole, part: "b" })), ["b"]);
+  const start = performance.now();
+  expect(whatChanged(before, after).lines.map(({ what, how }) => `${what}: ${how}`)).toEqual(["a: now named b", "Size: no change"]);
+  expect(performance.now() - start).toBeLessThan(50);
 });
 
 test("a plate that grows to one side keeps its holes, although their middle moves", () => {
