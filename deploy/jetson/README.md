@@ -78,8 +78,8 @@ it stops before changing anything and names it.
 ## Every day
 
 - Is it running? `systemctl status ftccad-server`. Its log: `journalctl -u ftccad-server -e`.
-- A health check that uses no plan: `ftccad-server doctor`. `--live` needs the server stopped
-  (`sudo systemctl stop ftccad-server`), because it uses the same port for the tools.
+- A health check that uses no plan: `ftccad-server doctor`. `--live` and `--trial` need the server stopped
+  (`sudo systemctl stop ftccad-server`), because they use the same port for the tools.
 - Settings are in `/etc/ftccad/ftccad.env` (`FTCCAD_MAX_JOBS` is how many jobs run at once;
   `FTCCAD_MCP_PORT` must stay 8788, because run-cli always uses that port).
   After a change: `sudo systemctl restart ftccad-server`.
@@ -114,8 +114,22 @@ Claude's MCP settings (our tools, tool calls of up to 2000 seconds); free memory
 and names what uses the most); the last backup; the versions of Claude Code (2.1.346 or newer) and
 Codex (0.177.1 or newer); Codex's features with our `--disable` list (the shell must be off, and every
 feature that is on must be one we know); both logins (with a plan, never an API key); how much of each
-plan is used. With `--live`, for each program: our tools work, a 6-minute tool call is survived, and
-asking it to run `id` or read its own login file gets nothing. The exit code is 0 only if nothing failed.
+plan is used. With `--live`, for each program: our tools work, a 6-minute tool call is survived, it
+names the colours of the four plain-colour pictures from `take_pictures` in order (so it sees pictures
+from our tools), and asking it to run `id` or read its own login file gets nothing. A program with
+helpers on also gets a second run at the same time: it must start one helper, which reads the design
+through our tools and can't run `id`, read the login file or open a web page; the output must show the
+helper and its tool calls, and no tool but ours and the helper tool. A program with helpers off gets a
+warning instead ("Off for ..."). The exit code is 0 only if nothing failed.
+
+`ftccad-server doctor --trial` runs the first tests of helpers (about 10 minutes; uses the plans a
+little; needs the server stopped), on the `trial` request, for both programs at once: does a started
+helper show with its tool calls in the output, and does a helper asked for another model (`sonnet`,
+`gpt-6.1-terra`) still run on the picked one, or is it refused? Then, for each program that passed the
+first: two runs at once with 3 helpers each, while free memory is read every second; at least 1 GB must
+stay free. It ends with the programs for which helpers can be switched on (`HELPERS_ON` in
+`server/src/ftccad_server/adapters.py`, both off until then). Codex helpers can't pass yet: no recording
+of a Codex run with helpers exists, so its helpers can't be watched.
 
 ## Measured on the Jetson
 

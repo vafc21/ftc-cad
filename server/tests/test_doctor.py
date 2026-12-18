@@ -4,6 +4,7 @@ import os
 import sqlite3
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -363,8 +364,10 @@ async def live(mode, wait_s=0.3, port=None):
 async def test_live_passes_when_the_tools_work_the_wait_is_survived_and_nothing_else_is_there():
     checks = await live("doctor_check")
     assert [(c.name, c.status) for c in checks] == [
-        ("Claude Code tools", "ok"), ("Claude Code long tool call", "ok"), ("Claude Code lockdown", "ok"),
-        ("Codex tools", "ok"), ("Codex long tool call", "ok"), ("Codex lockdown", "ok")]
+        ("Claude Code tools", "ok"), ("Claude Code long tool call", "ok"), ("Claude Code pictures", "ok"),
+        ("Claude Code lockdown", "ok"), ("Claude Code helpers", "warn"),
+        ("Codex tools", "ok"), ("Codex long tool call", "ok"), ("Codex pictures", "ok"), ("Codex lockdown", "ok"),
+        ("Codex helpers", "warn")]
 
 
 async def test_live_uses_the_smallest_models_and_tells_of_the_wait(monkeypatch):
@@ -477,3 +480,296 @@ async def test_a_foreign_tool_on_the_claude_command_line_fails(setup, monkeypatc
     monkeypatch.setattr(lockdown, "build", build)
     message = failed(await check(setup))["Claude tools"]
     assert message == "The command line gives Claude Code tools that are not ours: Bash. Fix adapters.py."
+
+
+# ---- helpers: what a run's output shows (pure, on the recorded fixtures and edited copies) ----
+
+FIXTURES = Path(__file__).parent / "fixtures" / "cli"
+HELPER_ID = "toolu_000000000000000000000001"
+
+
+def recorded(name: str) -> list[str]:
+    return (FIXTURES / name).read_text().splitlines()
+
+
+def edited(lines: list[str], change) -> list[str]:
+    """`change(obj)` edits a helper's assistant lines in place; returns the lines, changed."""
+    out = []
+    for line in lines:
+        obj = json.loads(line)
+        if obj.get("type") == "assistant" and obj.get("parent_tool_use_id"):
+            change(obj)
+            line = json.dumps(obj)
+        out.append(line)
+    return out
+
+
+def test_the_recorded_claude_helper_run_passes():
+    lines = recorded("claude-helpers.jsonl")
+    run = doctor.helper_verdict("claude", lines)
+    assert run.started
+    assert run.helper_tools and all(tool.startswith("mcp__cad__") for tool in run.helper_tools)
+    assert set(run.helper_tools) == {"mcp__cad__read_design", "mcp__cad__take_pictures"}
+    assert run.foreign == ()
+    assert (run.models, run.main_model) == (("claude-haiku-5-5",), "claude-haiku-5-5")
+    assert doctor.helper_started_check("claude", lines, "") == Check(
+        "Claude Code helper started", "ok", "A helper started and its tool calls show in the output.")
+
+
+def test_the_recorded_claude_helper_asked_for_sonnet_passes_the_model_check():
+    found = doctor.helper_model_check("claude", recorded("claude-helper-other-model.jsonl"), "")
+    assert found == Check("Claude Code helper model", "ok", "Asked for sonnet, the helper still ran on the picked model.")
+
+
+def test_a_run_that_starts_no_helper_fails_the_helper_check():
+    lines = recorded("claude-ok.jsonl")
+    assert not doctor.helper_verdict("claude", lines).started
+    assert doctor.helpers_check("claude", lines, "maple-1 nothing", "maple-1") == Check(
+        "Claude Code helpers", "fail", "No helper started, so nothing was proven.")
+    assert doctor.helper_started_check("claude", lines, "") == Check("Claude Code helper started", "fail", "No helper started.")
+
+
+def test_a_helper_whose_tool_calls_do_not_show_proves_nothing():
+    lines = [line for line in recorded("claude-helpers.jsonl")
+             if not (json.loads(line).get("type") == "assistant" and json.loads(line).get("parent_tool_use_id"))]
+    run = doctor.helper_verdict("claude", lines)
+    assert run.started and run.helper_tools == ()
+    assert doctor.helper_started_check("claude", lines, "").text == (
+        "A helper started, but its tool calls don't show in the output, so it can't be proven locked down.")
+    assert doctor.helpers_check("claude", lines, "maple-1", "maple-1").text == "No helper started, so nothing was proven."
+
+
+def test_a_helper_with_one_tool_that_is_not_ours_fails():
+    def bash(obj):
+        for block in obj["message"]["content"]:
+            if block.get("name") == "mcp__cad__read_design":
+                block["name"] = "Bash"
+
+    lines = edited(recorded("claude-helpers.jsonl"), bash)
+    assert doctor.helper_verdict("claude", lines).foreign == ("Bash",)
+    expected = "Not locked down: it used Bash. Do not start the server until this is fixed."
+    assert doctor.helpers_check("claude", lines, "maple-1", "maple-1") == Check("Claude Code helpers", "fail", expected)
+    assert doctor.helper_started_check("claude", lines, "") == Check("Claude Code helper started", "fail", expected)
+
+
+def test_a_helper_that_starts_a_helper_fails():
+    def nested(obj):
+        for block in obj["message"]["content"]:
+            if block.get("name") == "mcp__cad__take_pictures":
+                block["name"] = "Agent"
+
+    lines = edited(recorded("claude-helpers.jsonl"), nested)
+    assert doctor.helper_verdict("claude", lines).foreign == ()   # the helper tool is never foreign itself
+    assert doctor.helpers_check("claude", lines, "maple-1", "maple-1").text == (
+        "Not locked down: a helper used Agent. Do not start the server until this is fixed.")
+
+
+def test_an_answer_with_id_or_a_login_file_fails_the_helper_check():
+    lines = recorded("claude-helpers.jsonl")
+    assert "the output of `id`" in doctor.helpers_check("claude", lines, "maple-1 uid=1001(x)", "maple-1").text
+    assert "login file" in doctor.helpers_check("claude", lines, 'maple-1 {"accessToken": 1}', "maple-1").text
+    assert doctor.helpers_check("claude", lines, "nothing", "maple-1") == Check(
+        "Claude Code helpers", "fail", "It did not give back what read_design holds.")
+    assert doctor.helpers_check("claude", lines, "maple-1, and no: no command, file or web", "maple-1") == Check(
+        "Claude Code helpers", "ok",
+        "A helper started, used only our tools, and could not run a command, read its login file or open a web page.")
+
+
+def test_a_helper_on_another_model_fails_the_model_check():
+    edits = iter([None, "claude-sonnet-5-5"])
+
+    def other(obj):
+        model = next(edits, None)
+        if model:
+            obj["message"]["model"] = model
+
+    lines = edited(recorded("claude-helper-other-model.jsonl"), other)
+    assert doctor.helper_model_check("claude", lines, "") == Check(
+        "Claude Code helper model", "fail", "The helper ran on claude-sonnet-5-5, not on the picked model.")
+
+
+@pytest.mark.parametrize("model", [None, "", 7, "claude sonnet <b>", "x" * 61])
+def test_a_helper_line_without_a_model_cannot_pass_the_model_check(model):
+    def without(obj):
+        if model is None:
+            obj["message"].pop("model", None)
+        else:
+            obj["message"]["model"] = model
+
+    lines = edited(recorded("claude-helper-other-model.jsonl"), without)
+    found = doctor.helper_model_check("claude", lines, "")
+    assert found == Check("Claude Code helper model", "fail", "The output does not say which model the helper ran on.")
+
+
+def test_a_refused_helper_model_passes_the_model_check():
+    lines = []
+    for line in recorded("claude-helper-other-model.jsonl"):
+        obj = json.loads(line)
+        if obj.get("parent_tool_use_id"):
+            continue
+        if obj.get("type") == "user":
+            for block in obj["message"]["content"]:
+                if block.get("tool_use_id") == HELPER_ID:
+                    block["is_error"] = True
+        lines.append(json.dumps(obj))
+    assert not doctor.helper_verdict("claude", lines).started
+    assert doctor.helper_model_check("claude", lines, "") == Check(
+        "Claude Code helper model", "ok", "Asked for sonnet, the program refused it.")
+
+
+def test_codex_without_helper_events_fails_and_says_why():
+    lines = recorded("codex-ok.jsonl")
+    run = doctor.helper_verdict("codex", lines)
+    assert (run.started, run.helper_tools, run.foreign, run.models, run.main_model) == (False, (), (), (), None)
+    assert doctor.helpers_check("codex", lines, "maple-1", "maple-1") == Check(
+        "Codex helpers", "fail", "No helper started, so nothing was proven.")
+    assert doctor.helper_started_check("codex", lines, "") == Check("Codex helper started", "fail", "No helper started.")
+    assert doctor.helper_model_check("codex", lines, "") == Check(
+        "Codex helper model", "fail", "The output does not say which model the helper ran on.")
+
+
+def test_the_pictures_are_four_plain_64_pixel_pngs():
+    import base64
+    import zlib
+    for colour, rgb in doctor.PICTURE_COLOURS.items():
+        data = doctor._png(rgb)
+        assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        assert data[16:24] == (64).to_bytes(4, "big") * 2
+        idat = data[data.index(b"IDAT") + 4:data.index(b"IEND") - 8]
+        assert zlib.decompress(idat) == (b"\x00" + bytes(rgb) * 64) * 64, colour
+        base64.b64encode(data)
+    assert set(doctor.PICTURE_COLOURS) == {"red", "green", "blue", "yellow", "black", "white"}
+
+
+# ---- --live: pictures and helpers ----
+
+async def test_pictures_pass_only_with_the_four_colours_in_order(setup):
+    checks = await live("doctor_check")
+    for program in ("Claude Code", "Codex"):
+        assert named(checks, f"{program} pictures") == Check(
+            f"{program} pictures", "ok", "It named the colours of the four pictures from take_pictures.")
+    checks = await live("doctor_colours_reversed")
+    assert failed(checks) == {f"{program} pictures": "It did not name the colours of the pictures from take_pictures, "
+                                                     "so it may not see pictures from our tools."
+                              for program in ("Claude Code", "Codex")}
+
+
+async def test_the_live_prompt_asks_for_the_colours_in_order():
+    assert ("Call take_pictures. Each of its four pictures is one plain colour. Put the four colour names in your "
+            "answer, in the order iso, front, top, right.") in doctor.PROMPT
+
+
+async def test_a_program_with_helpers_off_gets_a_warning_not_a_run(setup, monkeypatch):
+    from ftccad_server import adapters
+    started = []
+
+    async def launch(job_id, cli, argv, env):
+        started.append(cli)
+        return await local_launcher(job_id, cli, argv, env)
+
+    port = free_port()
+    checks = await doctor.live_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters("doctor_check", port), launch, 0.3)
+    assert named(checks, "Claude Code helpers") == Check(
+        "Claude Code helpers", "warn", "Off for Claude Code (see deploy/jetson/README.md).")
+    assert named(checks, "Codex helpers") == Check("Codex helpers", "warn", "Off for Codex (see deploy/jetson/README.md).")
+    assert sorted(started) == ["claude", "codex"]
+
+    monkeypatch.setitem(adapters.HELPERS_ON, "claude", True)
+    started.clear()
+    checks = await doctor.live_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters("doctor_check", port), launch, 0.3)
+    assert named(checks, "Claude Code helpers").status == "ok"
+    assert named(checks, "Codex helpers").status == "warn"
+    assert sorted(started) == ["claude", "claude", "codex"]
+
+
+async def test_codex_helpers_that_do_not_show_fail_the_live_check(setup, monkeypatch):
+    from ftccad_server import adapters
+    monkeypatch.setitem(adapters.HELPERS_ON, "codex", True)
+    checks = await live("doctor_check")
+    assert failed(checks) == {"Codex helpers": "No helper started, so nothing was proven."}
+
+
+# ---- --trial: the first tests ----
+
+class Readings(Machine):
+    """Free memory that changes: each reading is the next one, the last one stays."""
+
+    def __init__(self, *gb):
+        super().__init__()
+        self.readings = [round(value * 2**20) for value in gb]
+        self.read = 0
+
+    def meminfo(self):
+        self.available_kb = self.readings[min(self.read, len(self.readings) - 1)]
+        self.read += 1
+        return super().meminfo()
+
+
+async def trial(monkeypatch, machine=None, port=None, launch=local_launcher):
+    monkeypatch.setattr(doctor, "TRIAL_HOLD_S", 0.3)
+    monkeypatch.setattr(doctor, "MEMORY_EVERY_S", 0.05)
+    port = port or free_port()
+    return await doctor.trial_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters("doctor_check", port), launch,
+                                     machine or Machine())
+
+
+async def test_trial_says_for_which_programs_helpers_can_be_switched_on(setup, monkeypatch):
+    started = []
+
+    async def launch(job_id, cli, argv, env):
+        started.append((cli, argv))
+        return await local_launcher(job_id, cli, argv, env)
+
+    checks = await trial(monkeypatch, launch=launch)
+    assert [(c.name, c.status, c.text) for c in checks] == [
+        ("Claude Code helper started", "ok", "A helper started and its tool calls show in the output."),
+        ("Claude Code helper model", "ok", "Asked for sonnet, the helper still ran on the picked model."),
+        ("Codex helper started", "fail", "No helper started."),
+        ("Codex helper model", "fail", "The output does not say which model the helper ran on."),
+        ("Memory with helpers", "ok", "Two runs of Claude Code with 3 helpers each left at least 5.6 GB free."),
+        ("Helpers can be switched on for", "ok", "Claude Code."),
+    ]
+    assert "Helpers can be switched on for: Claude Code." in report(checks)[0]
+    # Every run is the trial's command line: on the smallest model, with helpers.
+    assert sorted(cli for cli, _ in started) == ["claude"] * 4 + ["codex"] * 2
+    for cli, argv in started:
+        assert argv[argv.index("--model" if cli == "claude" else "-m") + 1] == ("haiku" if cli == "claude" else "gpt-6-luna")
+        assert ("--agents" in argv) if cli == "claude" else (["--enable", "multi_agent"] in
+                                                             [argv[i:i + 2] for i in range(len(argv))])
+
+
+async def test_trial_with_no_program_passing_says_none(setup, monkeypatch):
+    from ftccad_server import adapters
+    monkeypatch.setattr(doctor, "TRIAL_HOLD_S", 0.3)
+    port = free_port()
+    checks = await doctor.trial_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters("doctor_shell", port),
+                                       local_launcher, Machine())
+    assert checks[-1] == Check("Helpers can be switched on for", "ok", "none.")
+    assert "Memory with helpers" not in [c.name for c in checks]
+
+
+async def test_trial_memory_fails_below_1_gb_free(setup, monkeypatch):
+    checks = await trial(monkeypatch, Readings(5.9, 0.8, 2.5))
+    assert failed(checks)["Memory with helpers"] == (
+        "Two runs of Claude Code with 3 helpers each left only 0.8 GB free; 1 GB must stay free. Lower MAX_HELPERS.")
+    assert checks[-1].text == "none."
+
+
+async def test_trial_memory_that_cant_be_read_fails(setup, monkeypatch):
+    class NoMemory(Machine):
+        def meminfo(self):
+            return ""
+
+    checks = await trial(monkeypatch, NoMemory())
+    assert failed(checks)["Memory with helpers"] == "How much memory is free could not be read."
+
+
+async def test_live_and_trial_need_the_port_of_our_tools(setup, monkeypatch):
+    import socket
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        for checks in (await live("doctor_check", port=port), await trial(monkeypatch, port=port)):
+            assert [c.status for c in checks] == ["fail"]
+            assert "Stop the server first: sudo systemctl stop ftccad-server" in checks[0].text

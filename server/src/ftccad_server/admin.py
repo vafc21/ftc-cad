@@ -59,8 +59,13 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("add-laptop", help="let a laptop connect; prints its key once").add_argument("name")
     sub.add_parser("remove-laptop", help="stop a laptop's key from working").add_argument("name")
     doctor = sub.add_parser("doctor", help="check that the installed server is ready; exit code 0 if it is")
-    doctor.add_argument("--live", action="store_true",
-                        help="also send one small request to each AI program (about 7 minutes; uses the plans a little)")
+    runs = doctor.add_mutually_exclusive_group()
+    runs.add_argument("--live", action="store_true",
+                      help="also send one small request to each AI program (about 7 minutes; uses the plans a "
+                           "little; needs the server stopped)")
+    runs.add_argument("--trial", action="store_true",
+                      help="also run the first tests of helpers in a run (about 10 minutes; uses the plans a "
+                           "little; needs the server stopped)")
     sub.add_parser("backup", help="save a checked copy of the database; the last 14 are kept")
     return parser
 
@@ -80,6 +85,8 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
         if args.command == "doctor":
             from . import doctor
             _set_up_logging()
+            if args.trial:
+                return doctor.main(env, live=False, trial=True)
             return doctor.main(env, live=args.live)
         db_path = data_dir_from_env(env) / DB_NAME
         if args.command == "backup":

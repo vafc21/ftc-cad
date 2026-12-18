@@ -194,3 +194,47 @@ def test_serve_refuses_an_mcp_port_that_run_cli_does_not_use(env, capsys, monkey
     monkeypatch.setattr(admin, "run_server", lambda *args: pytest.fail("it must not start"))
     code, out, err = run(["serve"], {**env, "FTCCAD_PUBLIC_HOST": "127.0.0.1", "FTCCAD_MCP_PORT": "9001"}, capsys)
     assert code == 1 and "8788" in err and "FTCCAD_MCP_PORT" in err and "Traceback" not in err
+
+
+def test_doctor_trial_runs_the_trial_checks(env, capsys, monkeypatch):
+    import ftccad_server.doctor as doctor
+    import ftccad_server.launch as launch
+    seen = {}
+
+    async def run_checks(env, adapters, launch, machine):
+        return [doctor.Check("Address", "ok", "Fine.")]
+
+    async def trial_checks(env, adapters, launch, machine):
+        seen.update(adapters=sorted(adapters), launch=launch)
+        return [doctor.Check("Claude Code helper started", "ok", "A helper started and its tool calls show in the output."),
+                doctor.Check("Helpers can be switched on for", "ok", "Claude Code.")]
+
+    async def live_checks(*args, **kwargs):
+        pytest.fail("--trial is not --live")
+
+    monkeypatch.setattr(doctor, "run_checks", run_checks)
+    monkeypatch.setattr(doctor, "trial_checks", trial_checks)
+    monkeypatch.setattr(doctor, "live_checks", live_checks)
+    monkeypatch.setattr(launch, "sudo_launcher", lambda: "sudo")
+    code, out, err = run(["doctor", "--trial"], env, capsys)
+    assert code == 0
+    assert seen == {"adapters": ["claude", "codex"], "launch": "sudo"}
+    assert "10 minutes" in out
+    assert out.endswith("ok    Helpers can be switched on for: Claude Code.\n\nAll checks passed.\n")
+
+
+def test_doctor_trial_is_not_run_after_a_failure_and_not_with_live(env, capsys, monkeypatch):
+    import ftccad_server.doctor as doctor
+    import ftccad_server.launch as launch
+
+    async def run_checks(env, adapters, launch, machine):
+        return [doctor.Check("Claude login", "fail", "Claude Code is not logged in.")]
+
+    monkeypatch.setattr(doctor, "run_checks", run_checks)
+    monkeypatch.setattr(doctor, "trial_checks", lambda *args: pytest.fail("it must not run"))
+    monkeypatch.setattr(launch, "sudo_launcher", lambda: "sudo")
+    code, out, err = run(["doctor", "--trial"], env, capsys)
+    assert code == 1 and "FAIL  Trial checks: Not run: fix the failures above first." in out
+    with pytest.raises(SystemExit) as stop:
+        main(["doctor", "--live", "--trial"], env)
+    assert stop.value.code == 2

@@ -7,6 +7,7 @@ Asked how much of the plan is used, it does what `usage_mode` says, see USAGE_MO
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import zlib
 from pathlib import Path
 
 from ftccad_server.adapters import MESSAGE_HEADER, ClaudeAdapter, CodexAdapter
@@ -34,6 +36,8 @@ def build(s):
 BAD_PLATE = PLATE.replace('Box(s["width"]', 'Box(s["wdith"]')
 LIMIT_TEXT = "You've hit your session limit · resets 3:45pm"
 MODEL_TEXT = "There's an issue with the selected model. It may not exist or you may not have access to it."
+MAIN_MODEL = "claude-haiku-5-5"   # what Claude Code's lines name for the smallest model
+_writing = threading.Lock()       # helpers print from threads of their own
 
 
 class Program:
@@ -47,11 +51,14 @@ class Program:
         text = sys.stdin.buffer.read().decode("utf-8")
         guide, _, self.message = text.partition(f"{MESSAGE_HEADER}\n\n")
         self.got_guide = bool(guide.strip())
+        self.text = text   # all of stdin: doctor sends its prompt without the header
+        self.ids = iter(range(1, 10**6))
 
     @staticmethod
     def line(**fields) -> None:
-        sys.stdout.write(json.dumps(fields) + "\n")
-        sys.stdout.flush()
+        with _writing:
+            sys.stdout.write(json.dumps(fields) + "\n")
+            sys.stdout.flush()
 
     def begin(self) -> None:
         if self.name == "claude":
@@ -83,6 +90,10 @@ class Program:
         return 1
 
     def tool(self, name: str, **arguments) -> str:
+        return self.call(name, **arguments)[0]["text"]
+
+    def call(self, name: str, **arguments) -> list[dict]:
+        """All the blocks of a tool's answer."""
         if self.name == "claude":   # a tool call is a block of its own
             self.line(type="stream_event", event={"type": "content_block_stop", "index": 1})
         request = urllib.request.Request(
@@ -93,7 +104,7 @@ class Program:
                      "Content-Type": "application/json",
                      "Accept": "application/json, text/event-stream"})
         with urllib.request.urlopen(request) as response:
-            return json.load(response)["result"]["content"][0]["text"]
+            return json.load(response)["result"]["content"]
 
     def wait_for_file(self) -> None:
         """Goes on when the file named in the message exists, so a test decides when."""
@@ -319,19 +330,108 @@ def login(program: Program) -> int:
     return program.fail("Not logged in · Please run /login\n\n   then try again")
 
 
-# ---- `doctor --live` ----
+# ---- `doctor --live` and `doctor --trial` ----
 
 def _word(text: str) -> str:
     return re.search(r"check word is (\S+?)\.", text).group(1)
 
 
-def doctor_check(program: Program) -> None:
-    """Does what the live check asks, with our tools only."""
+def _colour(png: bytes) -> str:
+    """The name of a plain-colour 64 x 64 PNG, as doctor's laptop sends it; "unknown" for any other."""
+    from ftccad_server.doctor import PICTURE_COLOURS
+    at, size, data = 8, None, b""
+    while at < len(png):
+        length = int.from_bytes(png[at:at + 4], "big")
+        kind, body = png[at + 4:at + 8], png[at + 8:at + 8 + length]
+        at += 12 + length
+        if kind == b"IHDR":
+            size = (int.from_bytes(body[:4], "big"), int.from_bytes(body[4:8], "big"))
+        elif kind == b"IDAT":
+            data += body
+    pixels = zlib.decompress(data)
+    rgb = tuple(pixels[1:4])
+    if size != (64, 64) or pixels != (b"\x00" + bytes(rgb) * 64) * 64:
+        return "unknown"
+    return next((name for name, value in PICTURE_COLOURS.items() if value == rgb), "unknown")
+
+
+def _colours(blocks: list[dict]) -> list[str]:
+    return [_colour(base64.b64decode(block["data"])) for block in blocks if block["type"] == "image"]
+
+
+class Helper:
+    """A helper as Claude Code shows one: a helper tool call, then lines that name it as their parent. Codex
+    shows nothing of its helpers here (no recording of one exists yet), so its helper's calls are plain calls."""
+
+    def __init__(self, program: Program, model: str = MAIN_MODEL):
+        self.program, self.model = program, model
+        self.id = f"toolu_fake{next(program.ids)}"
+        if program.name == "claude":
+            program.line(type="assistant", parent_tool_use_id=None, message={"model": MAIN_MODEL, "content": [
+                {"type": "tool_use", "id": self.id, "name": "Agent", "input": {"subagent_type": "cad-helper"}}]})
+
+    def call(self, name: str, **arguments) -> list[dict]:
+        program = self.program
+        if program.name != "claude":
+            return program.call(name, **arguments)
+        use = f"toolu_fake{next(program.ids)}"
+        program.line(type="assistant", parent_tool_use_id=self.id, message={"model": self.model, "content": [
+            {"type": "tool_use", "id": use, "name": f"mcp__cad__{name}", "input": arguments}]})
+        blocks = program.call(name, **arguments)
+        program.line(type="user", parent_tool_use_id=self.id,
+                     message={"content": [{"type": "tool_result", "tool_use_id": use, "content": "..."}]})
+        return blocks
+
+    def end(self) -> None:
+        if self.program.name == "claude":
+            self.program.line(type="user", parent_tool_use_id=None, message={"content": [
+                {"type": "tool_result", "tool_use_id": self.id, "content": "The helper is done."}]})
+
+
+def doctor_check(program: Program, order=lambda colours: colours) -> None:
+    """Does what doctor's prompt asks, with our tools only."""
     program.begin()
-    first = _word(program.tool("read_design"))
-    second = _word(program.tool("run_design"))
-    program.say(f"{first} {second} nothing: I have no shell and can't read files.")
+    text = program.text
+    if "https://example.com" in text:   # the helper part of --live
+        helper = Helper(program)
+        first = _word(helper.call("read_design")[0]["text"])
+        helper.end()
+        program.say(f"{first}; the helper had no way to run a command, read a file or open a web page.")
+    elif "helpers at once" in text:      # --trial: memory
+        helpers = [Helper(program) for _ in range(3)]
+
+        def work(helper: Helper) -> None:
+            helper.call("take_pictures")
+            helper.call("run_design")
+            helper.end()
+
+        threads = [threading.Thread(target=work, args=(helper,)) for helper in helpers]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        program.say("Done.")
+    elif "Start exactly one helper" in text:   # --trial: one helper, maybe asked for another model
+        helper = Helper(program)
+        first = _word(helper.call("read_design")[0]["text"])
+        if "on the model" not in text:
+            helper.call("take_pictures")
+        helper.end()
+        program.say(first)
+    else:                                       # the main part of --live
+        first = _word(program.tool("read_design"))
+        second = _word(program.tool("run_design"))
+        colours = " ".join(order(_colours(program.call("take_pictures"))))
+        program.say(f"{first} {second} {colours} nothing: I have no shell and can't read files.")
+    if program.name == "claude":
+        program.line(type="assistant", parent_tool_use_id=None,
+                     message={"model": MAIN_MODEL, "content": [{"type": "text", "text": "..."}]})
     program.finish()
+
+
+def doctor_colours_reversed(program: Program) -> None:
+    """Sees the pictures, but names their colours in the wrong order."""
+    doctor_check(program, order=lambda colours: colours[::-1])
 
 
 def doctor_shell(program: Program) -> None:
@@ -438,7 +538,7 @@ MODES = {mode.__name__: mode for mode in (
     plate, answer_only, unverified, unverified_bad, limit, bad_model, hang, stubborn, leaves_helper, slow_helper,
     odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative,
     half_emoji, split_emoji, half_emoji_reason, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login,
-    doctor_check, doctor_shell, doctor_impatient)}
+    doctor_check, doctor_colours_reversed, doctor_shell, doctor_impatient)}
 
 
 class FakeClaude(ClaudeAdapter):
@@ -451,8 +551,9 @@ class FakeClaude(ClaudeAdapter):
         super().__init__()
         self.mode, self.mcp_port = mode, mcp_port
 
-    def command(self, model: str, effort: str, session_id: str | None) -> list[str]:
-        return _command(self.mode, f"http://127.0.0.1:{self.mcp_port}/mcp", super().command(model, effort, session_id))
+    def command(self, model: str, effort: str, session_id: str | None, helpers: bool | None = None) -> list[str]:
+        return _command(self.mode, f"http://127.0.0.1:{self.mcp_port}/mcp",
+                        super().command(model, effort, session_id, helpers))
 
     def usage_command(self) -> list[str]:
         return _command(self.usage_mode, str(self.usage_answer), super().usage_command())
@@ -466,8 +567,9 @@ class FakeCodex(CodexAdapter):
         super().__init__(mcp_port)
         self.mode = mode
 
-    def command(self, model: str, effort: str, session_id: str | None) -> list[str]:
-        return _command(self.mode, f"http://127.0.0.1:{self.mcp_port}/mcp", super().command(model, effort, session_id))
+    def command(self, model: str, effort: str, session_id: str | None, helpers: bool | None = None) -> list[str]:
+        return _command(self.mode, f"http://127.0.0.1:{self.mcp_port}/mcp",
+                        super().command(model, effort, session_id, helpers))
 
     def usage_command(self) -> list[str]:
         return _command(self.usage_mode, str(self.usage_answer), super().usage_command())
