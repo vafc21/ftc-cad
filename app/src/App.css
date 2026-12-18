@@ -493,6 +493,15 @@ input[aria-invalid="true"] {
   flex: none;
 }
 
+.trouble p {
+  flex: 1;
+  min-width: 0;
+}
+
+.trouble .countdown {
+  white-space: nowrap;
+}
+
 /* ---- chat ---- */
 
 .chat {
@@ -942,8 +951,9 @@ input[aria-invalid="true"] {
   text-overflow: ellipsis;
 }
 
+/* Under the bar and the amount, where a date fits. */
 .plans .usage .rest {
-  grid-column: 3;
+  grid-column: 2 / -1;
 }
 
 .plans .usage .wide {

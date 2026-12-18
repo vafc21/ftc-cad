@@ -19,23 +19,28 @@ export function Trouble({ connection, nextTry, isRunning, isKeyUnchecked, onTryN
     <>
       <div className="trouble line">
         <FailedIcon />
-        <p role="status">
-          {isOff ? (
-            <strong>Can't reach the server.</strong>
-          ) : (
+        <p>
+          <span role="status">
+            {isOff ? (
+              <strong>Can't reach the server.</strong>
+            ) : (
+              <>
+                <strong>Not connected.</strong> Turn on Tailscale on this laptop.
+              </>
+            )}
+          </span>
+          {/* Outside of the status, or each second would be read out. */}
+          {isOff && (
             <>
-              <strong>Not connected.</strong> Turn on Tailscale on this laptop.
+              {" "}
+              <Countdown nextTry={nextTry} />
             </>
           )}
         </p>
         {isOff && (
-          <>
-            {/* Outside of the status, or each second would be read out. */}
-            <Countdown nextTry={nextTry} />
-            <button type="button" onClick={onTryNow}>
-              Try now
-            </button>
-          </>
+          <button type="button" onClick={onTryNow}>
+            Try now
+          </button>
         )}
       </div>
       {isRunning && <p>The job goes on on the server and waits up to 30 min for this laptop.</p>}
@@ -53,5 +58,5 @@ function Countdown({ nextTry }: { nextTry: number | null }) {
     return () => clearInterval(timer);
   }, [nextTry]);
   const seconds = nextTry === null ? 0 : Math.ceil((nextTry - now) / 1000);
-  return <span className="minutes quiet">{seconds > 0 ? `Trying again in ${seconds} s.` : "Trying again now."}</span>;
+  return <span className="countdown quiet">{seconds > 0 ? `Trying again in ${seconds} s.` : "Trying again now."}</span>;
 }
