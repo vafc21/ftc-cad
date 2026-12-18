@@ -167,23 +167,41 @@ export function planRows(usage: Usage, models: Model[], now: number) {
   };
 }
 
+export interface Summary {
+  /** Such as `{ name: "Claude", amount: "62%" }`. */
+  entries: { name: string; amount: string }[];
+  /** The age of the oldest reading in it, such as "4 min ago". */
+  age: string | null;
+  /** As in the usage line: older than an hour. */
+  isOld: boolean;
+  /** All of it, such as "Left: Claude 62% · Fable 41% · GPT 88% · 4 min ago". */
+  text: string;
+}
+
 /**
- * For a list that is cut: "Left: Claude 62% · Fable 41% · GPT 88%". Each is what the usage line would
- * say for such a model. `null` without models.
+ * For a list that is cut: what the usage line would say for each kind of model. `null` without
+ * models.
  */
-export function summaryOf(usage: Usage | null, models: Model[], now: number): string | null {
+export function summaryOf(usage: Usage | null, models: Model[], now: number): Summary | null {
   const clis = [...new Set(models.map(({ cli }) => cli))];
-  const parts = new Map<string, { order: number; text: string }>();
+  const found = new Map<string, { order: number; amount: string }>();
+  let oldest: number | null = null;
   for (const model of models) {
     const { label, left } = usageFor(usage, model, now);
     const name = label.split(",")[0];
-    if (parts.has(name)) continue;
+    if (found.has(name)) continue;
     // By plan, and the plan before a model with a limit of its own.
-    const planLabel = usage?.plans.find(({ cli }) => cli === model.cli)?.label ?? PLANS[model.cli];
+    const plan = usage?.plans.find(({ cli }) => cli === model.cli);
+    const planLabel = plan?.label ?? PLANS[model.cli];
     const order = clis.indexOf(model.cli) * 2 + (name === planLabel ? 0 : 1);
-    const short = left === null ? "not known" : amountOf(left).replace(" left", "");
-    parts.set(name, { order, text: `${name} ${short}` });
+    const amount = left === null ? "not known" : amountOf(left).replace(" left", "");
+    found.set(name, { order, amount });
+    const age = plan && usage && left !== null ? ageOf(plan, usage, now) : null;
+    if (age !== null) oldest = Math.max(oldest ?? 0, age);
   }
-  const texts = [...parts.values()].sort((a, b) => a.order - b.order).map(({ text }) => text);
-  return texts.length === 0 ? null : `Left: ${texts.join(" · ")}`;
+  if (found.size === 0) return null;
+  const entries = [...found].sort(([, a], [, b]) => a.order - b.order).map(([name, { amount }]) => ({ name, amount }));
+  const age = oldest === null ? null : agoText(oldest);
+  const text = `Left: ${[...entries.map(({ name, amount }) => `${name} ${amount}`), ...(age ? [age] : [])].join(" · ")}`;
+  return { entries, age, isOld: oldest !== null && oldest > OLD_S, text };
 }

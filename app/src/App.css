@@ -776,6 +776,16 @@ input[aria-invalid="true"] {
   display: block;
 }
 
+/* As in the usage line: the numbers stand out, unless they are old. */
+.summary b {
+  font-weight: 400;
+  color: var(--text);
+}
+
+.summary.old b {
+  color: var(--quiet);
+}
+
 /* The rest is further down. */
 .models.cramped::after {
   content: "";

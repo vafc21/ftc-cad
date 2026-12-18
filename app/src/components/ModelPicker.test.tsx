@@ -174,6 +174,18 @@ test("a server that knows neither ranks nor usage still gives a list", async () 
   await expect.element(list.getByText("The list of models has not arrived yet.")).toBeVisible();
 });
 
+test("an old reading is grey in the short line too", async () => {
+  await page.viewport(911, 480);
+  const old = { ...usage, receivedAt: Date.now() - 2 * 3_600_000 };
+  await render(<Dock usage={old} />);
+  await open();
+  const summary = list.getByText(/^Left: .* · 2 h ago$/);
+  await expect.element(summary).toBeVisible();
+  expect(summary.element().classList.contains("old")).toBe(true);
+  const amount = summary.element().querySelector("b")!;
+  expect(getComputedStyle(amount).color).toBe(getComputedStyle(summary.element()).color);
+});
+
 test("in a small window it may cover the top of the block, but never the message", async () => {
   await page.viewport(911, 480);
   await render(<Dock isTall />);
@@ -198,7 +210,7 @@ test.for([
   expect(box.right).toBeLessThanOrEqual(width);
   expect(box.width).toBe(296);
   expect(box.height).toBeGreaterThan(200);
-  const summary = list.getByText("Left: Claude 62% · Fable 41% · GPT 88%");
+  const summary = list.getByText("Left: Claude 62% · Fable 41% · GPT 88% · 4 min ago");
   if (height > 560) {
     const stop = page.getByRole("button", { name: "Stop" }).element().getBoundingClientRect();
     expect(box.bottom).toBeLessThanOrEqual(stop.top);

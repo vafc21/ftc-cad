@@ -76,13 +76,21 @@ test("one short line tells what is left for each kind of model, by the rules of 
     receivedAt: NOW,
   });
   const own = (used: number) => limit(used, { model: "fable" });
-  expect(summaryOf(plans([limit(38), own(59)]), models, NOW)).toBe("Left: Claude 62% · Fable 41% · GPT 88%");
+  const text = (usage: Usage | null, list = models) => summaryOf(usage, list, NOW)?.text;
+  expect(text(plans([limit(38), own(59)]))).toBe("Left: Claude 62% · Fable 41% · GPT 88% · 4 min ago");
   const session = limit(65, { window: "session", resets_at: at(17, 18, 5) });
-  expect(summaryOf(plans([limit(38), session, own(59.6)]), models, NOW)).toBe("Left: Claude 35% · Fable 35% · GPT 88%");
-  expect(summaryOf(plans([limit(99.5)]), models, NOW)).toBe("Left: Claude under 1% · GPT 88%");
-  expect(summaryOf({ plans: [], receivedAt: NOW }, models, NOW)).toBe("Left: Claude not known · GPT not known");
-  expect(summaryOf(null, models, NOW)).toBe("Left: Claude not known · GPT not known");
+  expect(text(plans([limit(38), session, own(59.6)]))).toBe("Left: Claude 35% · Fable 35% · GPT 88% · 4 min ago");
+  expect(text(plans([limit(99.5)]))).toBe("Left: Claude under 1% · GPT 88% · 4 min ago");
+  expect(text({ plans: [], receivedAt: NOW })).toBe("Left: Claude not known · GPT not known");
+  expect(text(null)).toBe("Left: Claude not known · GPT not known");
   expect(summaryOf(plans([]), [], NOW)).toBeNull();
+});
+
+test("the short line says how old the numbers are, and is grey once they are old, as the usage line", () => {
+  const usage = claude([limit(38)]);
+  expect(summaryOf(usage, models, NOW)).toMatchObject({ isOld: false });
+  const later = NOW + 2 * 60 * MINUTE;
+  expect(summaryOf(usage, models, later)).toMatchObject({ text: "Left: Claude 62% · GPT not known · 2 h ago", isOld: true });
 });
 
 test("a weekday that is today's, but a week away, has its date", () => {

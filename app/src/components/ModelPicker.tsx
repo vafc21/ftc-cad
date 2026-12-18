@@ -152,8 +152,21 @@ function placeAbove(list: HTMLElement, dock: HTMLElement, message: HTMLElement):
 /** Read out in full below, so only for the eye. */
 function Summary({ usage, models }: { usage: Usage | null; models: Model[] }) {
   const now = useMinutes(usage);
-  const text = summaryOf(usage, models, now);
-  return text && <p className="summary small" aria-hidden="true">{text}</p>;
+  const summary = summaryOf(usage, models, now);
+  if (!summary) return null;
+  const { entries, age, isOld } = summary;
+  return (
+    <p className={isOld ? "summary small old" : "summary small"} aria-hidden="true">
+      Left:{" "}
+      {entries.map(({ name, amount }, i) => (
+        <span key={name}>
+          {i > 0 && " · "}
+          {name} <b>{amount}</b>
+        </span>
+      ))}
+      {age && ` · ${age}`}
+    </p>
+  );
 }
 
 interface ModelsProps {
