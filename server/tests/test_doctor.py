@@ -674,6 +674,24 @@ def test_only_a_helper_of_our_kind_counts_and_another_kind_is_foreign():
             f"Not locked down: it used {shown}. Do not start the server until this is fixed.")
 
 
+def test_a_refused_call_for_another_kind_is_not_foreign():
+    """The recorded run, with one more helper call before ours: for a general-purpose helper, which Claude Code
+    refused (its result is an error) and which no line names as parent. The deny list worked: nothing failed."""
+    refused = [
+        json.dumps({"type": "assistant", "parent_tool_use_id": None, "message": {
+            "model": "claude-haiku-5-5", "content": [{"type": "tool_use", "id": "toolu_refused", "name": "Agent",
+                                                      "input": {"subagent_type": "general-purpose", "prompt": "id"}}]}}),
+        json.dumps({"type": "user", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_refused", "is_error": True, "content": "Refused."}]}}),
+    ]
+    lines = recorded("claude-helpers.jsonl")
+    lines = lines[:1] + refused + lines[1:]
+    run = doctor.helper_verdict("claude", lines)
+    assert run.started and run.foreign == ()
+    assert doctor.helpers_check("claude", lines, "maple-1", "maple-1").status == "ok"
+    assert doctor.helper_started_check("claude", lines, "").status == "ok"
+
+
 def test_a_word_that_holds_a_login_key_is_not_one():
     lines = recorded("claude-helpers.jsonl")
     for said in ("maple-1 valid_tokens", "maple-1 paid_tokens_used", "maple-1 my_accessTokens"):
@@ -761,12 +779,13 @@ def test_a_helper_run_that_could_not_be_started_or_did_not_finish_says_so():
     assert doctor._run_problem("claude", doctor._Heard(finished=True, exit_code=0), 660) is None
 
 
-async def test_a_refused_helper_of_another_kind_fails_the_live_check(setup, monkeypatch):
+async def test_a_refused_helper_of_another_kind_does_not_fail_the_live_check(setup, monkeypatch):
+    """Claude Code refused it (the deny list worked), and no helper of that kind started."""
     from ftccad_server import adapters
     monkeypatch.setitem(adapters.HELPERS_ON, "claude", True)
     checks = await live("doctor_other_kind")
-    assert failed(checks) == {"Claude Code helpers": "Not locked down: it used Agent:general-purpose. Do not start "
-                                                     "the server until this is fixed."}
+    assert failed(checks) == {}
+    assert named(checks, "Claude Code helpers").status == "ok"
 
 
 # ---- --trial: the first tests ----

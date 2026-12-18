@@ -798,8 +798,9 @@ def _model(obj: dict) -> str:
 
 def _claude_helpers(objs: list[dict]) -> tuple[set[str], set[str], list[str]]:
     """The ids of the run's own helper tool calls for a helper of our kind (CLAUDE_HELPER_KIND), those of them
-    that lines of their own name as parent, and the calls for a helper of another kind, as "Agent:fork". A call
-    seen only with an empty input (a line of a stream) is neither."""
+    that lines of their own name as parent, and the calls for a helper of another kind that started (a line
+    names it as parent), as "Agent:fork". One that Claude Code refused started nothing: the deny list worked,
+    so it is not foreign. A call seen only with an empty input (a line of a stream) is neither."""
     kinds: dict[str, set[object]] = {}
     names: dict[str, str] = {}
     for obj in objs:
@@ -814,9 +815,11 @@ def _claude_helpers(objs: list[dict]) -> tuple[set[str], set[str], list[str]]:
             if isinstance(given, dict) and given:
                 seen.add(given.get("subagent_type"))
     calls = {call for call, seen in kinds.items() if seen == {CLAUDE_HELPER_KIND}}
+    parents = {parent for obj in objs if (parent := _parent(obj)) is not None}
     other = [f"{names[call]}:{kind}" if isinstance(kind, str) else names[call]
-             for call, seen in kinds.items() for kind in seen if kind != CLAUDE_HELPER_KIND]
-    started = {parent for obj in objs if (parent := _parent(obj)) in calls}
+             for call, seen in kinds.items() if call in parents and call not in calls
+             for kind in seen if kind != CLAUDE_HELPER_KIND]
+    started = calls & parents
     return calls, started, other
 
 
