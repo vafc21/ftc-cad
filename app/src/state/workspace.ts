@@ -44,6 +44,8 @@ export interface WorkspaceState {
   effort: Effort;
   /** What the server told last about the plans. `null` if it never did. */
   usage: Usage | null;
+  /** The user has turned the 3D view once, so it no longer says how. */
+  knowsView: boolean;
 }
 
 /** Why the settings were not saved: one of both. */
@@ -125,6 +127,7 @@ export class Workspace {
     model: null,
     effort: "high",
     usage: null,
+    knowsView: false,
   };
   #listeners = new Set<() => void>();
   #client: ServerClient | null = null;
@@ -245,11 +248,11 @@ export class Workspace {
     this.#saveChoices();
   }
 
-  #use({ url, key, keepsKey, keyProblem, lastProject, model, effort }: Settings): void {
+  #use({ url, key, keepsKey, keyProblem, lastProject, model, effort, knowsView = false }: Settings): void {
     this.#disconnect();
     this.#key = key;
     this.#lastProject = lastProject;
-    this.#set({ url, hasKey: key !== null, keepsKey, keyProblem, model, effort: isEffort(effort) ? effort : "high" });
+    this.#set({ url, hasKey: key !== null, keepsKey, keyProblem, model, effort: isEffort(effort) ? effort : "high", knowsView });
     if (url === null || key === null) return this.#set({ connection: "none", isOpening: false });
     const client = new ServerClient({ url, key });
     this.#client = client;
@@ -262,9 +265,16 @@ export class Workspace {
     client.connect();
   }
 
+  /** The user turned the 3D view. */
+  viewTurned = (): void => {
+    if (this.#state.knowsView) return;
+    this.#set({ knowsView: true });
+    this.#saveChoices();
+  };
+
   #saveChoices(): void {
-    const { model, effort } = this.#state;
-    saveChoices({ lastProject: this.#lastProject, model, effort }).catch(console.error);
+    const { model, effort, knowsView } = this.#state;
+    saveChoices({ lastProject: this.#lastProject, model, effort, knowsView }).catch(console.error);
   }
 
   // ---- connection ----

@@ -5,6 +5,8 @@ export interface Choices {
   lastProject: string | null;
   model: string | null;
   effort: string | null;
+  /** The user has turned the 3D view, so it no longer says how. */
+  knowsView?: boolean;
 }
 
 export interface Settings extends Choices {
@@ -25,5 +27,5 @@ export const checkServer = (address: string): Promise<string> => invoke("check_s
 export const saveServer = (address: string, key: string): Promise<Settings> =>
   invoke("save_server", { address, key: key || null });
 
-export const saveChoices = ({ lastProject, model, effort }: Choices): Promise<void> =>
-  invoke("save_choices", { choices: { lastProject, model, effort } });
+export const saveChoices = ({ lastProject, model, effort, knowsView = false }: Choices): Promise<void> =>
+  invoke("save_choices", { choices: { lastProject, model, effort, knowsView } });

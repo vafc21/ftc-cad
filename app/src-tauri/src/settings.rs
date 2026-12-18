@@ -36,6 +36,8 @@ pub struct Choices {
     last_project: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    /// The user has turned the 3D view, so it no longer says how.
+    knows_view: bool,
 }
 
 /// The settings file.
@@ -772,6 +774,7 @@ mod tests {
             last_project: Some("0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85".into()),
             model: Some("gpt \"é\" 🤖".into()),
             effort: Some("max".into()),
+            knows_view: true,
         }
     }
 

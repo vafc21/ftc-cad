@@ -228,7 +228,7 @@ test("another project opens with its newest version, and is the last one from th
   await started();
   expect(await workspace.open(ARM)).toBeNull();
   expect(session()).toMatchObject({ project: { id: ARM, name: "Arm" }, version: 2, source: "arm 2" });
-  expect(saved).toEqual([{ lastProject: ARM, model: "opus", effort: "high" }]);
+  expect(saved).toEqual([{ lastProject: ARM, model: "opus", effort: "high", knowsView: false }]);
 });
 
 test("a project that can't be opened says why, and the open one stays", async () => {
@@ -389,7 +389,7 @@ test("nothing is picked the first time", async () => {
   workspace.choose({ model: "gpt-6.2-sol" });
   workspace.choose({ effort: "max" });
   expect(whyNotSend(workspace.getState())).toBeNull();
-  expect(saved.at(-1)).toEqual({ lastProject: CLAW, model: "gpt-6.2-sol", effort: "max" });
+  expect(saved.at(-1)).toEqual({ lastProject: CLAW, model: "gpt-6.2-sol", effort: "max", knowsView: false });
 });
 
 test("a remembered model that is gone is not replaced by another", async () => {
@@ -1194,6 +1194,21 @@ test("a message on its way does not stay there if the settings are saved meanwhi
   await workspace.saveServer(server.address, "");
   await seconds(40);
   expect(session()).toMatchObject({ draft: "hello", isSending: false });
+});
+
+test("once the user has turned the 3D view, that is remembered", async () => {
+  await started();
+  expect(workspace.getState().knowsView).toBe(false);
+  workspace.viewTurned();
+  workspace.viewTurned();
+  expect(workspace.getState().knowsView).toBe(true);
+  expect(saved).toHaveLength(1);
+  expect(saved[0]).toMatchObject({ knowsView: true, lastProject: CLAW, model: "opus" });
+  workspace.stop();
+  settings = { ...settings, knowsView: true };
+  workspace = new Workspace({ runDesign, takePictures });
+  await started();
+  expect(workspace.getState().knowsView).toBe(true);
 });
 
 test("a key that the server doesn't know is not saved, and the old one stays", async () => {

@@ -17,6 +17,10 @@ interface Props {
   /** The export, kept outside, so that its end is told also after a change of the project. */
   exported?: ExportState | null;
   onExported?: (state: ExportState | null) => void;
+  /** The 3D view says how to use the mouse. */
+  hasViewHelp?: boolean;
+  /** The user turned the 3D view. */
+  onViewTurned?: () => void;
 }
 
 export interface View {
@@ -35,7 +39,16 @@ interface Shown {
 export type ExportState = { step: "saving" } | { step: "saved"; path: string } | { step: "failed"; error: EngineError };
 
 /** The 3D view, its numbers and the export. Runs the project's design whenever it changes. */
-export const Design = memo(function Design({ id, name, source, onMeasured, onView, ...props }: Props) {
+export const Design = memo(function Design({
+  id,
+  name,
+  source,
+  onMeasured,
+  onView,
+  hasViewHelp,
+  onViewTurned,
+  ...props
+}: Props) {
   const [shown, setShown] = useState<Shown | null>(null);
   /** The model file that the 3D view shows. It can be an older one than that of `shown`. */
   const [inView, setInView] = useState<ArrayBuffer | null>(null);
@@ -109,7 +122,13 @@ export const Design = memo(function Design({ id, name, source, onMeasured, onVie
 
       <main className="middle">
         {progress && <div className="progress" />}
-        <ModelView glb={shown?.glb ?? null} onShown={setInView} onRefused={setProblem} />
+        <ModelView
+          glb={shown?.glb ?? null}
+          onShown={setInView}
+          onRefused={setProblem}
+          hasHelp={hasViewHelp}
+          onTurned={onViewTurned}
+        />
         {progress && !shown && (
           <p className="starting" role="status">
             {progress}

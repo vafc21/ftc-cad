@@ -366,6 +366,15 @@ input[aria-invalid="true"] {
   background: var(--surface);
 }
 
+/* Quiet, in a corner, and gone once the user has turned the view. */
+.view-help {
+  position: absolute;
+  inset: auto auto 8px 12px;
+  font-size: 12px;
+  color: var(--quiet);
+  pointer-events: none;
+}
+
 /* A thin bar that moves along the top of the view while the engine works. */
 .progress {
   position: absolute;

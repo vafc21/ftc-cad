@@ -15,12 +15,15 @@ const OTHER_SIZE = 2;
 const GRID_CELLS = 24;
 
 /**
- * Shows one model on a canvas: the left button turns, the right one moves, the wheel zooms. Draws
- * only when something changed.
+ * Shows one model on a canvas: the left button turns, the right one (or Shift and the left one)
+ * moves, the wheel zooms. A double click beside the model turns back to the first view. Draws only
+ * when something changed.
  */
 export class Viewer {
   /** Is told when the graphics card lost the drawing (true) and when it is back (false). */
   onLost: (isLost: boolean) => void = () => {};
+  /** Is told each time the user has turned the view. */
+  onTurned: () => void = () => {};
 
   #canvas: HTMLCanvasElement;
   #renderer: THREE.WebGLRenderer;
@@ -33,6 +36,8 @@ export class Viewer {
   #grid: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial> | null = null;
   #frame = 0;
   #listeners = new AbortController();
+  /** Where the camera looked from when the user began to move it. */
+  #before = new THREE.Vector3();
 
   /** Throws if this computer can't draw in 3D. */
   constructor(canvas: HTMLCanvasElement) {
@@ -48,8 +53,11 @@ export class Viewer {
     this.#controls.keyPanSpeed = 20;
     this.#controls.listenToKeyEvents(canvas);
     this.#controls.addEventListener("change", this.#redraw);
+    this.#controls.addEventListener("start", this.#startMoving);
+    this.#controls.addEventListener("end", this.#endMoving);
 
     const { signal } = this.#listeners;
+    canvas.addEventListener("dblclick", this.#homeBeside, { signal });
     canvas.addEventListener("keydown", this.#zoomWithKeys, { signal });
     canvas.addEventListener("webglcontextlost", () => this.onLost(true), { signal });
     canvas.addEventListener(
@@ -84,18 +92,28 @@ export class Viewer {
     this.#useTheme(); // colours the new grid, and draws
     this.#controls.minDistance = size / 40;
     this.#controls.maxDistance = size * 15;
-    if (growth > OTHER_SIZE || growth < 1 / OTHER_SIZE) this.fit();
+    if (growth > OTHER_SIZE || growth < 1 / OTHER_SIZE) this.#fit(this.#direction());
     return box;
   }
 
-  /** Moves the camera, without turning it, so that the whole model is visible. */
+  /** Turns back to the first view and moves the camera so that the whole model is visible. */
   fit(): void {
+    this.#fit(FIRST_DIRECTION);
+  }
+
+  /** From the model towards the camera. */
+  #direction(): THREE.Vector3 {
+    return this.#camera.position.clone().sub(this.#controls.target).normalize();
+  }
+
+  /** Looks from this direction so that the whole model is visible. */
+  #fit(direction: THREE.Vector3): void {
     if (!this.#model) return;
     this.#resize();
     const { box } = this.#model;
     const camera = this.#camera;
     const target = box.getCenter(new THREE.Vector3());
-    const back = camera.position.clone().sub(this.#controls.target).normalize();
+    const back = direction.clone();
     // The size of the model as seen from this direction.
     camera.position.copy(target).add(back);
     camera.lookAt(target);
@@ -116,6 +134,8 @@ export class Viewer {
     this.#listeners.abort();
     this.#size.disconnect();
     this.#controls.removeEventListener("change", this.#redraw);
+    this.#controls.removeEventListener("start", this.#startMoving);
+    this.#controls.removeEventListener("end", this.#endMoving);
     this.#controls.dispose();
     this.#removeModel();
     this.#renderer.dispose();
@@ -137,6 +157,25 @@ export class Viewer {
     this.#renderer.setClearColor(theme.background);
     this.#grid?.material.color.set(theme.grid);
     this.#redraw();
+  };
+
+  #startMoving = (): void => {
+    this.#before.copy(this.#direction());
+  };
+
+  /** Moving and zooming keep the direction. */
+  #endMoving = (): void => {
+    if (this.#direction().angleTo(this.#before) > THREE.MathUtils.degToRad(1)) this.onTurned();
+  };
+
+  /** Only beside the model, so that a double click on a part stays free for later. */
+  #homeBeside = (event: MouseEvent): void => {
+    if (!this.#model) return;
+    const { left, top, width, height } = this.#canvas.getBoundingClientRect();
+    const point = new THREE.Vector2(((event.clientX - left) / width) * 2 - 1, -((event.clientY - top) / height) * 2 + 1);
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(point, this.#camera);
+    if (ray.intersectObject(this.#model.object, true).length === 0) this.fit();
   };
 
   #zoomWithKeys = (event: KeyboardEvent): void => {

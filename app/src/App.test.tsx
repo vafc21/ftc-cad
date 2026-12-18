@@ -15,6 +15,7 @@ let settings: Settings;
 const runDesign = vi.fn();
 const save = vi.fn();
 const exportStep = vi.fn();
+let choices: unknown[];
 
 /** The width on screen says which design it is. */
 const WIDTHS: Record<string, number> = { "claw 1": 11, "claw new": 22, "claw from elsewhere": 33, "arm 1": 44, "start design": 55 };
@@ -29,6 +30,7 @@ beforeEach(async () => {
     { id: ARM, name: "Arm", versions: ["arm 1"] },
   ];
   settings = savedSettings(server);
+  choices = [];
   const glb = await plateGlb();
   save.mockReset().mockResolvedValue(null);
   exportStep.mockReset().mockResolvedValue(null);
@@ -38,7 +40,7 @@ beforeEach(async () => {
   });
   server.install((command, args) => {
     if (command === "load_settings") return settings;
-    if (command === "save_choices") return null;
+    if (command === "save_choices") return void choices.push(args.choices);
     if (command === "save_server") return (settings = { ...settings, url: args.address, key: args.key });
     if (command === "run_design") return runDesign(args);
     if (command === "plugin:dialog|save") return save(args);
@@ -75,6 +77,33 @@ async function proposed() {
   await expect.element(size("claw new")).toBeVisible();
   return screen;
 }
+
+test("the 3D view says how to use the mouse until the user has turned it once", async () => {
+  vi.spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => {});
+  vi.spyOn(Element.prototype, "releasePointerCapture").mockImplementation(() => {});
+  const { unmount } = await opened();
+  const help = page.getByText("Drag: turn · Right-drag or Shift+drag: move · Scroll: zoom");
+  await expect.element(help).toBeVisible();
+  const view = document.querySelector(".view")!.getBoundingClientRect();
+  const box = help.element().getBoundingClientRect();
+  expect(box.left - view.left).toBeLessThan(20);
+  expect(view.bottom - box.bottom).toBeLessThan(20);
+  const canvas = document.querySelector("canvas")!;
+  const { left, top, width, height } = canvas.getBoundingClientRect();
+  const send = (type: string, dx: number) =>
+    canvas.dispatchEvent(
+      new PointerEvent(type, { bubbles: true, pointerId: 1, pointerType: "mouse", button: 0, buttons: type === "pointerup" ? 0 : 1, clientX: left + width / 2 + dx, clientY: top + height / 2 }),
+    );
+  send("pointerdown", 0);
+  for (const dx of [20, 40, 60]) send("pointermove", dx);
+  send("pointerup", 60);
+  await expect.element(help).not.toBeInTheDocument();
+  expect(choices.at(-1)).toMatchObject({ knowsView: true });
+  await unmount();
+  settings = { ...settings, knowsView: true };
+  await opened();
+  expect(help.query()).toBeNull();
+});
 
 test("without a server it shows the example, and says so", async () => {
   settings = { ...settings, url: null, key: null };

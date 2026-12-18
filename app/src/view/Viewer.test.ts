@@ -253,6 +253,49 @@ test("a model can't load anything from elsewhere", async () => {
   expect(fetched).not.toHaveBeenCalled();
 });
 
+test("Fit turns back to the first view, from the front right above", async () => {
+  await viewer.load(plate);
+  await frames(2);
+  const start = edges();
+  await drag(0, 150, -300); // from below
+  await drag(2, 80, 0);
+  expect(edges()).not.toEqual(start);
+  viewer.fit();
+  await frames(2);
+  const back = edges();
+  for (const side of ["x", "y", "width", "height"] as const) expect(Math.abs(back[side] - start[side]), side).toBeLessThan(3);
+});
+
+test("a double click beside the model turns back too, and one on it does nothing", async () => {
+  await viewer.load(plate);
+  await frames(2);
+  const start = edges();
+  await drag(0, 150, 100);
+  const turned = edges();
+  const { left, top } = canvas.getBoundingClientRect();
+  const click = (x: number, y: number) =>
+    canvas.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, clientX: left + x, clientY: top + y }));
+  click(turned.x, turned.y); // its middle
+  await frames(2);
+  expect(edges()).toEqual(turned);
+  click(10, 10);
+  await frames(2);
+  expect(Math.abs(edges().width - start.width)).toBeLessThan(3);
+});
+
+test("it tells once the user has turned the view, but not for moving or zooming", async () => {
+  const turned = vi.fn();
+  viewer.onTurned = turned;
+  await viewer.load(plate);
+  await frames(2);
+  await drag(2, 60, 40);
+  canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: 300, clientX: 400, clientY: 300, cancelable: true }));
+  await frames(2);
+  expect(turned).not.toHaveBeenCalled();
+  await drag(0, 60, 0);
+  expect(turned).toHaveBeenCalled();
+});
+
 test("the left button turns, the right one moves, the wheel zooms", async () => {
   await viewer.load(plate);
   await frames(2);

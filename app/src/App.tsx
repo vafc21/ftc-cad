@@ -67,6 +67,8 @@ export function App() {
           onView={setView}
           exported={exported}
           onExported={setExported}
+          hasViewHelp={state.url !== undefined && !state.knowsView}
+          onViewTurned={workspace.viewTurned}
         />
       )}
 

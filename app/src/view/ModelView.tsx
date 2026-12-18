@@ -8,11 +8,15 @@ interface Props {
   onShown: (glb: ArrayBuffer) => void;
   /** The view can't show the file. If it showed another one before, it still does. */
   onRefused: (error: EngineError) => void;
+  /** Says how to use the mouse. */
+  hasHelp?: boolean;
+  /** The user turned the view. */
+  onTurned?: () => void;
 }
 
 const HELP = "3D view. Arrow keys move, Shift and arrow keys turn, plus and minus zoom.";
 
-export function ModelView({ glb, onShown, onRefused }: Props) {
+export function ModelView({ glb, onShown, onRefused, hasHelp = false, onTurned }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [viewer, setViewer] = useState<Viewer | null>(null);
   const [problem, setProblem] = useState<"lost" | "none" | null>(null);
@@ -40,6 +44,10 @@ export function ModelView({ glb, onShown, onRefused }: Props) {
   }, []);
 
   useEffect(() => {
+    if (viewer) viewer.onTurned = () => onTurned?.();
+  }, [viewer, onTurned]);
+
+  useEffect(() => {
     if (!viewer || !glb) return;
     let isCurrent = true;
     viewer.load(glb).then(
@@ -55,6 +63,9 @@ export function ModelView({ glb, onShown, onRefused }: Props) {
         <button type="button" className="fit" onClick={() => viewer?.fit()}>
           Fit
         </button>
+      )}
+      {glb && !problem && hasHelp && (
+        <p className="view-help">Drag: turn · Right-drag or Shift+drag: move · Scroll: zoom</p>
       )}
       {problem && (
         <p className="view-note">
