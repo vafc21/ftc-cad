@@ -43,7 +43,13 @@ export function Trouble({ connection, nextTry, isRunning, isKeyUnchecked, onTryN
           </button>
         )}
       </div>
-      {isRunning && <p>The job goes on on the server and waits up to 30 min for this laptop.</p>}
+      {isRunning && (
+        <p>
+          {isOff
+            ? "If the server is still running, the job goes on and waits up to 30 min for this laptop."
+            : "The job goes on on the server and waits up to 30 min for this laptop."}
+        </p>
+      )}
       {isKeyUnchecked && <p className="quiet">The key isn't checked yet.</p>}
     </>
   );

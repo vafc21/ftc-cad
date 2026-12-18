@@ -599,12 +599,15 @@ test("while a job runs it says that the job goes on without this laptop", async 
   await expect.element(stopButton).toBeVisible();
   server.isUp = false;
   server.drop();
-  const goesOn = page.getByText("The job goes on on the server and waits up to 30 min for this laptop.");
-  await expect.element(goesOn).toBeVisible();
+  // The server itself may be stopped.
+  const mayGoOn = page.getByText("If the server is still running, the job goes on and waits up to 30 min for this laptop.");
+  await expect.element(mayGoOn).toBeVisible();
   server.hasTailscale = false;
+  await page.getByRole("button", { name: "Try now" }).click();
   await expect.element(page.getByText("Not connected.", { exact: true })).toBeVisible();
   await expect.element(page.getByText("Turn on Tailscale on this laptop.", { exact: false })).toBeVisible();
-  await expect.element(goesOn).toBeVisible();
+  await expect.element(page.getByText("The job goes on on the server and waits up to 30 min for this laptop.")).toBeVisible();
+  expect(mayGoOn.query()).toBeNull();
   expect(page.getByRole("button", { name: "Try now" }).query()).toBeNull();
 });
 
