@@ -19,7 +19,8 @@ def user_version(path) -> int:
 
 def test_a_new_database_has_the_current_layout(db_path):
     Store(db_path)
-    assert LAYOUT >= 1 and user_version(db_path) == LAYOUT
+    assert LAYOUT == 2 and user_version(db_path) == LAYOUT
+    assert {"shares", "share_books"} <= tables(db_path)
 
 
 def test_a_database_from_before_layouts_were_numbered_is_upgraded_and_keeps_its_data(db_path):
@@ -155,3 +156,82 @@ def test_the_nightly_backup_never_upgrades(db_path, tmp_path):
 def test_the_nightly_backup_of_a_current_file(store, db_path, tmp_path):
     copy = backup_database(db_path, tmp_path / "b", NOW)
     assert copy.name == "ftccad-20261217-033005.db" and user_version(copy) == LAYOUT
+
+
+# ---- layout 2: FTC CAD's share of each plan and its counts ----
+
+LAYOUT_1_TABLES = ("laptops", "projects", "versions", "drafts", "sessions", "jobs")
+
+
+def layout_1_file(db_path):
+    """A file made with layout 1's SCHEMA, with a row in every table."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(db_path)
+    db.executescript(store_module.SCHEMA)
+    db.executescript("""
+        INSERT INTO laptops VALUES ('l1', 'desk', 'hash', '2026-12-01T10:00:00+00:00', NULL);
+        INSERT INTO laptops VALUES ('l2', 'old', 'hash2', '2026-11-01T10:00:00+00:00', '2026-11-02T10:00:00+00:00');
+        INSERT INTO projects VALUES ('p1', 'claw', 'subsystem', '2026-12-01T10:00:00+00:00');
+        INSERT INTO versions VALUES ('p1', 1, 'print(1)', '2026-12-01T10:00:00+00:00', NULL, NULL);
+        INSERT INTO versions VALUES ('p1', 2, 'print(2)', '2026-12-02T10:00:00+00:00', 'l1', 'j1');
+        INSERT INTO drafts VALUES ('j2', 'p1', 'print(3)', '2026-12-03T10:00:00+00:00');
+        INSERT INTO sessions VALUES ('p1', 'claude-opus-5-5', 's1');
+        INSERT INTO jobs VALUES ('j1', 'p1', 'l1', 'done', NULL, 'made it', '{"source": "x"}', 1,
+                                 '2026-12-02T09:00:00+00:00');
+        INSERT INTO jobs VALUES ('j2', 'p1', 'l1', 'failed', 'stopped by hand', '', NULL, 0,
+                                 '2026-12-03T09:00:00+00:00');
+        PRAGMA user_version = 1;
+    """)
+    db.close()
+
+
+def rows(path) -> dict[str, list[tuple]]:
+    with sqlite3.connect(path) as db:
+        return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in LAYOUT_1_TABLES}
+
+
+def test_a_layout_1_database_is_upgraded_to_2_and_keeps_its_data(db_path):
+    layout_1_file(db_path)
+    before = rows(db_path)
+    assert all(before.values())
+    store = Store(db_path)
+    assert user_version(db_path) == 2 and rows(db_path) == before
+    assert {"shares", "share_books"} <= tables(db_path)
+    assert store.get_share("claude") == 50 and store.load_book("claude") is None
+    assert store.get_version("p1")["source"] == "print(2)"
+    store.set_share("codex", 20)
+    store.save_book("codex", {"windows": []})
+    assert Store(db_path).get_share("codex") == 20 and rows(db_path) == before
+
+
+def test_a_copy_is_kept_before_the_upgrade_to_layout_2(db_path):
+    layout_1_file(db_path)
+    before = rows(db_path)
+    Store(db_path)
+    copies = list(db_path.parent.glob("ftccad-before-layout-2-*.db"))
+    assert len(copies) == 1 and stat.S_IMODE(copies[0].stat().st_mode) == 0o600
+    assert user_version(copies[0]) == 1 and rows(copies[0]) == before
+    assert not {"shares", "share_books"} & tables(copies[0])
+
+
+def test_the_step_from_layout_1_runs_inside_the_transaction(db_path, monkeypatch):
+    layout_1_file(db_path)
+    real = store_module.UPGRADES[1]
+
+    def then_fail(db):
+        real(db)
+        raise sqlite3.OperationalError("power cut")
+
+    monkeypatch.setitem(store_module.UPGRADES, 1, then_fail)
+    with pytest.raises(sqlite3.OperationalError):
+        Store(db_path)
+    assert user_version(db_path) == 1 and not {"shares", "share_books"} & tables(db_path)
+
+
+def test_the_share_table_refuses_what_the_store_refuses(store, db_path):
+    """Also a program that writes to the file by itself cannot leave a share the server can't use."""
+    with sqlite3.connect(db_path) as db:
+        for bad in ("INSERT INTO shares VALUES ('claude', 101)", "INSERT INTO shares VALUES ('gemini', 40)",
+                    "INSERT INTO shares VALUES ('codex', NULL)"):
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(bad)

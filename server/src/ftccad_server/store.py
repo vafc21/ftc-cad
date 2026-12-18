@@ -1,4 +1,4 @@
-"""Projects, versions, jobs and laptop keys, in one SQLite file.
+"""Projects, versions, jobs, laptop keys and FTC CAD's share of each plan, in one SQLite file.
 
 SQLite can't store half an emoji, and one would lose everything that is saved with it. So all text
 from outside goes through `clean_text` here, whoever calls.
@@ -25,8 +25,11 @@ BACKUPS_KEPT = 14
 # The layout of the tables, kept in the file as `PRAGMA user_version`. From v0.1.0 on every change
 # of the layout gets a new number and an upgrade step in UPGRADES, or an update would break the
 # saved projects. A file made before layouts were numbered says 0.
-LAYOUT = 1
+LAYOUT = 2
 
+CLIS = ("claude", "codex")   # the plans FTC CAD uses
+
+# Layout 1. Never changed: a new layout adds a step below.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS laptops (
     id TEXT PRIMARY KEY,
@@ -96,14 +99,34 @@ def _statements(script: str):
             part = ""
 
 
+# Layout 2 adds FTC CAD's share of each plan, and its counts: a ShareBook's saved() as JSON. IF NOT
+# EXISTS as in layout 1: a file can be brought back to an older number with its tables kept.
+LAYOUT_2 = """
+CREATE TABLE IF NOT EXISTS shares (
+    cli TEXT PRIMARY KEY CHECK (cli IN ('claude','codex')),
+    percent INTEGER NOT NULL CHECK (percent BETWEEN 0 AND 100)
+);
+CREATE TABLE IF NOT EXISTS share_books (
+    cli TEXT PRIMARY KEY,
+    book TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
 def _layout_0_to_1(db: sqlite3.Connection) -> None:
     for statement in _statements(SCHEMA):   # adds what a file from before numbered layouts lacks, keeps the rest
         db.execute(statement)
 
 
+def _layout_1_to_2(db: sqlite3.Connection) -> None:
+    for statement in _statements(LAYOUT_2):
+        db.execute(statement)
+
+
 # Each step takes a file from the layout number to the next one. It runs inside a transaction that also
 # sets the new number, so it must not commit (no executescript), and it is never run twice.
-UPGRADES = {0: _layout_0_to_1}
+UPGRADES = {0: _layout_0_to_1, 1: _layout_1_to_2}
 
 
 class LayoutNotKnown(Exception):
@@ -140,6 +163,11 @@ _JOB = "id, project_id, laptop_id, state, reason"
 _FINISHED = "state IN ('done','failed','stopped')"
 
 
+def _need_cli(cli: str) -> None:
+    if cli not in CLIS:
+        raise ValueError(f"There is no plan called {cli!r}; the plans are {' and '.join(CLIS)}.")
+
+
 def _job(row: tuple) -> dict:
     return dict(zip(_JOB.split(", "), row))
 
@@ -170,9 +198,10 @@ def read_layout(path: Path) -> int | None:
 
 def _upgrade(path: Path, db: sqlite3.Connection) -> None:
     """Brings an older layout up to LAYOUT, one step at a time, each step and its number in one
-    transaction. A copy of the file is kept first, beside it."""
-    if _layout(db) < LAYOUT and db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
-        _checked_copy(path, _free_name(path.parent, f"ftccad-before-layout-{LAYOUT}-{_stamp()}"))
+    transaction. A copy of the file is kept first, beside it, named after the first step's layout."""
+    layout = _layout(db)
+    if layout < LAYOUT and db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+        _checked_copy(path, _free_name(path.parent, f"ftccad-before-layout-{layout + 1}-{_stamp()}"))
     while True:
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -489,3 +518,35 @@ class Store:
         """The laptop has dealt with the job. Does nothing for another laptop's job."""
         with self._tx() as db:
             db.execute("UPDATE jobs SET dismissed=1 WHERE id=? AND laptop_id=?", (job_id, laptop_id))
+
+    # FTC CAD's share of each plan, and its counts
+
+    def get_share(self, cli: str) -> int:
+        """In percent of each window of the plan; DEFAULT_SHARE until it is set."""
+        from .share import DEFAULT_SHARE   # here: share.py's Share uses the Store
+        _need_cli(cli)
+        with self._tx(write=False) as db:
+            row = db.execute("SELECT percent FROM shares WHERE cli=?", (cli,)).fetchone()
+        return row[0] if row else DEFAULT_SHARE
+
+    def set_share(self, cli: str, percent: int) -> None:
+        _need_cli(cli)
+        if isinstance(percent, bool) or not isinstance(percent, int) or not 0 <= percent <= 100:
+            raise ValueError(f"The share must be a whole number from 0 to 100, not {percent!r}.")
+        with self._tx() as db:
+            db.execute("INSERT INTO shares (cli, percent) VALUES (?,?) "
+                       "ON CONFLICT(cli) DO UPDATE SET percent=excluded.percent", (cli, percent))
+
+    def load_book(self, cli: str) -> dict | None:
+        """What `save_book` was given last, None before it."""
+        with self._tx(write=False) as db:
+            row = db.execute("SELECT book FROM share_books WHERE cli=?", (cli,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_book(self, cli: str, book: dict) -> None:
+        """`book` is a ShareBook's saved(), kept as it is. Escaped JSON is plain ASCII, so nothing in it
+        needs `clean_text`, and it comes back the same."""
+        with self._tx() as db:
+            db.execute("INSERT INTO share_books (cli, book, updated_at) VALUES (?,?,?) "
+                       "ON CONFLICT(cli) DO UPDATE SET book=excluded.book, updated_at=excluded.updated_at",
+                       (cli, json.dumps(book), _now()))

@@ -6,6 +6,7 @@ import uuid
 
 import pytest
 
+from ftccad_server.share import DEFAULT_SHARE, ShareBook
 from ftccad_server.store import Busy, NameInUse, NotFound, Store, VersionConflict
 
 
@@ -439,3 +440,51 @@ def test_a_laptop_is_known_until_it_is_removed(store, desk):
     assert store.has_laptop(str(uuid.uuid4())) is False
     store.remove_laptop("desk")
     assert store.has_laptop(desk) is False
+
+
+# ---- FTC CAD's share of each plan and its counts (layout 2) ----
+
+def test_the_share_is_50_until_it_is_set(store):
+    assert store.get_share("claude") == store.get_share("codex") == DEFAULT_SHARE == 50
+    store.set_share("claude", 30)
+    assert store.get_share("claude") == 30 and store.get_share("codex") == 50
+    store.set_share("claude", 0)
+    store.set_share("codex", 100)
+    assert store.get_share("claude") == 0 and store.get_share("codex") == 100
+
+
+@pytest.mark.parametrize("cli, percent", [
+    ("claude", -1), ("claude", 101), ("claude", 50.5), ("claude", True), ("claude", "40"), ("gemini", 40),
+])
+def test_a_share_outside_0_to_100_is_refused_and_changes_nothing(store, cli, percent):
+    store.set_share("claude", 30)
+    with pytest.raises(ValueError):
+        store.set_share(cli, percent)
+    assert store.get_share("claude") == 30 and store.get_share("codex") == 50
+
+
+def test_a_share_of_another_cli_is_refused_when_it_is_read(store):
+    with pytest.raises(ValueError):
+        store.get_share("gemini")
+
+
+def test_a_saved_book_comes_back(store):
+    assert store.load_book("claude") is None
+    book = {"windows": [{"window": "week", "model": None, "used": 12.5, "last": 40.0,
+                         "resets_at": "2026-12-21T09:00:00+00:00"},
+                        {"window": "week", "model": "claude-opus-5-5", "used": 0, "last": 3,
+                         "resets_at": None}],
+            "last_reading": {"at": "2026-12-18T10:00:00+00:00", "idle": False},
+            "something_new": ["kept as it is", "\u00e9t\u00e9 \U0001f600"]}
+    store.save_book("claude", book)
+    assert store.load_book("claude") == book and store.load_book("codex") is None
+    newer = ShareBook().saved()
+    store.save_book("claude", newer)
+    assert store.load_book("claude") == newer
+
+
+def test_a_book_and_its_time_are_in_the_database(store, db_path):
+    store.save_book("codex", {"windows": []})
+    with sqlite3.connect(db_path) as db:
+        cli, book, updated_at = db.execute("SELECT cli, book, updated_at FROM share_books").fetchone()
+    assert cli == "codex" and book == '{"windows": []}' and updated_at.endswith("+00:00")
