@@ -187,3 +187,10 @@ def test_backup_of_a_file_from_an_older_server_is_refused_and_leaves_it(env, tmp
     with sqlite3.connect(db) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
     assert not (tmp_path / "copies").exists()
+
+
+def test_serve_refuses_an_mcp_port_that_run_cli_does_not_use(env, capsys, monkeypatch):
+    import ftccad_server.admin as admin
+    monkeypatch.setattr(admin, "run_server", lambda *args: pytest.fail("it must not start"))
+    code, out, err = run(["serve"], {**env, "FTCCAD_PUBLIC_HOST": "127.0.0.1", "FTCCAD_MCP_PORT": "9001"}, capsys)
+    assert code == 1 and "8788" in err and "FTCCAD_MCP_PORT" in err and "Traceback" not in err

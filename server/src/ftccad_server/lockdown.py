@@ -16,6 +16,7 @@ what was asked.
 from __future__ import annotations
 
 import os
+import signal
 import sys
 
 from .adapters import _CODEX_DISABLE, ClaudeAdapter, CodexAdapter
@@ -120,6 +121,8 @@ def main(args: list[str]) -> int:
         return 2
     if check:
         return 0
+    for ignored_by_python in (signal.SIGPIPE, signal.SIGXFSZ):   # an exec would hand on Python's own choice
+        signal.signal(ignored_by_python, signal.SIG_DFL)
     os.execv(program, [cli, *argv[1:]])
     return 0   # never reached
 

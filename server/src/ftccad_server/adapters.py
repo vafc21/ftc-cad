@@ -29,6 +29,15 @@ CODEX_DISABLED_FEATURES = (
     "plugin_sharing", "image_generation", "multi_agent", "goals", "tool_suggest",
     "skill_search", "skill_mcp_dependency_install", "hooks", "sleep_tool",
     "view_image", "workspace_dependencies", "in_app_local_automation",
+    # On in Codex 0.177.1 on the Jetson and in neither list (ruling R71, fail closed: our tools need none).
+    "code_mode_host_output_truncation", "command_sessions_world_state", "concurrent_reasoning_summaries",
+    "daemon_updates", "defer_async_user_messaging", "defer_goal_tools", "deferred_tool_world_state",
+    "gateway_setup_wizard", "gcp_setup_wizard", "guardian_include_additional_context",
+    "hide_model_catalog_in_context", "incremental_tools_legacy", "incremental_tools_legacy_gcp",
+    "mcp_connection_sharing", "mcp_lazy_stdio_startup", "mcp_shared_repl_cwd", "model_catalog_in_context",
+    "model_catalog_lookup", "omit_skill_descriptions", "pets", "pets_creation", "prediction_preserve_parent_tools",
+    "reasoning_effort_override", "retain_client_tool_outputs", "tui_workspace", "unified_image_budget",
+    "untrusted_as_tool_output",
 )
 _CODEX_DISABLE = [arg for feature in CODEX_DISABLED_FEATURES for arg in ("--disable", feature)]
 

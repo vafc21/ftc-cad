@@ -82,7 +82,8 @@ it stops before changing anything and names it.
 - Settings are in `/etc/ftccad/ftccad.env` (`FTCCAD_MAX_JOBS` is how many jobs run at once;
   `FTCCAD_MCP_PORT` must stay 8788, because run-cli always uses that port).
   After a change: `sudo systemctl restart ftccad-server`.
-- Update: bring the new code over (as in step 1), then `./install.sh --plan` and `sudo ./install.sh`.
+- Update when no job runs: the install restarts a running server, which ends every job that is
+  running. Bring the new code over (as in step 1), then `./install.sh --plan` and `sudo ./install.sh`.
   It installs the new server and restarts it if it was running. New versions of the programs: change
   the version and its SHA-256 in `versions.env`, then the same.
   After Codex changes, run `ftccad-server doctor`: it fails if a new Codex feature is on that we
@@ -119,7 +120,18 @@ asking it to run `id` or read its own login file gets nothing. The exit code is 
 
 These are filled in when the server is installed (plan steps 6 to 8).
 
-- Codex features that stay on with our `--disable` list, Codex 0.177.1: *to be recorded.* Get them with
+- Codex features with our `--disable` list, Codex 0.177.1 (Jetson, 2026-12-17): `ftccad-server doctor`
+  found 27 features on that were in neither list: `code_mode_host_output_truncation`,
+  `command_sessions_world_state`, `concurrent_reasoning_summaries`, `daemon_updates`,
+  `defer_async_user_messaging`, `defer_goal_tools`, `deferred_tool_world_state`, `gateway_setup_wizard`,
+  `gcp_setup_wizard`, `guardian_include_additional_context`, `hide_model_catalog_in_context`,
+  `incremental_tools_legacy`, `incremental_tools_legacy_gcp`, `mcp_connection_sharing`,
+  `mcp_lazy_stdio_startup`, `mcp_shared_repl_cwd`, `model_catalog_in_context`, `model_catalog_lookup`,
+  `omit_skill_descriptions`, `pets`, `pets_creation`, `prediction_preserve_parent_tools`,
+  `reasoning_effort_override`, `retain_client_tool_outputs`, `tui_workspace`, `unified_image_budget`,
+  `untrusted_as_tool_output`. All 27 are now switched off with the others (ruling R71: fail closed, our
+  tools need none of them); the allowed list is unchanged. `doctor --live` is what shows our tools still
+  work with them off. To see the list again:
 
       sudo -u ftccad-codex -i codex features list $(/opt/ftccad/venv/bin/python -c \
         'from ftccad_server.adapters import _CODEX_DISABLE as d; print(" ".join(d))') | awk '$NF=="true"'

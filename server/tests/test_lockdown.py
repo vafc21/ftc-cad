@@ -133,3 +133,13 @@ def test_it_refuses_with_a_plain_line_and_runs_nothing(tmp_path):
     assert result.returncode == 2 and result.stdout == ""
     assert "refused" in result.stderr and "secret" not in result.stderr
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("signal_name", ["PIPE", "XFSZ"])
+def test_the_program_gets_the_normal_signals_not_pythons_ignored_ones(tmp_path, signal_name):
+    """Python ignores SIGPIPE and SIGXFSZ for itself; an exec would hand that on to the program."""
+    program = tmp_path / "claude"
+    program.write_text(f"#!/bin/sh\nkill -{signal_name} $$\necho survived\n")
+    program.chmod(0o755)
+    result = run("job-1", str(program), "claude", "version")
+    assert "survived" not in result.stdout and result.returncode != 0

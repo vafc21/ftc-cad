@@ -413,3 +413,29 @@ async def test_another_mcp_port_fails_because_run_cli_always_uses_8788(setup):
     setup["config"].write_text(json.dumps(claude_mcp_config(9999)))
     message = failed(await check(setup, FTCCAD_MCP_PORT="9999"))["Claude MCP settings"]
     assert "8788" in message and "FTCCAD_MCP_PORT" in message
+
+
+# R71: what Codex 0.177.1 had on, on the Jetson, beyond both lists: switched off, fail closed.
+JETSON_0_177_1_NEW = (
+    "code_mode_host_output_truncation", "command_sessions_world_state", "concurrent_reasoning_summaries",
+    "daemon_updates", "defer_async_user_messaging", "defer_goal_tools", "deferred_tool_world_state",
+    "gateway_setup_wizard", "gcp_setup_wizard", "guardian_include_additional_context",
+    "hide_model_catalog_in_context", "incremental_tools_legacy", "incremental_tools_legacy_gcp",
+    "mcp_connection_sharing", "mcp_lazy_stdio_startup", "mcp_shared_repl_cwd", "model_catalog_in_context",
+    "model_catalog_lookup", "omit_skill_descriptions", "pets", "pets_creation", "prediction_preserve_parent_tools",
+    "reasoning_effort_override", "retain_client_tool_outputs", "tui_workspace", "unified_image_budget",
+    "untrusted_as_tool_output")
+
+
+def test_the_features_codex_0_177_1_had_on_are_switched_off():
+    assert len(JETSON_0_177_1_NEW) == 27
+    assert set(JETSON_0_177_1_NEW) <= set(CODEX_DISABLED_FEATURES)
+    assert not set(JETSON_0_177_1_NEW) & set(CODEX_ALLOWED_FEATURES)
+    assert "code_mode_host" in CODEX_ALLOWED_FEATURES and "code_mode_host" not in CODEX_DISABLED_FEATURES
+    assert len(set(CODEX_DISABLED_FEATURES)) == len(CODEX_DISABLED_FEATURES)
+
+
+async def test_with_them_switched_off_the_jetsons_list_passes(setup):
+    listed = GOOD_FEATURES + features(off=JETSON_0_177_1_NEW)
+    checks = await check(setup, Programs(codex_features_list=(0, listed)))
+    assert named(checks, "Codex features").status == "ok"

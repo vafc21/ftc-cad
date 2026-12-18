@@ -263,6 +263,8 @@ async def run(*argv, env=None):
     ["job-1", "claude", "claude", "-p"],                              # an old-style command line
     ["job-1", "bash", "version"],                                     # not one of ours
     ["../../etc/x", "claude", "version"],                             # a job id that is a path
+    ["-x", "claude", "version"],                                      # a job id that looks like an option
+    ["-", "claude", "version"],
     ["", "claude", "version"],
     ["job-1", "claude"],                                              # no request
 ])
@@ -290,7 +292,7 @@ async def test_stop_cli_before_the_start_keeps_the_program_from_starting(rig):
     assert list((rig["run"] / "claude").iterdir()) == []   # the mark was used up
 
 
-@pytest.mark.parametrize("args", [["claude", "../x"], ["bash", "job-1"], ["job-1"], ["claude", ""]])
+@pytest.mark.parametrize("args", [["claude", "../x"], ["bash", "job-1"], ["job-1"], ["claude", ""], ["claude", "-x"]])
 async def test_stop_cli_refuses_what_is_not_a_job_of_ours(rig, args):
     code, _, err = await run(rig["scripts"]["stop-cli"], *args)
     assert code != 0 and err.strip()

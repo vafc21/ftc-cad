@@ -43,7 +43,7 @@ job=$1
 cli=$2
 shift 2
 case $job in
-    '' | *[!A-Za-z0-9-]*) fail "the job id must be letters, digits and dashes" ;;
+    '' | [!A-Za-z0-9]* | *[!A-Za-z0-9-]*) fail "the job id must be letters, digits and dashes, starting with a letter or digit" ;;
 esac
 [ ${#job} -le 64 ] || fail "the job id is too long"
 case $cli in

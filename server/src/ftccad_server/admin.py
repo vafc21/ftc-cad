@@ -71,6 +71,10 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
     try:
         if args.command == "serve":
             settings = Settings.from_env(env)
+            from .lockdown import MCP_PORT
+            if settings.mcp_port != MCP_PORT:   # run-cli gives the programs our tools only there (R69)
+                raise ConfigError(f"FTCCAD_MCP_PORT must be {MCP_PORT}: run-cli always gives the AI programs "
+                                  f"our tools on that port.")
             run_server(settings, {"claude": ClaudeAdapter(), "codex": CodexAdapter(settings.mcp_port)}, sudo_launcher())
             return 0
         if args.command == "doctor":
