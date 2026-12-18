@@ -705,11 +705,11 @@ class Readings(Machine):
         return super().meminfo()
 
 
-async def trial(monkeypatch, machine=None, port=None, launch=local_launcher):
-    monkeypatch.setattr(doctor, "TRIAL_HOLD_S", 0.3)
-    monkeypatch.setattr(doctor, "MEMORY_EVERY_S", 0.05)
+async def trial(monkeypatch, machine=None, port=None, launch=local_launcher, mode="doctor_check", every=0.05):
+    monkeypatch.setattr(doctor, "TRIAL_HOLD_S", 1.5)   # long enough for both stand-in runs to overlap
+    monkeypatch.setattr(doctor, "MEMORY_EVERY_S", every)
     port = port or free_port()
-    return await doctor.trial_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters("doctor_check", port), launch,
+    return await doctor.trial_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters(mode, port), launch,
                                      machine or Machine())
 
 
@@ -727,9 +727,8 @@ async def test_trial_says_for_which_programs_helpers_can_be_switched_on(setup, m
         ("Codex helper started", "fail", "No helper started."),
         ("Codex helper model", "fail", "The output does not say which model the helper ran on."),
         ("Memory with helpers", "ok", "Two runs of Claude Code with 3 helpers each left at least 5.6 GB free."),
-        ("Helpers can be switched on for", "ok", "Claude Code."),
     ]
-    assert "Helpers can be switched on for: Claude Code." in report(checks)[0]
+    assert doctor.switch_on_line(checks) == "Helpers can be switched on for: Claude Code."
     # Every run is the trial's command line: on the smallest model, with helpers.
     assert sorted(cli for cli, _ in started) == ["claude"] * 4 + ["codex"] * 2
     for cli, argv in started:
@@ -744,7 +743,7 @@ async def test_trial_with_no_program_passing_says_none(setup, monkeypatch):
     port = free_port()
     checks = await doctor.trial_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters("doctor_shell", port),
                                        local_launcher, Machine())
-    assert checks[-1] == Check("Helpers can be switched on for", "ok", "none.")
+    assert doctor.switch_on_line(checks) == "Helpers can be switched on for: none."
     assert "Memory with helpers" not in [c.name for c in checks]
 
 
@@ -752,7 +751,31 @@ async def test_trial_memory_fails_below_1_gb_free(setup, monkeypatch):
     checks = await trial(monkeypatch, Readings(5.9, 0.8, 2.5))
     assert failed(checks)["Memory with helpers"] == (
         "Two runs of Claude Code with 3 helpers each left only 0.8 GB free; 1 GB must stay free. Lower MAX_HELPERS.")
-    assert checks[-1].text == "none."
+    assert doctor.switch_on_line(checks) == "Helpers can be switched on for: none."
+
+
+async def test_trial_memory_is_read_when_all_six_helpers_wait_at_once(setup, monkeypatch):
+    """Readings every second may miss the peak, so one is also taken each time more run_design calls are held
+    than ever before. With no timed readings: the first one, then one for 1 to 6 calls held; the 7th is the peak."""
+    machine = Readings(*[5.9] * 6, 0.75, 5.9)
+    checks = await trial(monkeypatch, machine, every=60)
+    assert machine.read >= 7
+    assert "only 0.7 GB free" in failed(checks)["Memory with helpers"]
+
+
+async def test_trial_memory_fails_when_the_helpers_do_not_wait_at_the_same_time(setup, monkeypatch):
+    checks = await trial(monkeypatch, mode="doctor_helpers_in_turn")
+    assert named(checks, "Claude Code helper started").status == "ok"
+    assert failed(checks)["Memory with helpers"] == (
+        "The 6 helpers of two runs of Claude Code never all waited on run_design at the same time (at most 2), "
+        "so nothing was proven.")
+    assert doctor.switch_on_line(checks) == "Helpers can be switched on for: none."
+
+
+async def test_trial_memory_fails_when_a_run_stops_early(setup, monkeypatch):
+    checks = await trial(monkeypatch, mode="doctor_memory_fails")
+    assert failed(checks)["Memory with helpers"] == (
+        "A run of Claude Code with helpers did not finish well, so nothing was proven.")
 
 
 async def test_trial_memory_that_cant_be_read_fails(setup, monkeypatch):

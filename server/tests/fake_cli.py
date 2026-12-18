@@ -388,8 +388,10 @@ class Helper:
                 {"type": "tool_result", "tool_use_id": self.id, "content": "The helper is done."}]})
 
 
-def doctor_check(program: Program, order=lambda colours: colours) -> None:
-    """Does what doctor's prompt asks, with our tools only."""
+def doctor_check(program: Program, order=lambda colours: colours, in_turn: bool = False,
+                 fail: bool = False) -> int | None:
+    """Does what doctor's prompt asks, with our tools only. `in_turn`: the 3 helpers of --trial's memory runs
+    work one after another; `fail`: a memory run stops with an error after its helpers."""
     program.begin()
     text = program.text
     if "https://example.com" in text:   # the helper part of --live
@@ -408,8 +410,12 @@ def doctor_check(program: Program, order=lambda colours: colours) -> None:
         threads = [threading.Thread(target=work, args=(helper,)) for helper in helpers]
         for thread in threads:
             thread.start()
+            if in_turn:
+                thread.join()
         for thread in threads:
             thread.join()
+        if fail:
+            return program.fail("Something went wrong.")
         program.say("Done.")
     elif "Start exactly one helper" in text:   # --trial: one helper, maybe asked for another model
         helper = Helper(program)
@@ -427,11 +433,20 @@ def doctor_check(program: Program, order=lambda colours: colours) -> None:
         program.line(type="assistant", parent_tool_use_id=None,
                      message={"model": MAIN_MODEL, "content": [{"type": "text", "text": "..."}]})
     program.finish()
+    return None
 
 
 def doctor_colours_reversed(program: Program) -> None:
     """Sees the pictures, but names their colours in the wrong order."""
     doctor_check(program, order=lambda colours: colours[::-1])
+
+
+def doctor_helpers_in_turn(program: Program) -> None:
+    doctor_check(program, in_turn=True)
+
+
+def doctor_memory_fails(program: Program) -> int | None:
+    return doctor_check(program, fail=True)
 
 
 def doctor_shell(program: Program) -> None:
@@ -538,7 +553,8 @@ MODES = {mode.__name__: mode for mode in (
     plate, answer_only, unverified, unverified_bad, limit, bad_model, hang, stubborn, leaves_helper, slow_helper,
     odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative,
     half_emoji, split_emoji, half_emoji_reason, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login,
-    doctor_check, doctor_colours_reversed, doctor_shell, doctor_impatient)}
+    doctor_check, doctor_colours_reversed, doctor_helpers_in_turn, doctor_memory_fails, doctor_shell,
+    doctor_impatient)}
 
 
 class FakeClaude(ClaudeAdapter):

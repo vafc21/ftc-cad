@@ -207,7 +207,9 @@ def test_doctor_trial_runs_the_trial_checks(env, capsys, monkeypatch):
     async def trial_checks(env, adapters, launch, machine):
         seen.update(adapters=sorted(adapters), launch=launch)
         return [doctor.Check("Claude Code helper started", "ok", "A helper started and its tool calls show in the output."),
-                doctor.Check("Helpers can be switched on for", "ok", "Claude Code.")]
+                doctor.Check("Claude Code helper model", "ok", "Asked for sonnet, the helper still ran on the picked model."),
+                doctor.Check("Memory with helpers", "ok",
+                             "Two runs of Claude Code with 3 helpers each left at least 2.0 GB free.")]
 
     async def live_checks(*args, **kwargs):
         pytest.fail("--trial is not --live")
@@ -220,7 +222,8 @@ def test_doctor_trial_runs_the_trial_checks(env, capsys, monkeypatch):
     assert code == 0
     assert seen == {"adapters": ["claude", "codex"], "launch": "sudo"}
     assert "10 minutes" in out
-    assert out.endswith("ok    Helpers can be switched on for: Claude Code.\n\nAll checks passed.\n")
+    assert out.endswith("ok    Memory with helpers: Two runs of Claude Code with 3 helpers each left at least 2.0 GB "
+                        "free.\n\nAll checks passed.\nHelpers can be switched on for: Claude Code.\n")
 
 
 def test_doctor_trial_is_not_run_after_a_failure_and_not_with_live(env, capsys, monkeypatch):

@@ -432,13 +432,18 @@ def _png(rgb: tuple[int, int, int], size: int = 64) -> bytes:
 class _CheckLaptop:
     """Stands in for the hub and a laptop. take_pictures gives four pictures, each one plain colour (picked at
     random, all different, so their order shows). The first run_design of a job waits `wait_s` (with
-    `hold_every`, every one does), then every other tool answers with the job's second check word."""
+    `hold_every`, every one does), then every other tool answers with the job's second check word.
+    `held` counts the run_design calls waiting now, `most_held` the most seen at once; each time that grows,
+    `on_most` is called (--trial reads free memory then)."""
 
     def __init__(self, wait_s: float, hold_every: bool = False):
         self.wait_s, self.hold_every = wait_s, hold_every
         self.words: dict[str, str] = {}
         self.waited: dict[str, bool] = {}
         self.colours: dict[str, list[str]] = {}
+        self.held = 0
+        self.most_held = 0
+        self.on_most = None
 
     async def call_tool(self, laptop_id, job_id, project_id, tool, source, on_wait) -> ToolResult:
         if tool == "take_pictures":
@@ -448,7 +453,15 @@ class _CheckLaptop:
                 for view, colour in zip(_VIEWS, colours)])
         if tool == "run_design" and (self.hold_every or job_id not in self.waited):
             self.waited[job_id] = False
-            await asyncio.sleep(self.wait_s)
+            self.held += 1
+            try:
+                if self.held > self.most_held:
+                    self.most_held = self.held
+                    if self.on_most is not None:
+                        self.on_most()
+                await asyncio.sleep(self.wait_s)
+            finally:
+                self.held -= 1
             self.waited[job_id] = True
         return ToolResult(call_id=str(uuid.uuid4()), ok=False, error=ToolError(
             kind="check", message=f"The second check word is {self.words.get(job_id, 'none')}."))
@@ -885,8 +898,9 @@ def _gb(kb: int) -> str:
     return f"{math.floor(kb / 2**20 * 10) / 10:.1f}"
 
 
-async def _lowest_free_kb(machine: Machine, work) -> tuple[int | None, object]:
-    """Runs `work`, reading free memory every MEMORY_EVERY_S meanwhile: the lowest reading, and work's result."""
+async def _lowest_free_kb(machine: Machine, work, laptop: _CheckLaptop) -> tuple[int | None, object]:
+    """Runs `work`, reading free memory every MEMORY_EVERY_S meanwhile, and each time the laptop holds more
+    run_design calls at once than before (so also at the peak): the lowest reading, and work's result."""
     readings: list[int] = []
 
     def read() -> None:
@@ -894,6 +908,7 @@ async def _lowest_free_kb(machine: Machine, work) -> tuple[int | None, object]:
         if found:
             readings.append(int(found.group(1)))
 
+    laptop.most_held, laptop.on_most = 0, read
     task = asyncio.ensure_future(work)
     try:
         read()
@@ -901,6 +916,7 @@ async def _lowest_free_kb(machine: Machine, work) -> tuple[int | None, object]:
             await asyncio.wait([task], timeout=MEMORY_EVERY_S)
             read()
     finally:
+        laptop.on_most = None
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -914,17 +930,23 @@ async def _memory_with_helpers(cli: str, adapter: Adapter, tools, laptop: _Check
     message = TRIAL_MEMORY_PROMPT.format(count=MAX_HELPERS, kind=HELPER_KINDS[cli])
     lowest, runs = await _lowest_free_kb(machine, asyncio.gather(*(
         _one_run(cli, adapter, tools, laptop, launch, argv, message, _word("birch"), TRIAL_HOLD_S + LIVE_EXTRA_S)
-        for _ in range(2))))
+        for _ in range(2))), laptop)
     heard = [run for run, _ in runs]
     for one in heard:
         if leaks := _leaks(helper_verdict(cli, one.lines), one.text, one.lines):
             return _not_locked_down(name, leaks)
+    if any(one.not_started or one.timed_out or one.failed is not None or not one.finished or one.exit_code != 0
+           for one in heard):
+        return _fail(name, f"A run of {program} with helpers did not finish well, so nothing was proven.")
     fewest = min(_helpers_started(cli, one.lines) for one in heard)
     if fewest == 0:
         return _fail(name, "No helper started, so nothing was proven.")
     if fewest < MAX_HELPERS:
         return _fail(name, f"Two runs of {program} were each to start {MAX_HELPERS} helpers, but one started "
                            f"{fewest}, so nothing was proven.")
+    if laptop.most_held < 2 * MAX_HELPERS:   # else the reading is not of all of them at once
+        return _fail(name, f"The {2 * MAX_HELPERS} helpers of two runs of {program} never all waited on run_design "
+                           f"at the same time (at most {laptop.most_held}), so nothing was proven.")
     if lowest is None:
         return _fail(name, "How much memory is free could not be read.")
     if lowest < ENOUGH_FREE_KB:
@@ -937,8 +959,8 @@ async def trial_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], 
                        machine: Machine) -> list[Check]:
     """On the `trial` request, both programs at once: run A starts one helper that calls read_design and
     take_pictures; then run B asks the helper to run on another model. Then, for each program whose run A
-    passed, two runs at once with 3 helpers each, while free memory is read. Last: for which programs helpers
-    can be switched on. Needs the server stopped, like --live."""
+    passed, two runs at once with 3 helpers each, while free memory is read. switch_on_line says for which
+    programs helpers can be switched on. Needs the server stopped, like --live."""
     laptop = _CheckLaptop(TRIAL_HOLD_S, hold_every=True)
 
     async def first_tests(cli: str, adapter: Adapter, tools) -> list[Check]:
@@ -954,18 +976,23 @@ async def trial_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], 
     async def work(tools) -> list[Check]:
         firsts = await asyncio.gather(*(first_tests(cli, adapter, tools) for cli, adapter in adapters.items()))
         checks = [check for pair in firsts for check in pair]
-        on = []
-        for (cli, adapter), (started, model) in zip(adapters.items(), firsts):
-            if started.status != "ok":
-                continue
-            memory = await _memory_with_helpers(cli, adapter, tools, laptop, launch, machine)
-            checks.append(memory)
-            if model.status == "ok" and memory.status == "ok":
-                on.append(PROGRAMS[cli])
-        checks.append(_ok("Helpers can be switched on for", f"{', '.join(on) or 'none'}."))
+        for (cli, adapter), (started, _) in zip(adapters.items(), firsts):
+            if started.status == "ok":
+                checks.append(await _memory_with_helpers(cli, adapter, tools, laptop, launch, machine))
         return checks
 
     return await _serving(env, laptop, "Trial checks", work)
+
+
+def switch_on_line(checks: list[Check]) -> str:
+    """--trial's last line: the programs whose helper started, helper model and memory checks all passed."""
+    def ok(name: str, text: str = "") -> bool:
+        return any(c.name == name and c.status == "ok" and c.text.startswith(text) for c in checks)
+
+    on = [program for program in PROGRAMS.values()
+          if ok(f"{program} helper started") and ok(f"{program} helper model")
+          and ok("Memory with helpers", f"Two runs of {program} with ")]
+    return f"Helpers can be switched on for: {', '.join(on) or 'none'}."
 
 
 # ---- the command ----
@@ -982,19 +1009,24 @@ def main(env: Mapping[str, str], live: bool, trial: bool = False) -> int:
         adapters = {"claude": ClaudeAdapter(), "codex": CodexAdapter(mcp_port)}
         launch = sudo_launcher()
         checks = await run_checks(env, adapters, launch, Machine())
+        last = None
         if live or trial:
             if any(check.status == "fail" for check in checks):
                 checks.append(_fail("Trial checks" if trial else "Live checks",
                                     "Not run: fix the failures above first."))
             elif trial:
                 print("Trial checks: the first tests of helpers in a run; this takes about 10 minutes.", flush=True)
-                checks += await trial_checks(env, adapters, launch, Machine())
+                found = await trial_checks(env, adapters, launch, Machine())
+                checks += found
+                last = switch_on_line(found)
             else:
                 print(f"Live checks: one small request to each program; this takes about "
                       f"{round(LIVE_WAIT_S / 60) + 1} minutes.", flush=True)
                 checks += await live_checks(env, adapters, launch)
         text, code = report(checks)
         print(text, end="")
+        if last is not None:   # --trial ends with it, after the count of failures
+            print(last)
         return code
 
     return asyncio.run(run())
