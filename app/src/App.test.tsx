@@ -272,6 +272,19 @@ test("Export STEP is a plain button, and says when it holds a change that isn't 
   await expect.element(page.getByText("Saved to /home/claw.step", { exact: true })).toBeVisible();
 });
 
+test("Ask the assistant to fix it puts the request in the message box", async () => {
+  await opened();
+  runDesign.mockImplementation(({ source }) =>
+    source === "claw new" ? Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }) : answer("{}", new ArrayBuffer(0)),
+  );
+  server.send(running, proposalFor("claw new"), done);
+  await expect.element(page.getByText("The assistant's change has an error, so the 3D view can't show it.", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Ask the assistant to fix it" }).click();
+  const message = page.getByRole("textbox", { name: "Message" });
+  await expect.element(message).toHaveValue("Fix the error in the design");
+  await expect.element(message).toHaveFocus();
+});
+
 test("a project whose design fails shows nothing of the project before it", async () => {
   await opened();
   runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }));
@@ -444,7 +457,7 @@ test.for(["light", "dark"] as const)("all texts can be read in the %s theme", as
   await userEvent.keyboard("{Escape}");
   runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }));
   await page.getByRole("button", { name: "Use theirs" }).click();
-  await expect.element(page.getByText("Line 6")).toBeVisible();
+  await expect.element(page.getByText(/so the 3D view can't show it/)).toBeVisible();
   server.send({ ...running, job_id: JOB_2 }, { ...running, job_id: JOB_2, state: "failed", reason: "Limit" });
   await expect.element(page.getByText("Failed.", { exact: true })).toBeVisible();
   check(15);
@@ -507,7 +520,7 @@ test.for([
   runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: long, line: 6 }));
   server.intercept = () => null;
   await undo.click();
-  await expect.element(page.getByText("Line 6")).toBeVisible();
+  await expect.element(page.getByText(/so the 3D view can't show it/)).toBeVisible();
   expect(view().height).toBeGreaterThan(height * 0.4);
   expect([root.scrollWidth, root.scrollHeight]).toEqual([width, height]);
   expect(isInside(page.getByText("0 holes").element())).toBe(true);

@@ -88,8 +88,13 @@ test("a design that fails keeps the last good model, with its numbers and export
   runDesign.mockRejectedValue(failure);
   await rerender(<Design {...project} source="bad" />);
   const alert = page.getByRole("alert");
-  await expect.element(alert).toHaveTextContent(/The name 'wdith' was not found\..*Line 6/);
-  await expect.element(alert).toHaveTextContent("You still see the last version that worked.");
+  await expect.element(alert).toHaveTextContent(`This design has an error, so the 3D view can't show it. You still see the last version that worked.`);
+  const details = page.getByText("details", { exact: true });
+  expect(page.getByText("Line 6").element().checkVisibility()).toBe(false); // behind a quiet toggle
+  await details.click();
+  await expect.element(page.getByText("The name 'wdith' was not found.")).toBeVisible();
+  await expect.element(page.getByText("Line 6")).toBeVisible();
+  expect(page.getByRole("button", { name: "Try again" }).query()).toBeNull(); // it would fail the same way
   await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
   expect(document.querySelector("canvas")).toBe(canvas);
 
@@ -148,7 +153,7 @@ test("a model that is too big says that the view still shows the one before it",
   // The same is still true when the next design does not even run.
   runDesign.mockRejectedValue(failure);
   await rerender(<Design {...project} source="bad" />);
-  await expect.element(alert).toHaveTextContent("The name 'wdith' was not found. You still see the model before it.");
+  await expect.element(alert).toHaveTextContent("This design has an error, so the 3D view can't show it. You still see the model before it.");
 
   runDesign.mockResolvedValue(plateAnswer(await plateGlb()));
   await rerender(<Design {...project} source="small again" />);
@@ -159,8 +164,33 @@ test("texts from a design are shown as text", async () => {
   const message = '<img src="x" onerror="document.title = `hacked`"> & <b>bold</b>';
   runDesign.mockRejectedValue({ kind: "build", message, line: 3 });
   const { container } = await render(<Design {...plate} />);
+  await page.getByText("details", { exact: true }).click();
   await expect.element(page.getByText(message)).toBeVisible();
   expect(container.querySelector("img, b")).toBeNull();
+});
+
+test("an error in the assistant's change can be sent back to the assistant", async () => {
+  const askFix = vi.fn();
+  const project = { id: "claw", name: "Claw", source: "good" };
+  const { rerender } = await render(<Design {...project} />);
+  await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
+  runDesign.mockRejectedValue(failure);
+  await rerender(<Design {...project} source="bad" isUnsaved onAskFix={askFix} />);
+  const alert = page.getByRole("alert");
+  await expect.element(alert).toHaveTextContent("The assistant's change has an error, so the 3D view can't show it. You still see the last version that worked.");
+  await page.getByRole("button", { name: "Ask the assistant to fix it" }).click();
+  expect(askFix).toHaveBeenCalledOnce();
+  expect(page.getByRole("button", { name: "Try again" }).query()).toBeNull();
+});
+
+test("only a crash of the engine itself offers Try again", async () => {
+  for (const kind of ["crashed", "internal"]) {
+    runDesign.mockRejectedValueOnce({ kind, message: "The CAD engine stopped unexpectedly. Try again.", line: null });
+    const { unmount } = await render(<Design {...plate} onAskFix={() => {}} />);
+    await expect.element(page.getByRole("button", { name: "Try again" })).toBeVisible();
+    expect(page.getByRole("button", { name: "Ask the assistant to fix it" }).query()).toBeNull();
+    await unmount();
+  }
 });
 
 test("export asks for a place and says where the file is", async () => {

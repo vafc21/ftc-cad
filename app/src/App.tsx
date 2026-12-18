@@ -83,6 +83,7 @@ export function App() {
           onExported={setExported}
           hasViewHelp={state.url !== undefined && !state.knowsView}
           isUnsaved={!!session?.proposal && source === session.proposal.source}
+          onAskFix={session ? () => askFix(workspace) : undefined}
           onViewTurned={workspace.viewTurned}
         />
       )}
@@ -124,6 +125,12 @@ function openProjects(isNew: boolean): void {
   const menu = document.getElementById("projects");
   menu?.showPopover();
   if (isNew) menu?.querySelector("input")?.focus();
+}
+
+/** The message is the user's to send, after a look. */
+function askFix(workspace: Workspace): void {
+  workspace.type("Fix the error in the design");
+  focusMessage();
 }
 
 /** Once it is there: the block appears with the project. */

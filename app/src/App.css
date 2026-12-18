@@ -426,8 +426,21 @@ input[aria-invalid="true"] {
   overflow-wrap: anywhere;
 }
 
+.message .said {
+  flex: 1;
+  min-width: 0;
+}
+
+.message details p {
+  max-height: 4lh;
+}
+
+.message summary {
+  width: max-content;
+  cursor: pointer;
+}
+
 .message .line {
-  flex: none;
   font-weight: 600;
 }
 

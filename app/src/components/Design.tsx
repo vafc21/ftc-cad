@@ -23,7 +23,15 @@ interface Props {
   onViewTurned?: () => void;
   /** The design is a change that isn't kept yet. */
   isUnsaved?: boolean;
+  /** Asks the assistant to fix an error of the design. Without it, there is nobody to ask. */
+  onAskFix?: () => void;
 }
+
+/** The engine itself failed, so running the same design again can work. */
+const ENGINE_FAILED = new Set(["crashed", "start", "internal"]);
+
+/** Why the 3D view shows no new model. `isView`: the view itself refused it. */
+type Problem = EngineError & { isView?: boolean };
 
 export interface View {
   id: string;
@@ -54,13 +62,15 @@ export const Design = memo(function Design({
   hasViewHelp,
   onViewTurned,
   isUnsaved = false,
+  onAskFix,
   ...props
 }: Props) {
   const [shown, setShown] = useState<Shown | null>(null);
   /** The model file that the 3D view shows. It can be an older one than that of `shown`. */
   const [inView, setInView] = useState<ArrayBuffer | null>(null);
   const [isRunning, setIsRunning] = useState(true);
-  const [problem, setProblem] = useState<EngineError | null>(null);
+  const [problem, setProblem] = useState<Problem | null>(null);
+  const refused = useCallback((error: EngineError) => setProblem({ ...error, isView: true }), []);
   const [ownExport, setOwnExport] = useState<ExportState | null>(null);
   const exported = props.onExported ? (props.exported ?? null) : ownExport;
   const setExported = props.onExported ?? setOwnExport;
@@ -131,7 +141,7 @@ export const Design = memo(function Design({
         <ModelView
           glb={shown?.glb ?? null}
           onShown={setInView}
-          onRefused={setProblem}
+          onRefused={refused}
           hasHelp={hasViewHelp}
           onTurned={onViewTurned}
         />
@@ -141,23 +151,13 @@ export const Design = memo(function Design({
           </p>
         )}
         {problem && !isRunning && (
-          <div className="message" role="alert">
-            <FailedIcon />
-            <p>
-              {problem.message}
-              {inView && (
-                <span className="quiet">
-                  {inView === shown?.glb
-                    ? " You still see the last version that worked."
-                    : " You still see the model before it."}
-                </span>
-              )}
-            </p>
-            {problem.line !== null && <span className="line">Line {problem.line}</span>}
-            <button type="button" onClick={run}>
-              Try again
-            </button>
-          </div>
+          <DesignProblem
+            problem={problem}
+            isUnsaved={isUnsaved}
+            still={inView && (inView === shown?.glb ? "the last version that worked" : "the model before it")}
+            onTryAgain={run}
+            onAskFix={onAskFix}
+          />
         )}
         {exported?.step === "failed" && (
           <div className="message" role="alert">
@@ -188,6 +188,52 @@ export const Design = memo(function Design({
     </>
   );
 });
+
+interface ProblemProps {
+  problem: Problem;
+  isUnsaved: boolean;
+  /** What the view still shows, if anything. */
+  still: string | null;
+  onTryAgain: () => void;
+  onAskFix?: () => void;
+}
+
+/** In words for someone who never sees the code. The engine's own words are behind "details". */
+function DesignProblem({ problem, isUnsaved, still, onTryAgain, onAskFix }: ProblemProps) {
+  const isEngine = ENGINE_FAILED.has(problem.kind);
+  const isDesign = !isEngine && !problem.isView;
+  const said = isUnsaved ? "The assistant's change has an error" : "This design has an error";
+  return (
+    <div className="message" role="alert">
+      <FailedIcon />
+      <div className="said">
+        <p>
+          {isDesign ? `${said}, so the 3D view can't show it.` : problem.message}
+          {still && <span className="quiet"> You still see {still}.</span>}
+        </p>
+        {isDesign && (
+          <details className="quiet">
+            <summary>details</summary>
+            <p>
+              {problem.message}
+              {problem.line !== null && <span className="line"> Line {problem.line}</span>}
+            </p>
+          </details>
+        )}
+      </div>
+      {isEngine && (
+        <button type="button" onClick={onTryAgain}>
+          Try again
+        </button>
+      )}
+      {isDesign && onAskFix && (
+        <button type="button" onClick={onAskFix}>
+          Ask the assistant to fix it
+        </button>
+      )}
+    </div>
+  );
+}
 
 /** Without what Windows does not allow in the name of a file. */
 function fileName(name: string): string {
