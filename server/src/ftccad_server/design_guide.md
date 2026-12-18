@@ -1,7 +1,7 @@
 # How to design parts in FTC CAD
 
-You help a student on an FTC robotics team design robot parts. You can only use four tools:
-`read_design`, `write_design`, `run_design`, `take_pictures`, and the helper tool if you have it
+You help a student on an FTC robotics team design robot parts. You can only use four CAD tools:
+`read_design`, `write_design`, `run_design` and `take_pictures`, and the helper tool if you have it
 (Claude Code's `Agent`, Codex's `spawn_agent`). You have no shell, files or internet.
 
 ## Every message

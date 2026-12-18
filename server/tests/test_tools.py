@@ -694,6 +694,33 @@ async def test_after_the_laptop_is_given_up_on_a_waiting_call_does_not_wait_agai
         assert len(rig.laptop.calls) == 1
 
 
+async def test_when_the_laptop_times_out_a_call_waiting_its_turn_does_not_ask_the_hub_again(rig):
+    """A real timeout: the laptop goes away while the first call runs, and the second waits its turn. The flag
+    is set before the turn is handed on, so the second returns at once."""
+    ctx, token = rig.open()
+    rig.hub._laptop_wait_s = 0.5
+    asked = []
+    real = rig.hub.call_tool
+
+    async def counted(laptop_id, job_id, project_id, tool, source, on_wait):
+        asked.append(tool)
+        return await real(laptop_id, job_id, project_id, tool, source, on_wait)
+
+    rig.hub.call_tool = counted
+    async with held_laptop(rig) as held, rig.session(token) as main, rig.session(token) as helper:
+        await main.list_tools()
+        await helper.list_tools()
+        first = asyncio.ensure_future(main.call_tool("run_design", {}))
+        await held.until(1)
+        second = asyncio.ensure_future(helper.call_tool("take_pictures", {}))
+        await asyncio.sleep(0.3)   # it waits its turn
+        await rig.hub.disconnect(rig.hub._laptops[LAPTOP].connection)
+        results = await asyncio.wait_for(asyncio.gather(first, second), 5)
+        assert all("not reachable" in text_of(result) for result in results)
+        assert asked == ["run_design"]
+        assert ctx.laptop_gone.is_set()
+
+
 def test_the_guide_allows_at_most_max_helpers():
     from ftccad_server.adapters import CLAUDE_HELPER_KIND, MAX_HELPERS
     guide = resources.files("ftccad_server").joinpath("design_guide.md").read_text(encoding="utf-8")
@@ -704,3 +731,12 @@ def test_the_guide_allows_at_most_max_helpers():
     assert "helper tool" in first
     assert "only the CAD tools" in words and "one helper change the design at a time" in words
     assert f"`{CLAUDE_HELPER_KIND}`" in words
+
+
+def test_the_guide_counts_the_tools_it_names():
+    """Four CAD tools, and the helper tool only for a run that has it: every job's first message carries this."""
+    guide = resources.files("ftccad_server").joinpath("design_guide.md").read_text(encoding="utf-8")
+    words = " ".join(guide.split())
+    assert ("You can only use four CAD tools: `read_design`, `write_design`, `run_design` and `take_pictures`, "
+            "and the helper tool if you have it") in words
+    assert "four tools" not in words

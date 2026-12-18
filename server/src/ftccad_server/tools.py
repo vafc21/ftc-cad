@@ -234,7 +234,12 @@ class ToolServer:
         async with job.turn if self._in_turn_only else contextlib.nullcontext():
             if ctx.laptop_gone.is_set():   # given up on while this call waited: don't wait for it again
                 raise LaptopGone("The laptop did not come back in time.")
-            return await self._hub.call_tool(ctx.laptop_id, ctx.job_id, ctx.project_id, tool, source, ctx.on_wait)
+            try:
+                return await self._hub.call_tool(ctx.laptop_id, ctx.job_id, ctx.project_id, tool, source,
+                                                 ctx.on_wait)
+            except LaptopGone:
+                ctx.laptop_gone.set()   # before the turn is handed on, so the next call in line sees it
+                raise
 
     @staticmethod
     def _failure(result: ToolResult) -> str:
