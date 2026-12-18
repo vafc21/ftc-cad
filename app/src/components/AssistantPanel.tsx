@@ -58,7 +58,13 @@ function Connection({ state, workspace, onOpenSettings }: Pick<Props, "state" | 
   if (connection === "off" || connection === "no_tailscale") {
     return (
       <div className="connection trouble-box">
-        <Trouble connection={connection} nextTry={nextTry} isRunning={false} onTryNow={() => workspace.tryNow()} />
+        <Trouble
+          connection={connection}
+          nextTry={nextTry}
+          isRunning={false}
+          isKeyUnchecked={state.isKeyUnchecked}
+          onTryNow={() => workspace.tryNow()}
+        />
       </div>
     );
   }
@@ -111,6 +117,7 @@ function Dock({ session, state, workspace, view }: DockProps) {
         session={session}
         connection={state.connection}
         nextTry={state.nextTry}
+        isKeyUnchecked={state.isKeyUnchecked}
         workspace={workspace}
         seen={view?.id === session.project.id && view.source === proposal?.source ? view.step : "drawing"}
         onDecided={backToMessage}

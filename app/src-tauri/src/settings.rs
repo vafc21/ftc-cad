@@ -19,7 +19,7 @@ use tauri::{AppHandle, Manager, Runtime, State, Url};
 const PORT: u16 = 8787;
 const MAX_KEY_CHARS: usize = 200;
 
-const BAD_ADDRESS: &str = "Enter the server's Tailscale address, for example 100.101.102.103.";
+const BAD_ADDRESS: &str = "Enter the server's Tailscale IP: the number starting with 100. that the Tailscale app shows. Names such as jetson can't be used.";
 const NO_KEY: &str = "Enter this laptop's key.";
 const BAD_KEY: &str = "That is not a key. Copy the one that add-laptop showed on the server.";
 #[cfg(windows)]
@@ -148,6 +148,18 @@ impl Settings {
         file.write_all(&serde_json::to_vec_pretty(saved)?)?;
         file.persist(&self.file)?;
         Ok(())
+    }
+
+    /// The address in full, and lets the window send requests there: the key is tried with the
+    /// server before it is saved. Only addresses that could be saved.
+    pub fn check_server<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        address: &str,
+    ) -> Result<String, &'static str> {
+        let url = check_address(address).ok_or(BAD_ADDRESS)?;
+        self.allow(app, &url).map_err(|_| BAD_ADDRESS)?;
+        Ok(url)
     }
 
     /// Lets the window send requests to this address. Others stay closed to it.
@@ -465,8 +477,12 @@ pub fn load_settings<R: Runtime>(
 
 /// The address in full, so that the web side can tell whether it is another server. Saves nothing.
 #[tauri::command]
-pub fn check_server(address: String) -> Result<String, &'static str> {
-    check_address(&address).ok_or(BAD_ADDRESS)
+pub fn check_server<R: Runtime>(
+    app: AppHandle<R>,
+    settings: State<Settings>,
+    address: String,
+) -> Result<String, &'static str> {
+    settings.check_server(&app, &address)
 }
 
 /// The web side asks this before each connection and each request, and sends nothing if it is false.
@@ -711,7 +727,8 @@ mod tests {
         let folder = TempDir::new().unwrap();
         let settings = settings(&folder);
         let error = settings.save_server("example.com", Some(KEY)).unwrap_err();
-        assert!(error.contains("100.101.102.103"), "{error}"); // the example
+        assert!(error.contains("Tailscale IP"), "{error}");
+        assert!(error.contains("jetson"), "{error}"); // names are the usual mistake
         assert_eq!(settings.load().url, None);
         assert_eq!(settings.load().key, None);
     }

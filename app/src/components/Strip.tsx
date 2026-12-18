@@ -14,6 +14,7 @@ interface Props {
   session: SessionState;
   connection: WorkspaceState["connection"];
   nextTry: WorkspaceState["nextTry"];
+  isKeyUnchecked: boolean;
   workspace: Workspace;
   /** How far the 3D view is with the change. */
   seen: View["step"];
@@ -34,7 +35,7 @@ const SEEN = {
   failed: "",
 };
 
-export function Strip({ session, connection, nextTry, workspace, seen, onDecided }: Props) {
+export function Strip({ session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided }: Props) {
   const { isSending, job, proposal, notice, newer, draft } = session;
   const isOn = connection === "on";
   const trouble = connection === "off" || connection === "no_tailscale" ? connection : null;
@@ -49,7 +50,13 @@ export function Strip({ session, connection, nextTry, workspace, seen, onDecided
   return (
     <div className={isEmpty ? "strip empty" : "strip"}>
       {trouble && (
-        <Trouble connection={trouble} nextTry={nextTry} isRunning={isRunning} onTryNow={() => workspace.tryNow()} />
+        <Trouble
+          connection={trouble}
+          nextTry={nextTry}
+          isRunning={isRunning}
+          isKeyUnchecked={isKeyUnchecked}
+          onTryNow={() => workspace.tryNow()}
+        />
       )}
       <div className="line">
         {/* It is always there, so that screen readers notice what changes in it. */}

@@ -299,6 +299,19 @@ input:disabled {
   margin: 4px 0 12px;
 }
 
+.settings .problem {
+  margin: 4px 0 0;
+}
+
+.settings .problem + .quiet {
+  margin-top: 2px;
+}
+
+input[aria-invalid="true"] {
+  border-color: var(--failed);
+  box-shadow: 0 0 0 1px var(--failed);
+}
+
 .buttons {
   display: flex;
   justify-content: end;

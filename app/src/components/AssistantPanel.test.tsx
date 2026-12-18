@@ -535,6 +535,21 @@ test("a server that can't be reached, and a key that it doesn't know, are told i
   expect(openSettings).toHaveBeenCalledOnce();
 });
 
+test("a key that was saved while the server could not be asked is told as not checked yet", async () => {
+  await opened();
+  server.isUp = false;
+  server.install((command, args) =>
+    command === "save_server" ? (settings = { ...settings, key: args.key }) : command === "load_settings" ? settings : null,
+  );
+  expect(await workspace.saveServer(server.address, "a-new-key")).toBeNull();
+  const unchecked = page.getByText("The key isn't checked yet.");
+  await expect.element(unchecked).toBeVisible();
+  server.key = "a-new-key";
+  server.isUp = true;
+  await page.getByRole("button", { name: "Try now" }).click();
+  await expect.element(unchecked).not.toBeInTheDocument();
+});
+
 test("the seconds until the next try count down", async () => {
   await opened();
   server.isUp = false;

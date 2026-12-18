@@ -1196,9 +1196,62 @@ test("a message on its way does not stay there if the settings are saved meanwhi
   expect(session()).toMatchObject({ draft: "hello", isSending: false });
 });
 
+test("a key that the server doesn't know is not saved, and the old one stays", async () => {
+  await started();
+  const before = { ...settings };
+  server.requests = [];
+  expect(await workspace.saveServer(server.address, "wrong-key")).toEqual({
+    problem: "The server doesn't know this key. Copy the one add-laptop showed.",
+    field: "key",
+  });
+  expect(server.requests).toEqual(["GET /models"]);
+  expect(server.lastRequest?.headers.authorization).toBe("Bearer wrong-key");
+  expect(settings).toEqual(before);
+  await seconds(30);
+  expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
+});
+
+test("a key is checked with the server before it is saved", async () => {
+  await started();
+  server.key = "new-key";
+  server.requests = [];
+  expect(await workspace.saveServer(server.address, "new-key")).toBeNull();
+  expect(server.requests[0]).toBe("GET /models");
+  expect(settings.key).toBe("new-key");
+  expect(workspace.getState().isKeyUnchecked).toBe(false);
+});
+
+test("a key that can't be checked is saved, and the panel can say so until it is", async () => {
+  for (const cut of ["server", "tailscale"] as const) {
+    workspace = new Workspace({ runDesign, takePictures });
+    await started();
+    if (cut === "server") server.isUp = false;
+    else server.hasTailscale = false;
+    server.key = "new-key";
+    expect(await workspace.saveServer(server.address, "new-key"), cut).toBeNull();
+    expect(settings.key).toBe("new-key");
+    await seconds(0);
+    expect(workspace.getState(), cut).toMatchObject({ isKeyUnchecked: true, connection: cut === "server" ? "off" : "no_tailscale" });
+    server.isUp = true;
+    server.hasTailscale = true;
+    await seconds(2);
+    expect(workspace.getState(), cut).toMatchObject({ isKeyUnchecked: false, connection: "on" });
+    workspace.stop();
+  }
+});
+
+test("a key that the server could not check, and then refuses, counts as checked", async () => {
+  await started();
+  server.isUp = false;
+  await workspace.saveServer(server.address, "wrong-key");
+  server.isUp = true;
+  await seconds(2);
+  expect(workspace.getState()).toMatchObject({ isKeyUnchecked: false, connection: "bad_key" });
+});
+
 test("a refused address is told in plain words and changes nothing", async () => {
   await started();
-  expect(await workspace.saveServer("example.com", "")).toEqual({ problem: "Not that one." });
+  expect(await workspace.saveServer("example.com", "")).toEqual({ problem: "Not that one.", field: "address" });
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
   expect(server.attempts).toBe(1);
 });

@@ -2,11 +2,12 @@ import type { ComponentProps } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
+import "../App.css";
 import { SettingsDialog } from "./SettingsDialog";
 
 const save = vi.fn<ComponentProps<typeof SettingsDialog>["onSave"]>();
 const close = vi.fn();
-const settings = { url: "http://100.101.102.103:8787", hasKey: true, keepsKey: true };
+const settings = { url: "http://100.101.102.103:8787", hasKey: true, keepsKey: true, connection: "on" as const };
 
 beforeEach(() => {
   save.mockReset().mockResolvedValue(null);
@@ -19,7 +20,7 @@ const saveButton = page.getByRole("button", { name: "Save" });
 
 test("the first time it asks for the address and the key", async () => {
   await render(
-    <SettingsDialog settings={{ url: null, hasKey: false, keepsKey: true }} onSave={save} onClose={close} />,
+    <SettingsDialog settings={{ url: null, hasKey: false, keepsKey: true, connection: "none" }} onSave={save} onClose={close} />,
   );
   await expect.element(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
   await expect.element(address).toHaveFocus();
@@ -41,14 +42,47 @@ test("a saved key is not shown, and stays if nothing is entered", async () => {
   expect(save).toHaveBeenCalledExactlyOnceWith("http://100.101.102.103:8787", "", false);
 });
 
-test("what is wrong is told, and the dialog stays open", async () => {
-  save.mockResolvedValue({ problem: "That is not a key." });
+test("what is wrong is told under its field, and the dialog stays open", async () => {
+  save.mockResolvedValue({ problem: "That is not a key.", field: "key" });
   await render(<SettingsDialog settings={settings} onSave={save} onClose={close} />);
   await key.fill("two words");
   await saveButton.click();
-  await expect.element(page.getByRole("alert")).toHaveTextContent("That is not a key.");
+  const problem = page.getByRole("alert");
+  await expect.element(problem).toHaveTextContent("That is not a key.");
   await expect.element(saveButton).toBeEnabled();
   expect(close).not.toHaveBeenCalled();
+  await expect.element(key).toHaveAttribute("aria-invalid", "true");
+  await expect.element(key).toHaveAccessibleDescription(/That is not a key\./);
+  await expect.element(address).not.toHaveAttribute("aria-invalid", "true");
+  const below = (field: Element) => problem.element().getBoundingClientRect().top - field.getBoundingClientRect().bottom;
+  expect(below(key.element())).toBeGreaterThanOrEqual(0);
+  expect(below(key.element())).toBeLessThan(30);
+  expect(getComputedStyle(key.element()).borderColor).not.toBe(getComputedStyle(address.element()).borderColor);
+
+  save.mockResolvedValue({ problem: "Enter the server's Tailscale IP.", field: "address" });
+  await address.fill("jetson");
+  await saveButton.click();
+  await expect.element(address).toHaveAttribute("aria-invalid", "true");
+  await expect.element(address).toHaveAccessibleDescription(/Tailscale IP/);
+  await expect.element(key).not.toHaveAttribute("aria-invalid", "true");
+});
+
+test("Save reads Checking… while the key is checked with the server", async () => {
+  let answer!: (value: null) => void;
+  save.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} />);
+  await key.fill("a-new-key");
+  await saveButton.click();
+  const checking = page.getByRole("button", { name: "Checking…" });
+  await expect.element(checking).toBeDisabled();
+  answer(null);
+  await vi.waitFor(() => expect(close).toHaveBeenCalled());
+});
+
+test("after a wrong key, the hint says that the saved one no longer works", async () => {
+  await render(<SettingsDialog settings={{ ...settings, connection: "bad_key" }} onSave={save} onClose={close} />);
+  await expect.element(page.getByText("The saved key no longer works. Enter a new one.")).toBeVisible();
+  expect(page.getByText(/keep the saved one/).query()).toBeNull();
 });
 
 test("what leaves the screen has to be confirmed", async () => {

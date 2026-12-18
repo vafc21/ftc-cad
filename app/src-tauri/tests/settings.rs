@@ -52,6 +52,14 @@ fn the_window_can_send_requests_to_the_server_and_nowhere_else() {
         "http://[fd7a:115c:a1e0::2]:8787/",
         "http://[fd7a:115c:a1e0::1]:8788/",
     ];
+    // Checking an address opens it too, so that the key can be tried before it is saved.
+    let checked = settings
+        .check_server(app.handle(), " 100.101.102.105 ")
+        .unwrap();
+    assert_eq!(checked, "http://100.101.102.105:8787");
+    assert!(is_open(&window, "http://100.101.102.105:8787/models"));
+    assert!(settings.check_server(app.handle(), "jetson").is_err());
+    assert!(!is_open(&window, "http://jetson:8787/models"));
     for url in [
         "http://100.101.102.103:8787",
         "http://[fd7a:115c:a1e0::1]:8787",

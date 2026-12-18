@@ -28,6 +28,8 @@ export interface WorkspaceState {
   keepsKey: boolean;
   /** Why a saved key can't be used. */
   keyProblem: string | null;
+  /** The key was saved while the server could not be asked whether it knows it, and still could not. */
+  isKeyUnchecked: boolean;
   /** "none": there is no address or no key yet. "connecting": the first try is not over. */
   connection: "none" | "connecting" | Status;
   /** When the app tries to reach the server next, by this computer's clock. `null`: now, or never. */
@@ -47,8 +49,14 @@ export interface WorkspaceState {
 /** Why the settings were not saved: one of both. */
 export interface NotSaved {
   problem?: string;
+  /** Where the problem is. */
+  field?: "address" | "key";
   question?: string;
 }
+
+const UNKNOWN_KEY = "The server doesn't know this key. Copy the one add-laptop showed.";
+/** See NOT_SAVED in src-tauri/src/settings.rs: the only problem of saving that is not about the key. */
+const FILE_PROBLEM = "The settings could not be saved.";
 
 const BAD_KEY = "The server doesn't know this laptop's key. Change it in Settings.";
 const KEEP_AGAIN = "The server didn't answer. Your change is still here: press Keep again.";
@@ -106,6 +114,7 @@ export class Workspace {
     hasKey: false,
     keepsKey: true,
     keyProblem: null,
+    isKeyUnchecked: false,
     connection: "none",
     nextTry: null,
     models: [],
@@ -177,15 +186,25 @@ export class Workspace {
     const { url } = this.#state;
     const oldKey = this.#key;
     let settings: Settings;
+    let newUrl: string;
     try {
-      const lost = (await checkServer(address)) === url ? [] : this.#onScreen();
-      if (lost.length > 0 && !isSure) {
-        return { question: `This is another server. This leaves the screen: ${lost.join(", ")}.` };
-      }
+      newUrl = await checkServer(address);
+    } catch (error) {
+      return { problem: typeof error === "string" ? error : APP_PROBLEM, field: "address" };
+    }
+    const lost = newUrl === url ? [] : this.#onScreen();
+    if (lost.length > 0 && !isSure) {
+      return { question: `This is another server. This leaves the screen: ${lost.join(", ")}.` };
+    }
+    const checked = await this.#knowsKey(newUrl, key.trim() || oldKey);
+    if (checked === false) return { problem: UNKNOWN_KEY, field: "key" };
+    try {
       settings = await saveServer(address, key);
     } catch (error) {
-      return { problem: typeof error === "string" ? error : APP_PROBLEM };
+      if (typeof error !== "string") return { problem: APP_PROBLEM };
+      return error.startsWith(FILE_PROBLEM) ? { problem: error } : { problem: error, field: "key" };
     }
+    this.#set({ isKeyUnchecked: checked === null });
     if (settings.url !== url) {
       this.#opened++;
       this.#set({ sessions: {}, openId: null, models: [], projects: [], usage: null });
@@ -198,6 +217,18 @@ export class Workspace {
     }
     this.#use(settings);
     return null;
+  }
+
+  /** Asks the server once. `null`: it can't be asked now. */
+  async #knowsKey(url: string, key: string | null): Promise<boolean | null> {
+    if (!key) return null;
+    try {
+      await new ServerClient({ url, key }).models();
+      return true;
+    } catch (error) {
+      const { status } = error as ServerError;
+      return status === 401 ? false : null;
+    }
   }
 
   /** What another server does not have. */
@@ -256,6 +287,7 @@ export class Workspace {
 
   #connectionIs(status: Status): void {
     this.#set({ connection: status, nextTry: this.#client?.nextTryAt ?? null });
+    if (status === "on" || status === "bad_key") this.#set({ isKeyUnchecked: false }); // the server has said
     clearTimeout(this.#timers.retry);
     clearTimeout(this.#timers.usage);
     if (status === "on") {
