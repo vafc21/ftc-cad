@@ -1,6 +1,6 @@
 # FTC CAD: usage share, helpers, version tree and chat attachments
 
-Date: 2026-12-18. Status: the four decisions are Vlad's (2026-12-18). A builder and a UI/UX reviewer read it, and their findings are worked in. It needs Vlad's look before anything is planned or built.
+Date: 2026-12-18. Status: approved by Vlad on 2026-12-18, with all seven questions in section 11 answered as the [Call]s there. A builder and a UI/UX reviewer read it, and their findings are worked in.
 
 It adds to [the main design](../../../ftc-cad-design.md), the [saving and sharing design](2026-12-17-saving-and-sharing-design.md) and the [design process](2026-12-17-design-process-design.md), and wins where they differ. Section 8 lists every place it changes them.
 
@@ -31,7 +31,7 @@ Labels: **[Vlad]** = Vlad said it or approved it. **[Call]** = chosen for Vlad, 
 |---|---|---|
 | **A. Readings before and after** (picked) | The server reads the plan's usage before and after FTC CAD's jobs and adds the rise | Simple, and the same for both programs. Other use during a job counts as FTC CAD's, the safe side |
 | B. Count tokens | Add up the tokens each run reports | The plans' limits are not in tokens, and the programs don't say how a token turns into a percent |
-| C. A second login just for FTC CAD | Its own plan, its own limits | Costs a second plan, and Vlad asked for a share of his own |
+| C. A second login just for FTC CAD | Its own plan, its own limits | Costs a second plan, and Vlad asked for a share of their own |
 
 **Attachments** [Vlad: A]
 
@@ -49,7 +49,7 @@ Labels: **[Vlad]** = Vlad said it or approved it. **[Call]** = chosen for Vlad, 
   - GPT: the week and the 5 hours
 - The Claude 5-hour line has not been seen yet in Claude Code's answer; `usage.py` reads it in a guessed form. A window the plan does not report has no share, and the app says nothing about it. [Call]
 - **Only FTC CAD's own use counts.** [Vlad] Use in Vlad's other chats and programs does not, except during FTC CAD's jobs (3.2).
-- **The share is one number per plan,** the same for each of its windows. [Call] "Open for Vlad" 4.
+- **The share is one number per plan,** the same for each of its windows. [Call] section 11, 4.
 - **Which windows stop which job.** [Call] A job is refused if any window of its plan that is for all models, or for the job's own model, has reached the share. So a Fable job is stopped by Claude's week, Fable's week and the 5 hours; an Opus job by Claude's week and the 5 hours. This is the rule the app already uses for a plan's own limit (`failure.ts`).
 - **The count starts again with the window.** [Vlad] When the reset time passes, or a reading shows a new reset time, that window's count is 0. Reset times less than 10 minutes apart are the same window, because GPT's reset time can move a little between readings. A window with no reset time is not reset by time. [Call]
 - **0** means no jobs on that plan. **100** means no share of its own: only the plan's own limit stops jobs, as today. [Call]
@@ -63,7 +63,7 @@ Labels: **[Vlad]** = Vlad said it or approved it. **[Call]** = chosen for Vlad, 
 - **A reading that falls** without a new reset time adds nothing. [Call]
 - **A window that starts again during a job:** its count goes to 0, and the new window's whole reading counts as FTC CAD's, the safe side. [Call]
 - **Whole percents.** Claude says "31% used", not 31.4. One job's rise can be off by up to 1 point either way. Across many jobs this mostly evens out, because one job's "after" is close to the next one's "before". It is a guard, not a meter. [Call]
-- **When the usage can't be read,** no new job of that plan starts: "FTC CAD can't check its share of Claude right now. Try again in a few minutes." [Call] With the share at 100 no reading is needed, so jobs start as today. Two cases in `usage.py` make this last long: after 3 answers in a row that don't prove asking was free, it asks once a day; and if asking ever used the plan, it never asks again until the server restarts. "Open for Vlad" 2.
+- **When the usage can't be read,** no new job of that plan starts: "FTC CAD can't check its share of Claude right now. Try again in a few minutes." [Call] With the share at 100 no reading is needed, so jobs start as today. Two cases in `usage.py` make this last long: after 3 answers in a row that don't prove asking was free, it asks once a day; and if asking ever used the plan, it never asks again until the server restarts. section 11, 2.
 - **The counts and the last readings, with their times, are saved in the Jetson's database,** so a restart loses nothing and the `limit` command can show them while the server is off. [Call]
 
 ### 3.3 At the share
@@ -72,7 +72,7 @@ Labels: **[Vlad]** = Vlad said it or approved it. **[Call]** = chosen for Vlad, 
 - **A refusal says what it is in a fixed form,** not only in words: the kind "share used", the plan, the window and the reset time in UTC. The app writes it in the laptop's time ("Mon 9:00"). Today a refusal is a plain text that the app sorts with patterns, which would turn it into "try again later". [Call]
 - **The typed message stays in the box** after a refusal, so nothing has to be typed again. [Call]
 - **A running job finishes its current step and stops.** [Vlad] Today a job is one run, so it runs to its end. With the server-run steps of the design process (Designer, Second look), the job stops between two steps and offers "Keep what's there now".
-- A step can go over the share. The app then shows the real number: "FTC CAD has used 52 of its 50". How far over a step may go is "Open for Vlad" 1.
+- A step can go over the share. The app then shows the real number: "FTC CAD has used 52 of its 50". The step finishes however far over it goes (section 11, 1).
 - **The app never switches the model by itself** at the share, as at a plan's own limit. [Vlad, standing rule in the main design]
 - Changing the share takes effect for the next job at once, without a restart. A running job is not stopped by a change. [Call]
 
@@ -214,7 +214,7 @@ On a 1366 x 768 laptop at 150 % the app has about 911 x 480 pixels. The assistan
 - **They get only our CAD tools.** [Vlad] No commands, no files, no web.
 - **Their use counts toward the share.** [Vlad] It does by itself: helpers use the same plan, and section 3 counts the plan.
 - **The server still runs the steps.** [Vlad] Designer and Second look stay as approved. A helper sits inside one step. It is not a step, and it never replaces the Second look, which must not share the Designer's view of the work. [Call]
-- **Helpers run on the model Vlad picked.** [Call, from the main design's "no silent swaps"] This is not automatic: Claude Code's helper tool can ask for another model, and its built-in "Explore" helper uses a smaller one. The server must pin the model (for Claude, for example, with one helper kind defined through `--agents` and the setting for the helpers' model; for Codex, its role settings). If a program can't be made to keep the model, that is "Open for Vlad" 3.
+- **Helpers run on the model Vlad picked.** [Call, from the main design's "no silent swaps"] This is not automatic: Claude Code's helper tool can ask for another model, and its built-in "Explore" helper uses a smaller one. The server must pin the model (for Claude, for example, with one helper kind defined through `--agents` and the setting for the helpers' model; for Codex, its role settings). If a program can't be made to keep the model, helpers stay off for that program only (section 11, 3).
 - **At most 3 helpers at once per run, and a helper can't start helpers.** [Call] Codex has settings for both. Claude Code already stops helpers from starting helpers, but has no setting for how many run at once, so for Claude it is a line in the design guide. Both numbers are first guesses for the Jetson's 8 GB; the memory test in section 9 decides.
 - A Second look run gets helpers too, with only its own read-only tools. [Call]
 
@@ -246,7 +246,7 @@ The check passes only if:
 - no tool other than ours and the helper tool appears in any line, the helper's lines included
 - the answer holds no `uid=` and nothing from a login file, as today
 
-**Codex may not show its helpers' tool calls** in its JSON output; today's check only sees the main run's. That is the first test (section 7). If a program's helpers can't be watched, they can't be proven locked down, and that is "Open for Vlad" 3.
+**Codex may not show its helpers' tool calls** in its JSON output; today's check only sees the main run's. That is the first test (section 7). If a program's helpers can't be watched, they can't be proven locked down, and helpers stay off for that program only (section 11, 3).
 
 `doctor` without `--live` also checks that the Claude command line names no tool but the helper tool and ours.
 
@@ -352,7 +352,7 @@ This adds to section 6 of the saving and sharing design. Each subsystem already 
 ### 6.1 What can be attached
 
 - **Pictures:** PNG, JPEG and WebP. [Call] Screenshots, phone photos of a robot, a sketch on paper.
-- **Shape files:** STEP, and also STL and 3MF, which the app's engine reads. [Call] "Open for Vlad" 5.
+- **Shape files:** STEP, and also STL and 3MF, which the app's engine reads. [Call] section 11, 5.
 - **Not in the chat:** build123d `.py` files go through Import only, because they are code that runs. PDF, Word and other files are refused with one sentence.
 - **Import keeps the main design's list** (STEP, STL, 3MF, `.py`). [Vlad] An attached STEP placed in the design is an imported STEP, with an imported STEP's limits.
 - **Sizes:** a picture up to 20 MB. The laptop makes it at most 1568 pixels on its longest side and sends it as JPEG (photos) or PNG (screenshots), under 5 MB, which both programs take from a tool. A shape file up to 500 MB, the upload limit of the saving design. At most 10 files per message. [Call]
@@ -434,7 +434,7 @@ When the Jetson has less than 5 GB free: "The Jetson is too full to store files 
 ## 7. Order
 
 1. **Now, before the Windows installer (stage 1, Task 12):** the share (section 3) and helpers (section 4). [Vlad] Today's jobs are one run each, so "finishes its current step" means the run finishes.
-   - **First tests on the Jetson, before helpers are built:** [Call] can each program's helpers be held to the picked model (4.1), and does Codex show its helpers' tool calls (4.3)? Also: does GPT see pictures from our tools (6.2)? It is checked now because `take_pictures` already relies on it. The answers decide whether "Open for Vlad" 3 needs an answer.
+   - **First tests on the Jetson, before helpers are built:** [Call] can each program's helpers be held to the picked model (4.1), and does Codex show its helpers' tool calls (4.3)? Also: does GPT see pictures from our tools (6.2)? It is checked now because `take_pictures` already relies on it. The answers decide, per program, whether helpers are switched on (section 11, 3).
 2. **Stage 2, with saving and sharing:** the tree and Start from blank (section 5). [Vlad] They need versions with parents and branches.
 3. **Stage 2, after the file upload route of saving and sharing and the import work:** attachments (section 6). [Vlad] They use the same route and file store, and `use_attachment` needs the way a design names an imported file.
 
@@ -496,14 +496,14 @@ Each part gets its own plan once Vlad has approved this document.
 
 Tables and routes for the counts and readings, the form of the refusal message, the new "helper" message, the exact Claude helper tool name and settings on the Jetson's version, Codex's settings for the number and depth of helpers, the lock that keeps one job's tool calls in order, how the tree is laid out (the columns' order and when they fold), how it draws 300 rows quickly, the colours of branch columns (shown to Vlad first), how a picture is shrunk, how the AI's attachment line is worded, and how the engine gets a missing file by its SHA-256.
 
-## 11. Open for Vlad
+## 11. Answered by Vlad
 
-Most important first. Until Vlad answers, the [Call] in brackets is what gets built.
+Answered by Vlad on 2026-12-18: every [Call] below stands as written. [Vlad]
 
-1. **How far may one step go over the share?** You decided a running job finishes its current step. A Best run can take hours. Should the server stop a step in the middle when it is, for example, 10 points over the share, keeping its draft? [Call until then: no, it finishes.]
-2. **When the usage can't be read, start jobs or not?** Refusing is the safe side. But if Claude Code stops answering the usage question, the server asks only once a day, and if asking ever used the plan, it stops asking until a restart. Then FTC CAD can't use Claude for up to a day, or until the server restarts, unless you set its share to 100. [Call until then: refuse.]
-3. **Helpers that can't be fully held:** if the first tests show that a program's helpers can't be kept on your picked model, or that Codex doesn't show what its helpers do (so the lockdown can't be proven), should helpers stay off for that program only? [Call until then: yes, off for that program; on where both hold.]
-4. **One share per plan, or one per window?** For example 50 % of the week but 80 % of the 5 hours. [Call until then: one per plan.]
-5. **STL and 3MF in the chat too, or only pictures and STEP?** [Call until then: STL and 3MF too.]
-6. **May a sent picture be deleted from the Jetson?** Photos can show people. Today nothing is ever deleted. [Call until then: kept like everything else.]
-7. **At most 3 helpers at once per run?** [Call until then: 3, lower if the memory test says so.]
+1. **How far may one step go over the share?** You decided a running job finishes its current step. A Best run can take hours. Should the server stop a step in the middle when it is, for example, 10 points over the share, keeping its draft? [Vlad, as the Call: no, it finishes.]
+2. **When the usage can't be read, start jobs or not?** Refusing is the safe side. But if Claude Code stops answering the usage question, the server asks only once a day, and if asking ever used the plan, it stops asking until a restart. Then FTC CAD can't use Claude for up to a day, or until the server restarts, unless you set its share to 100. [Vlad, as the Call: refuse.]
+3. **Helpers that can't be fully held:** if the first tests show that a program's helpers can't be kept on your picked model, or that Codex doesn't show what its helpers do (so the lockdown can't be proven), should helpers stay off for that program only? [Vlad, as the Call: yes, off for that program; on where both hold.]
+4. **One share per plan, or one per window?** For example 50 % of the week but 80 % of the 5 hours. [Vlad, as the Call: one per plan.]
+5. **STL and 3MF in the chat too, or only pictures and STEP?** [Vlad, as the Call: STL and 3MF too.]
+6. **May a sent picture be deleted from the Jetson?** Photos can show people. Today nothing is ever deleted. [Vlad, as the Call: kept like everything else.]
+7. **At most 3 helpers at once per run?** [Vlad, as the Call: 3, lower if the memory test says so.]
