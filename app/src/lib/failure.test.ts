@@ -70,6 +70,30 @@ test("a model that the app doesn't know, or a single plan, is said plainly", () 
   );
 });
 
+test("the server's own sentences are never taken for a used up plan", () => {
+  for (const reason of [
+    "The design has an error on line 6: the arm reached the 18 inch size limit",
+    "The design has an error: rate limit of the gears",
+    "Something went wrong on the server.",
+    "Claude Code could not be started on the server.",
+    "The assistant stopped without saying why.",
+    "Laptop was offline for 30 minutes",
+    "The server was restarted.",
+  ]) {
+    expect(failed(reason), reason).toMatchObject({ lead: "Failed.", isLimit: false });
+  }
+  expect(failed("The design has an error on line 6: the arm reached the 18 inch size limit").text).toBe(
+    "The design has an error on line 6: the arm reached the 18 inch size limit. Pick another model or try again.",
+  );
+});
+
+test("once the reset time has passed, it says the plan was used up", () => {
+  const failedAt = NOW;
+  const later = new Date(2026, 11, 17, 16, 0).getTime();
+  const job = { reason: "You've hit your session limit · resets 3:45pm", model: "opus", endedAt: failedAt };
+  expect(failureOf(job, models, null, later).text).toBe("the Claude plan was used up until 15:45. Try again.");
+});
+
 test("other failures keep their reason", () => {
   for (const reason of ["The prompt is too long for this model's context limit.", "The model broke."]) {
     expect(failed(reason)).toMatchObject({ lead: "Failed.", isLimit: false });

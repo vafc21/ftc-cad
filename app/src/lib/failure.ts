@@ -25,7 +25,28 @@ const TOO_LONG =
 const LIMIT =
   /\b(usage|session|weekly|rate|daily|monthly|message|token|hourly|\d+-hour)\s+limits?\b|\b(hit|reached|exceeded)\b.{0,60}\blimit\b|\blimit reached\b|\bquota\b|too many requests|\b429\b|credit balance|out of credits?|\bcredits?\b.{0,20}\b(low|exhausted|ran out)\b/is;
 
-export const isLimit = (reason: string) => !TOO_LONG.test(reason) && LIMIT.test(reason);
+/**
+ * How the server's own reasons begin, from server/src/ftccad_server/jobs.py, and the app's own. Only
+ * the AI program's text can tell of a used up plan; these may quote a design that says "limit".
+ * Stage 2: the server sends the kind of failure.
+ */
+const OWN_SENTENCES = [
+  "This project already has a job running.",
+  "The server is stopping.",
+  "The server was restarted.",
+  "The assistant lost its earlier chat",
+  "The assistant stopped without saying why.",
+  "Something went wrong on the server.",
+  "Claude Code could not be started",
+  "Codex could not be started",
+  "The design has an error",
+  "The laptop sent an answer that does not fit.",
+  "Laptop was offline",
+  "This laptop has a new key",
+];
+
+export const isLimit = (reason: string) =>
+  !OWN_SENTENCES.some((own) => reason.trimStart().startsWith(own)) && !TOO_LONG.test(reason) && LIMIT.test(reason);
 
 export function otherFailureText(reason: string | undefined): string {
   const text = reason?.trim() || "The job failed";
@@ -43,8 +64,12 @@ export function failureOf(job: FailedJob, models: Model[], usage: Usage | null, 
   const until = (model && usedUpUntil(usage, model, now)) ?? untilFromText(reason, job.endedAt ?? now);
   const pick = other ? `Pick a ${other} model` : "Pick another model";
   const isKnown = until !== null && until > now;
+  const the = `the ${plan ? `${plan} ` : ""}plan`;
+  if (until !== null && !isKnown) {
+    return { lead: "Failed:", text: `${the} was used up until ${moment(until, now)}. Try again.`, isLimit: true };
+  }
   const text = [
-    `the ${plan ? `${plan} ` : ""}plan is used up${isKnown ? ` until ${moment(until, now)}` : ""}.`,
+    `${the} is used up${isKnown ? ` until ${moment(until, now)}` : ""}.`,
     `${pick}, or ${isKnown ? "wait until then" : "try again later"}.`,
   ].join(" ");
   return { lead: "Failed:", text, isLimit: true };
