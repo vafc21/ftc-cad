@@ -29,6 +29,11 @@ interface Props {
 
 /** The engine itself failed, so running the same design again can work. */
 const ENGINE_FAILED = new Set(["crashed", "start", "internal"]);
+/** The design was stopped by this laptop's limits: a faster try can work, or a smaller design. */
+const TOO_MUCH: Record<string, string> = {
+  timeout: "The design took too long for this laptop, so the 3D view can't show it.",
+  memory: "The design took too much memory for this laptop, so the 3D view can't show it.",
+};
 
 /** Why the 3D view shows no new model. `isView`: the view itself refused it. */
 type Problem = EngineError & { isView?: boolean };
@@ -200,7 +205,8 @@ interface ProblemProps {
 
 /** In words for someone who never sees the code. The engine's own words are behind "details". */
 function DesignProblem({ problem, isUnsaved, still, onTryAgain, onAskFix }: ProblemProps) {
-  const isEngine = ENGINE_FAILED.has(problem.kind);
+  const tooMuch = TOO_MUCH[problem.kind];
+  const isEngine = ENGINE_FAILED.has(problem.kind) || !!tooMuch;
   const isDesign = !isEngine && !problem.isView;
   const said = isUnsaved ? "The assistant's change has an error" : "This design has an error";
   return (
@@ -208,7 +214,7 @@ function DesignProblem({ problem, isUnsaved, still, onTryAgain, onAskFix }: Prob
       <FailedIcon />
       <div className="said">
         <p>
-          {isDesign ? `${said}, so the 3D view can't show it.` : problem.message}
+          {isDesign ? `${said}, so the 3D view can't show it.` : (tooMuch ?? problem.message)}
           {still && <span className="quiet"> You still see {still}.</span>}
         </p>
         {isDesign && (

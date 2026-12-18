@@ -185,6 +185,19 @@ test("an error in the assistant's change can be sent back to the assistant", asy
   expect(page.getByRole("button", { name: "Try again" }).query()).toBeNull();
 });
 
+test("a design that took too long or too much memory says so, and can be tried again", async () => {
+  for (const [kind, sentence] of [
+    ["timeout", "The design took too long for this laptop, so the 3D view can't show it."],
+    ["memory", "The design took too much memory for this laptop, so the 3D view can't show it."],
+  ]) {
+    runDesign.mockRejectedValueOnce({ kind, message: "This design took too long and was stopped.", line: null });
+    const { unmount } = await render(<Design {...plate} onAskFix={() => {}} />);
+    await expect.element(page.getByRole("alert")).toHaveTextContent(sentence);
+    await expect.element(page.getByRole("button", { name: "Try again" })).toBeVisible();
+    await unmount();
+  }
+});
+
 test("only a crash of the engine itself offers Try again", async () => {
   for (const kind of ["crashed", "internal"]) {
     runDesign.mockRejectedValueOnce({ kind, message: "The CAD engine stopped unexpectedly. Try again.", line: null });
