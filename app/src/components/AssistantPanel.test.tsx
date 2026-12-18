@@ -1007,7 +1007,7 @@ test("helpers show as one folded line above the answer, and open with the keyboa
 test("no helper text is in the chat outside the folded line", async () => {
   await opened();
   await send("make a plate");
-  const words = ["HELPER-TASK", "HELPER-SUMMARY", "Read the design", "Changed the design"];
+  const words = ["HELPER-TASK", "HELPER-SUMMARY", "Read the design", "Worked on the design"];
   server.send(
     state("running"),
     text("Main answer."),
@@ -1025,6 +1025,10 @@ test("no helper text is in the chat outside the folded line", async () => {
     "Main answer. More of it.",
   ]);
   expect(chat.getByText("Used 2 helpers").element().closest("summary")).not.toBeNull();
+  // Inside it: write_design sends no result, so the line does not say that the design was changed.
+  await chat.getByText("Used 2 helpers").click();
+  await expect.element(chat.getByText("Worked on the design", { exact: true })).toBeVisible();
+  expect(chat.element().textContent).not.toContain("Changed the design");
 });
 
 test("the strip says how many helpers are working", async () => {
@@ -1080,6 +1084,28 @@ test.for(["light", "dark"] as const)("at 911 x 480 in %s three helpers with long
   } finally {
     await commands.setTheme("light");
   }
+});
+
+test("a folded line opened and closed again leaves the chat following, so the answer comes into sight", async () => {
+  await page.viewport(911, 480);
+  await opened();
+  await send("make a plate");
+  server.send(state("running"), helper(1, { state: "done", tools: ["read_design"], text: "Found it.\n".repeat(15) }));
+  const line = chat.getByText("Used 1 helper", { exact: true });
+  await expect.element(line).toBeVisible();
+  await line.click();
+  await vi.waitFor(() => expect(helpersLine()!.open).toBe(true));
+  await frames(2);
+  await line.click();
+  await vi.waitFor(() => expect(helpersLine()!.open).toBe(false));
+  await frames(2);
+  server.send(text("Done. I ran it and looked at the pictures.\n" + "more\n".repeat(40)), state("done"));
+  await expect.element(chat.getByText("Done", { exact: true })).toBeInTheDocument();
+  const log = chat.element();
+  const answerTop = () => chat.getByText(/^Done\. I ran it/).element().getBoundingClientRect().top - log.getBoundingClientRect().top;
+  // As without opening it: the long answer starts at its first line, at the top of the chat.
+  await vi.waitFor(() => expect(answerTop()).toBeLessThan(20));
+  expect(answerTop()).toBeGreaterThanOrEqual(0);
 });
 
 test("helpers opened while the job runs stay in sight as its text comes", async () => {

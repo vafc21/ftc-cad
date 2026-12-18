@@ -134,7 +134,7 @@ function HelperLines({ helper: { number, task, tools, text }, isWorking }: { hel
 
 const HELPER_TOOLS: Record<string, string> = {
   read_design: "Read the design",
-  write_design: "Changed the design",
+  write_design: "Worked on the design", // no result is sent, so it may not have changed it
   run_design: "Ran the design",
   take_pictures: "Took pictures of it",
 };
@@ -168,16 +168,20 @@ function endText({ state, settled, keptAs, undoneTo, madeOn, endedOn }: Job): st
   return endedOn === undefined ? "Stopped. Nothing was changed." : `Stopped. Nothing was changed, still version ${endedOn}.`;
 }
 
+type Mode = "answer" | "end" | "off";
+
 /**
  * Scrolls along with what is new. An answer that is longer than the chat stays at its first line, since
- * it is read from there. Whoever scrolls elsewhere, or opens a folded line to read it, is left alone,
- * until the next job.
+ * it is read from there. Whoever scrolls elsewhere is left alone, until the next job. Whoever opens a
+ * folded line to read it is left alone until it is closed again: then the chat goes on as before.
  */
 function useFollow(jobId: string | undefined) {
   const chat = useRef<HTMLDivElement>(null);
-  const mode = useRef<"answer" | "end" | "off">("answer");
+  const mode = useRef<Mode>("answer");
   /** Where this put the chat last. */
   const place = useRef(0);
+  /** The folded lines that are open, and the mode from before the first of them was opened. */
+  const folds = useRef({ open: new Set<Element>(), before: null as Mode | null });
 
   const follow = () => {
     const log = chat.current;
@@ -192,7 +196,10 @@ function useFollow(jobId: string | undefined) {
     place.current = log.scrollTop;
   };
 
-  useLayoutEffect(() => void (mode.current = "answer"), [jobId]);
+  useLayoutEffect(() => {
+    mode.current = "answer";
+    folds.current = { open: new Set(), before: null };
+  }, [jobId]);
   useLayoutEffect(follow); // after every change
 
   useEffect(() => {
@@ -204,15 +211,25 @@ function useFollow(jobId: string | undefined) {
       mode.current = log.scrollHeight - log.clientHeight - log.scrollTop < 2 ? "end" : "off";
     };
     // It does not bubble.
-    const opened = (event: Event) => {
-      if ((event.target as HTMLDetailsElement).open) mode.current = "off";
+    const toggled = (event: Event) => {
+      const fold = event.target as HTMLDetailsElement;
+      const { open } = folds.current;
+      if (fold.open) {
+        if (open.size === 0) folds.current.before = mode.current;
+        open.add(fold);
+        mode.current = "off";
+      } else if (open.delete(fold) && open.size === 0 && folds.current.before !== null) {
+        mode.current = folds.current.before;
+        folds.current.before = null;
+        follow();
+      }
     };
     log.addEventListener("scroll", scrolled);
-    log.addEventListener("toggle", opened, true);
+    log.addEventListener("toggle", toggled, true);
     return () => {
       size.disconnect();
       log.removeEventListener("scroll", scrolled);
-      log.removeEventListener("toggle", opened, true);
+      log.removeEventListener("toggle", toggled, true);
     };
   }, []);
 
