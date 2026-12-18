@@ -6,7 +6,8 @@
  * message here can come twice.
  */
 import type { Report } from "../lib/engine";
-import type { Effort, JobProposal, JobState, JobStateMessage, JobText } from "../lib/protocol";
+import { shareRefusalOf } from "../lib/failure";
+import type { Effort, JobProposal, JobState, JobStateMessage, JobText, Refusal } from "../lib/protocol";
 
 /** A tool call of the assistant that was answered. */
 export interface Step {
@@ -37,6 +38,8 @@ export interface Job {
   state: JobState;
   text: string;
   reason?: string;
+  /** It ended `failed` without starting, at FTC CAD's share. A server that was restarted since only has `reason`. */
+  refusal?: Refusal;
   /** Stop was pressed, and the job has not ended yet. */
   isStopping: boolean;
   /** What the user did with the finished job. */
@@ -107,6 +110,8 @@ export interface SessionState {
   doubtful?: Sent;
   /** Why the last step did not work, for the user. */
   notice?: string;
+  /** The server could not check FTC CAD's share, and the box holds the message it did not start. */
+  canRetry?: boolean;
   /** The change of the job that was undone last, until the next message or another project. */
   undone?: { jobId: string; proposal: Proposal };
 }
@@ -128,7 +133,7 @@ export type SessionEvent =
   | { type: "typed"; projectId: string; text: string }
   | { type: "sent"; projectId: string; model: string; effort: Effort }
   /** The server did not take the message that is on its way, or did not answer it. */
-  | { type: "refused" | "unanswered"; notice: string }
+  | { type: "refused" | "unanswered"; notice: string; canRetry?: boolean }
   /** The same, because another job runs in its project. It may have shown up as the job of this message. */
   | { type: "refusedForJob"; notice: string }
   | { type: "stopping"; projectId: string }
@@ -159,6 +164,13 @@ export const isBusy = ({ job, isSending }: SessionState) => isSending || (!!job 
 
 /** The design on screen: the offered change, or else the open version. */
 export const shownSource = ({ proposal, source }: SessionState) => proposal?.source ?? source;
+
+/** The job was not started at FTC CAD's share, and the box holds its message, so that it can be sent as it is. */
+export const isStillInBox = ({ job, draft }: SessionState) =>
+  job?.state === "failed" &&
+  job.message !== undefined &&
+  draft === job.message &&
+  shareRefusalOf(job.reason, job.refusal) !== null;
 
 /** What the offered change can be compared with: the report of the version that it is based on. */
 export const baseReport = ({ proposal, version, report }: SessionState): Report | null =>
@@ -199,12 +211,12 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
     case "gotLatest":
       return change(event.projectId, (s) => (s.newer ? withVersion(s, s.newer) : s));
     case "typed":
-      return change(event.projectId, (s) => ({ ...s, draft: event.text, notice: undefined }));
+      return change(event.projectId, (s) => ({ ...s, draft: event.text, notice: undefined, canRetry: undefined }));
     case "sent":
       return change(event.projectId, (s) => {
         const { model, effort } = event;
         const sent = { message: s.draft, model, effort, wasAway: false };
-        return { ...s, isSending: true, sent, doubtful: s.sent, notice: undefined, undone: undefined };
+        return { ...s, isSending: true, sent, doubtful: s.sent, notice: undefined, canRetry: undefined, undone: undefined };
       });
     case "refused":
     case "refusedForJob":
@@ -217,7 +229,8 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
         if (event.type === "refusedForJob" && !isAnyOnItsWay) return withRealMessage(s, notice);
         if (!s.isSending) return s;
         if (event.type === "unanswered") return { ...s, isSending: false, notice };
-        return { ...s, isSending: false, sent: s.doubtful, doubtful: undefined, notice };
+        const canRetry = event.type === "refused" ? event.canRetry : undefined;
+        return { ...s, isSending: false, sent: s.doubtful, doubtful: undefined, notice, canRetry };
       });
     case "stopping":
       return change(event.projectId, (s) => withJob(s, { isStopping: true }));
@@ -319,9 +332,11 @@ function withMessage(session: SessionState, message: JobStateMessage | JobPropos
     if (isFinal(state) && !isFinal(message.state)) return session;
     const isEnd = isFinal(message.state);
     const isStart = message.state === "running" && isWhole && !wasAway && startedAt === undefined;
+    if (isEnd && !isFinal(state) && message.state === "failed") session = refusedAtTurn(session, message);
     return withJob(session, {
       state: message.state,
       reason: message.reason ?? undefined,
+      refusal: message.refusal ?? undefined,
       startedAt: isStart ? at : startedAt,
       endedAt: isEnd && !isFinal(state) && startedAt !== undefined && !wasAway ? at : endedAt,
       ...(isEnd && !isFinal(state) && { endedOn: session.version ?? undefined }),
@@ -334,6 +349,18 @@ function withMessage(session: SessionState, message: JobStateMessage | JobPropos
   // Servers before 7f3ded1 sent the end of a job before its change after a reconnect, so that it may
   // already count as read.
   return withJob({ ...session, proposal: { source, report, baseVersion, isKeeping: false } }, { settled: undefined });
+}
+
+/**
+ * Not started at FTC CAD's share when its turn came: its message goes back into an empty box. A message
+ * typed meanwhile stays.
+ */
+function refusedAtTurn(session: SessionState, { reason, refusal }: JobStateMessage): SessionState {
+  const kind = shareRefusalOf(reason, refusal);
+  const { message } = session.job!;
+  if (!kind || message === undefined) return session;
+  const draft = session.draft.trim() ? session.draft : message;
+  return { ...session, draft, canRetry: kind === "unknown" && draft === message };
 }
 
 function withNewJob(session: SessionState, id: string, hasEnded: boolean): SessionState {
@@ -349,7 +376,7 @@ function withNewJob(session: SessionState, id: string, hasEnded: boolean): Sessi
     undone: undefined,
     ...(isOlder
       ? { doubtful: undefined }
-      : { draft: draft === sent?.message ? "" : draft, isSending: false, sent: undefined, notice: undefined }),
+      : { draft: draft === sent?.message ? "" : draft, isSending: false, sent: undefined, notice: undefined, canRetry: undefined }),
   };
 }
 

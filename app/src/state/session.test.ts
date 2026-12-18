@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { Report } from "../lib/engine";
 import { otherFailureText } from "../lib/failure";
-import type { JobState, ServerMessage } from "../lib/protocol";
+import type { JobState, Refusal, ServerMessage } from "../lib/protocol";
 import {
   type SessionEvent,
   type SessionState,
@@ -9,6 +9,7 @@ import {
   type Step,
   baseReport,
   isBusy,
+  isStillInBox,
   reduce,
   shownSource,
 } from "./session";
@@ -367,4 +368,65 @@ test("the report of the open version is kept, to compare a change with it", () =
 test("a change of an older version is not compared with the open one", () => {
   const sessions = run([opened(A, 3, "three"), { type: "measured", projectId: A, source: "three", report }, state("done"), proposal()]);
   expect(baseReport(sessions[A])).toBeNull(); // the change is based on version 1
+});
+
+// ---- refused at FTC CAD's share when its turn came ----
+
+const USED: Refusal = { kind: "share_used", cli: "claude", share: 50, window: "week", model: null, used: 50, resets_at: null };
+const UNKNOWN: Refusal = { kind: "share_unknown", cli: "claude", share: 50 };
+const refusedAtTurn = (refusal: Refusal | null, reason = "FTC CAD has used its 50% of Claude this week.") =>
+  message({ type: "job.state", job_id: JOB, project_id: A, state: "failed", reason, refusal });
+
+test("a job refused when its turn comes puts its message back into an empty box", () => {
+  const queued = run([...sent, state("queued"), state("checking")]);
+  expect(queued[A]).toMatchObject({ draft: "", job: { state: "checking" } });
+  expect(isBusy(queued[A])).toBe(true);
+  const session = run([refusedAtTurn(USED)], queued)[A];
+  expect(session).toMatchObject({ draft: "make a plate", job: { state: "failed", refusal: USED } });
+  expect(isStillInBox(session)).toBe(true);
+  expect(session.canRetry).toBeFalsy();
+  expect(isBusy(session)).toBe(false);
+  // A box of spaces counts as empty.
+  expect(run([{ type: "typed", projectId: A, text: " \n" }, refusedAtTurn(USED)], queued)[A].draft).toBe("make a plate");
+  // Once it is changed, the sentence is left out.
+  expect(isStillInBox(run([{ type: "typed", projectId: A, text: "make a plate!" }], { [A]: session })[A])).toBe(false);
+  // The end comes again after a reconnect: the box is left as it is.
+  const emptied = run([{ type: "typed", projectId: A, text: "" }, refusedAtTurn(USED)], { [A]: session })[A];
+  expect(emptied.draft).toBe("");
+});
+
+test("a new message typed meanwhile is not overwritten, and the box sentence is left out", () => {
+  const typed = run([...sent, state("queued"), { type: "typed", projectId: A, text: "and a hole" }]);
+  for (const refusal of [USED, UNKNOWN]) {
+    const session = run([refusedAtTurn(refusal)], typed)[A];
+    expect(session.draft).toBe("and a hole");
+    expect(isStillInBox(session)).toBe(false);
+    expect(session.canRetry).toBeFalsy(); // Try again would send the new message
+  }
+});
+
+test("Try again after 'can't check' is offered while the box holds that message", () => {
+  const can = "FTC CAD can't check its share of Claude right now. Try again in a few minutes.";
+  const session = run([...sent, state("queued"), state("checking"), refusedAtTurn(UNKNOWN, can)])[A];
+  expect(session).toMatchObject({ draft: "make a plate", canRetry: true });
+  expect(isStillInBox(session)).toBe(true);
+  const again = run([{ type: "sent", projectId: A, model: "opus", effort: "high" }], { [A]: session })[A];
+  expect(again).toMatchObject({ isSending: true, sent: { message: "make a plate" } });
+  expect(again.canRetry).toBeFalsy();
+  expect(run([{ type: "typed", projectId: A, text: "other" }], { [A]: session })[A].canRetry).toBeFalsy();
+  // Refused at once: the message is still in the box.
+  const atOnce = run([...sent, { type: "refused", notice: "Not started: ...", canRetry: true }])[A];
+  expect(atOnce).toMatchObject({ draft: "make a plate", canRetry: true, notice: "Not started: ..." });
+  expect(run([{ type: "typed", projectId: A, text: "x" }], { [A]: atOnce })[A].canRetry).toBeFalsy();
+});
+
+test("a refusal after a restart of the server has only its reason, and still puts the message back", () => {
+  const can = "FTC CAD can't check its share of Claude right now. Try again in a few minutes.";
+  const session = run([...sent, state("queued"), refusedAtTurn(null, can)])[A];
+  expect(session).toMatchObject({ draft: "make a plate", canRetry: true, job: { state: "failed", reason: can } });
+  expect(session.job!.refusal).toBeUndefined();
+  // Other failures leave the box alone, as before.
+  const other = run([...sent, state("queued"), state("failed", { reason: "The model broke." })])[A];
+  expect(other.draft).toBe("");
+  expect(isStillInBox(other)).toBe(false);
 });

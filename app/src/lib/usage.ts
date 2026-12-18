@@ -1,4 +1,5 @@
 /** Says in words how much is left for FTC CAD of the plans that the models run on. */
+import type { Refusal } from "./protocol";
 import type { Model } from "./serverClient";
 
 export interface Limit {
@@ -116,7 +117,11 @@ const unknown = (label: string): UsageText => ({
 });
 
 const shareOf = ({ share }: Plan) => share ?? 100;
-const notAllowed = ({ label }: Plan) => `FTC CAD may not use ${label} (share set to 0).`;
+const notAllowed = ({ label }: Pick<Plan, "label">) => `FTC CAD may not use ${label} (share set to 0).`;
+
+/** Such as "Claude", for the plan that the program `cli` runs on. */
+export const planLabel = (usage: Usage | null, cli: string) =>
+  usage?.plans.find((plan) => plan.cli === cli)?.label ?? PLANS[cli] ?? cli;
 
 /** In percent: the smaller of what is left of FTC CAD's share and of the plan. */
 export function leftForFtcCad(limit: Limit, share: number): number {
@@ -308,4 +313,72 @@ export function ftcCadSummary(usage: Usage | null, models: Model[], now: number)
   const age = isOld ? agoText(oldest!) : null;
   const text = `Left for FTC CAD: ${[...entries.map(({ name, amount }) => `${name} ${amount}`), ...(age ? [age] : [])].join(" · ")}`;
   return { entries, age, isOld, text };
+}
+
+// ---- at FTC CAD's share ----
+
+/** Such as "FTC CAD has used its 50% of Claude this week. Starts again Mon 9:00." */
+function usedText(share: number, name: string, window: Limit["window"], resetsAt: number | null, now: number): string {
+  const again = resetsAt === null ? "" : ` Starts again ${moment(resetsAt, now)}.`;
+  return `FTC CAD has used its ${share}% of ${[name, WINDOWS[window]].filter(Boolean).join(" ")}.${again}`;
+}
+
+/** Why the server did not start a job, in this computer's time, without "Not started:". */
+export function refusalText(refusal: Refusal, models: Model[], now: number): string {
+  const plan = PLANS[refusal.cli] ?? refusal.cli;
+  if (refusal.kind === "share_unknown") return `FTC CAD can't check its share of ${plan} right now. Try again in a few minutes.`;
+  if (!refusal.window || refusal.share === 0) return notAllowed({ label: plan });
+  const model = models.find(({ id }) => id === refusal.model);
+  const name = !refusal.model ? plan : model ? shortName(model) : refusal.model;
+  const resetsAt = refusal.resets_at ? Date.parse(refusal.resets_at) : null;
+  return usedText(refusal.share, name, refusal.window, resetsAt, now);
+}
+
+/** What stops a job on this model at FTC CAD's share, as far as the app knows. `resetsAt`: when it ends. */
+function usedUpFor(usage: Usage | null, model: Model, now: number): { text: string; resetsAt: number | null } | null {
+  const plan = usage?.plans.find(({ cli }) => cli === model.cli);
+  if (!usage || !plan) return null;
+  const share = shareOf(plan);
+  if (share === 0) return { text: notAllowed(plan), resetsAt: null };
+  if (share >= 100 || ageOf(plan, usage, now) === null) return null;
+  const used = plan.limits.filter(
+    (limit) =>
+      (limit.model === null || limit.model === model.id) &&
+      (limit.ftccad_used ?? 0) >= share &&
+      !hasStartedAgain(limit, plan, usage, now),
+  );
+  if (used.length === 0) return null;
+  // As the server: the one that starts again last. One without a time does not by time.
+  const endOf = ({ resets_at }: Limit) => (resets_at === null ? Infinity : Date.parse(resets_at));
+  const last = used.reduce((a, b) => (endOf(b) > endOf(a) ? b : a));
+  const name = last.model === null ? plan.label : shortName(model);
+  const resetsAt = last.resets_at === null ? null : Date.parse(last.resets_at);
+  return { text: usedText(share, name, last.window, resetsAt, now), resetsAt };
+}
+
+/**
+ * The hint under the message box when FTC CAD's share of this model's plan is used up, or `null`. The app
+ * never picks another model by itself: the hint says which plan has share left.
+ */
+export function shareUsedUp(usage: Usage | null, model: Model, models: Model[], now: number): string | null {
+  const own = usedUpFor(usage, model, now);
+  if (!own) return null;
+  const others = models.filter(({ cli }) => cli !== model.cli);
+  const free = others.find((other) => !usedUpFor(usage, other, now));
+  if (free) return `${own.text} Pick a ${planLabel(usage, free.cli)} model, or change the share on the Jetson.`;
+  if (others.length === 0 || models.some((other) => !usedUpFor(usage, other, now))) {
+    return `${own.text} ${CHANGE_SHARE.text}`;
+  }
+  // Each plan starts again when the first of its models may be used again.
+  const clis = [...new Set([model.cli, ...others.map(({ cli }) => cli)])];
+  const times = clis.flatMap((cli) => {
+    const ends = models
+      .filter((other) => other.cli === cli)
+      .map((other) => usedUpFor(usage, other, now)!.resetsAt)
+      .filter((end) => end !== null);
+    return ends.length === 0 ? [] : [{ label: planLabel(usage, cli), at: moment(Math.min(...ends), now) }];
+  });
+  // "Claude starts again Mon 9:00, GPT Tue 8:00."
+  const again = times.map(({ label, at }, i) => `${label} ${i === 0 ? "starts again " : ""}${at}`).join(", ");
+  return `Both plans' shares are used.${again ? ` ${again}.` : ""}`;
 }

@@ -3,8 +3,8 @@
  * with `useSyncExternalStore` and calls the methods; it does not wait for anything itself.
  */
 import { type Report, runDesign } from "../lib/engine";
-import { isLimit } from "../lib/failure";
-import type { Effort, ServerMessage, ToolCall, ToolResult } from "../lib/protocol";
+import { NOT_STARTED, STILL_IN_BOX, isLimit, shareRefusalOf } from "../lib/failure";
+import type { Effort, ErrorMessage, ServerMessage, ToolCall, ToolResult } from "../lib/protocol";
 import {
   type Model,
   NO_TAILSCALE,
@@ -17,7 +17,7 @@ import {
 } from "../lib/serverClient";
 import { type Settings, checkServer, loadSettings, saveChoices, saveServer } from "../lib/settings";
 import { type ToolDeps, handleToolCall } from "../lib/toolCalls";
-import type { Plan, Usage } from "../lib/usage";
+import { type Plan, type Usage, refusalText, shareUsedUp } from "../lib/usage";
 import { takePictures } from "../view/pictures";
 import { type SessionEvent, type SessionState, type Sessions, isBusy, isFinal, reduce } from "./session";
 
@@ -94,8 +94,14 @@ const isEffort = (value: string | null): value is Effort => ["medium", "high", "
 export const openSession = ({ openId, sessions }: WorkspaceState): SessionState | null =>
   (openId !== null && sessions[openId]) || null;
 
+/** The hint under the box when FTC CAD's share of the picked model's plan is used up, as far as the app knows. */
+export function shareHint({ models, model, usage }: WorkspaceState, now = Date.now()): string | null {
+  const picked = models.find(({ id }) => id === model);
+  return picked ? shareUsedUp(usage, picked, models, now) : null;
+}
+
 /** In words for the user. `null` if a message can be sent. */
-export function whyNotSend(state: WorkspaceState): string | null {
+export function whyNotSend(state: WorkspaceState, now = Date.now()): string | null {
   const session = openSession(state);
   if (state.connection === "bad_key") return BAD_KEY;
   if (state.connection === "no_tailscale") return NO_TAILSCALE;
@@ -109,7 +115,7 @@ export function whyNotSend(state: WorkspaceState): string | null {
   if (session.newer) return "Get the latest version first."; // Keep would be refused
   if (state.models.length === 0) return "The list of models has not arrived yet.";
   if (state.model === null) return "Pick a model.";
-  return null;
+  return shareHint(state, now);
 }
 
 export class Workspace {
@@ -618,7 +624,7 @@ export class Workspace {
 
   #receive(client: ServerClient, message: ServerMessage): void {
     if (message.type === "tool.call") return this.#answer(client, message);
-    if (message.type === "error") return this.#hearError(message.message);
+    if (message.type === "error") return this.#hearError(message);
     const before = message.type === "job.state" ? this.#state.sessions[message.project_id]?.job : undefined;
     this.#dispatch({ type: "message", message, at: Date.now() });
     if (message.type === "job.state" && message.state === "failed" && message.reason && isLimit(message.reason)) {
@@ -641,13 +647,20 @@ export class Workspace {
   }
 
   /** It does not say what it is about. Only one message is on its way at a time, see `whyNotSend`. */
-  #hearError(said: string): void {
+  #hearError({ message: said, refusal }: ErrorMessage): void {
     const sessions = Object.values(this.#state.sessions);
     // The end of that job comes as usual, or has come.
     if (said === STOP_TOO_LATE) return this.#dispatch({ type: "stopRefused" });
     const isAnswer = sessions.some(({ isSending }) => isSending);
     if (said === JOB_RUNS && (isAnswer || sessions.some(({ doubtful }) => doubtful))) {
       return this.#dispatch({ type: "refusedForJob", notice: said });
+    }
+    const share = shareRefusalOf(said, refusal);
+    if (isAnswer && share) {
+      // The box can't be changed while the message is on its way, so it still holds it.
+      const words = refusal ? refusalText(refusal, this.#state.models, Date.now()) : said.trim();
+      const notice = `${NOT_STARTED} ${words} ${STILL_IN_BOX}`;
+      return this.#dispatch({ type: "refused", notice, canRetry: share === "unknown" });
     }
     if (isAnswer) return this.#dispatch({ type: "refused", notice: said });
     console.error("The server said:", said);

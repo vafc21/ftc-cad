@@ -712,6 +712,11 @@ input[aria-invalid="true"] {
   color: var(--quiet);
 }
 
+/* FTC CAD's share, for screen readers until the message box has the focus. */
+.hint.for-readers {
+  padding: 0;
+}
+
 .send {
   display: flex;
   justify-content: space-between;
@@ -1039,8 +1044,9 @@ input[aria-invalid="true"] {
     gap: 4px;
   }
 
+  /* A refusal at FTC CAD's share has 4 lines, and is all in view. */
   .strip .failure p {
-    max-height: 3lh;
+    max-height: 4lh;
   }
 
   .dock textarea {

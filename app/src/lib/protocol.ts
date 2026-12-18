@@ -205,7 +205,7 @@ const CLIENT: Checks<ClientMessage> = {
   "tool.result": toolResult,
 };
 
-function parse<M extends { type: string }>(json: string, checks: Checks<M>): M | null {
+function parse<M extends { type: string }>(json: string, checks: Checks<M>, fix = (message: unknown) => message): M | null {
   let message: unknown;
   try {
     message = JSON.parse(json);
@@ -215,11 +215,23 @@ function parse<M extends { type: string }>(json: string, checks: Checks<M>): M |
   const type = (message as { type?: unknown } | null)?.type;
   if (typeof type !== "string" || !Object.hasOwn(checks, type)) return null;
   const check: Check<M> = checks[type as M["type"]] as Check<any>;
+  message = fix(message);
   return check(message) ? message : null;
 }
 
+/**
+ * A refusal that does not have its shape is left out, and only it: its message still says it in words,
+ * so that a job does not look stuck and a refused message is not taken for one on its way.
+ */
+function withoutBadRefusal(message: unknown): unknown {
+  const { refusal: given, ...rest } = message as Record<string, unknown>;
+  if (maybe(refusal)(given)) return message;
+  console.warn("A refusal that this app can't read was left out:", given);
+  return rest;
+}
+
 /** `null` for a type that this app does not know, and for a message that does not have its shape. */
-export const parseServerMessage = (json: string): ServerMessage | null => parse(json, SERVER);
+export const parseServerMessage = (json: string): ServerMessage | null => parse(json, SERVER, withoutBadRefusal);
 
 /** For tests, which check with it what the app sends. */
 export const parseClientMessage = (json: string): ClientMessage | null => parse(json, CLIENT);

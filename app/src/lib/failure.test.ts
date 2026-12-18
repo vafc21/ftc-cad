@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { MODELS } from "../testingServer";
-import { failureOf } from "./failure";
+import { failureOf, isLimit } from "./failure";
+import type { Refusal } from "./protocol";
 import { toModels } from "./serverClient";
-import type { Limit, Usage } from "./usage";
+import { type Limit, type Plan, type Usage, refusalText, shareUsedUp } from "./usage";
 
 const models = toModels(MODELS);
 /** Thursday 17 December 2026, 14:10 on this computer. */
@@ -100,4 +101,139 @@ test("other failures keep their reason", () => {
   }
   expect(failed("The model broke.").text).toBe("The model broke. Pick another model or try again.");
   expect(failed("").text).toBe("The job failed. Pick another model or try again.");
+});
+
+// ---- FTC CAD's share ----
+
+const opus = models.find(({ id }) => id === "opus")!;
+const fable = models.find(({ id }) => id === "fable")!;
+const refused = (change: Partial<Refusal> = {}): Refusal => ({
+  kind: "share_used",
+  cli: "claude",
+  share: 50,
+  window: "week",
+  model: null,
+  used: 52,
+  resets_at: at(21, 9),
+  ...change,
+});
+
+test("a share refusal is never taken for a used up plan", () => {
+  for (const reason of [
+    "FTC CAD has used its 50% of Claude this week.",
+    "FTC CAD has used its 50% of Fable in these 5 hours.",
+    "FTC CAD may not use GPT (share set to 0).",
+    "FTC CAD can't check its share of Claude right now. Try again in a few minutes.",
+    "FTC CAD has reached its weekly limit of Claude.", // words that would be a used up plan
+  ]) {
+    expect(isLimit(reason), reason).toBe(false);
+    expect(failed(reason), reason).toMatchObject({ lead: "Not started:", text: reason, isLimit: false });
+  }
+  // In the fixed form it is said in the app's words, in this computer's time.
+  const job = { reason: "FTC CAD has used its 50% of Claude this week.", model: "opus", refusal: refused(), endedAt: NOW };
+  expect(failureOf(job, models, null, NOW)).toEqual({
+    lead: "Not started:",
+    text: "FTC CAD has used its 50% of Claude this week. Starts again Mon 9:00.",
+    isLimit: false,
+    isShare: true,
+  });
+});
+
+test("the refusal names the model's own window: of Fable this week", () => {
+  expect(refusalText(refused({ model: "fable" }), models, NOW)).toBe(
+    "FTC CAD has used its 50% of Fable this week. Starts again Mon 9:00.",
+  );
+  expect(refusalText(refused({ model: "claude-nova-6" }), models, NOW)).toBe(
+    "FTC CAD has used its 50% of claude-nova-6 this week. Starts again Mon 9:00.",
+  );
+  expect(refusalText(refused({ window: "session", resets_at: at(17, 15, 10) }), models, NOW)).toBe(
+    "FTC CAD has used its 50% of Claude this session. Starts again 15:10.",
+  );
+  expect(refusalText(refused({ cli: "codex", share: 60, resets_at: at(22, 8) }), models, NOW)).toBe(
+    "FTC CAD has used its 60% of GPT this week. Starts again Tue 8:00.",
+  );
+  expect(refusalText({ kind: "share_used", cli: "claude", share: 0 }, models, NOW)).toBe(
+    "FTC CAD may not use Claude (share set to 0).",
+  );
+  expect(refusalText({ kind: "share_unknown", cli: "claude", share: 50 }, models, NOW)).toBe(
+    "FTC CAD can't check its share of Claude right now. Try again in a few minutes.",
+  );
+});
+
+/** Both plans, read a minute ago, with FTC CAD's shares. */
+const shares = (claude: Partial<Plan>, gpt: Partial<Plan> = {}): Usage => {
+  const plan = (cli: string, label: string, change: Partial<Plan>): Plan => ({
+    cli,
+    label,
+    checked_at: new Date(NOW - 60_000).toISOString(),
+    age_s: 60,
+    share: 50,
+    limits: [{ window: "week", model: null, used_percent: 30, resets_at: at(cli === "claude" ? 21 : 22, cli === "claude" ? 9 : 8), ftccad_used: 10 }],
+    ...change,
+  });
+  return { plans: [plan("claude", "Claude", claude), plan("codex", "GPT", gpt)], receivedAt: NOW };
+};
+const week = (used: number, change: Partial<Limit> = {}): Limit => ({
+  window: "week",
+  model: null,
+  used_percent: 60,
+  resets_at: at(21, 9),
+  ftccad_used: used,
+  ...change,
+});
+
+test("the hint before sending says whose share is used and what can be done", () => {
+  const claudeUsed = shares({ limits: [week(50)] });
+  expect(shareUsedUp(claudeUsed, opus, models, NOW)).toBe(
+    "FTC CAD has used its 50% of Claude this week. Starts again Mon 9:00. Pick a GPT model, or change the share on the Jetson.",
+  );
+  expect(shareUsedUp(shares({ share: 0 }), opus, models, NOW)).toBe(
+    "FTC CAD may not use Claude (share set to 0). Pick a GPT model, or change the share on the Jetson.",
+  );
+  // Fable's own week; Opus is not stopped by it.
+  const fableUsed = shares({ limits: [week(20), week(55, { model: "fable" })] });
+  expect(shareUsedUp(fableUsed, fable, models, NOW)).toBe(
+    "FTC CAD has used its 50% of Fable this week. Starts again Mon 9:00. Pick a GPT model, or change the share on the Jetson.",
+  );
+  expect(shareUsedUp(fableUsed, opus, models, NOW)).toBeNull();
+  // Nothing to say below the share, at share 100, and without numbers.
+  expect(shareUsedUp(shares({ limits: [week(49)] }), opus, models, NOW)).toBeNull();
+  expect(shareUsedUp(shares({ share: 100, limits: [week(100, { used_percent: 100 })] }), opus, models, NOW)).toBeNull();
+  expect(shareUsedUp(null, opus, models, NOW)).toBeNull();
+  // Only one plan: nothing else to pick.
+  const claudeOnly = models.filter(({ cli }) => cli === "claude");
+  expect(shareUsedUp(claudeUsed, opus, claudeOnly, NOW)).toBe(
+    "FTC CAD has used its 50% of Claude this week. Starts again Mon 9:00. Change the share on the Jetson.",
+  );
+});
+
+test("with both plans used the hint names both times", () => {
+  const both = shares({ limits: [week(50)] }, { limits: [week(60, { resets_at: at(22, 8) })] });
+  const said = "Both plans' shares are used. Claude starts again Mon 9:00, GPT Tue 8:00.";
+  expect(shareUsedUp(both, opus, models, NOW)).toBe(said);
+  expect(shareUsedUp(both, models.find(({ cli }) => cli === "codex")!, models, NOW)).toBe(
+    "Both plans' shares are used. GPT starts again Tue 8:00, Claude Mon 9:00.",
+  );
+  // A plan at share 0 does not start again by time.
+  expect(shareUsedUp(shares({ limits: [week(50)] }, { share: 0 }), opus, models, NOW)).toBe(
+    "Both plans' shares are used. Claude starts again Mon 9:00.",
+  );
+});
+
+test("a window without a reset time says no 'Starts again'", () => {
+  const noEnd = shares({ limits: [week(50, { resets_at: null })] });
+  expect(shareUsedUp(noEnd, opus, models, NOW)).toBe(
+    "FTC CAD has used its 50% of Claude this week. Pick a GPT model, or change the share on the Jetson.",
+  );
+  expect(shareUsedUp(shares({ limits: [week(50, { resets_at: null })] }, { share: 0 }), opus, models, NOW)).toBe(
+    "Both plans' shares are used.",
+  );
+  expect(refusalText(refused({ resets_at: null }), models, NOW)).toBe("FTC CAD has used its 50% of Claude this week.");
+  const job = { reason: "FTC CAD has used its 50% of Claude this week.", refusal: refused({ resets_at: null }), endedAt: NOW };
+  expect(failureOf(job, models, null, NOW).text).toBe("FTC CAD has used its 50% of Claude this week.");
+});
+
+test("a window that has started again since the reading does not stop anything", () => {
+  const over = shares({ limits: [week(50, { resets_at: at(17, 14) })] });
+  expect(shareUsedUp(over, opus, models, NOW)).toBeNull();
 });

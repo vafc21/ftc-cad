@@ -3,8 +3,8 @@ import { flushSync } from "react-dom";
 import { whatChanged } from "../lib/changes";
 import { minutes } from "../lib/format";
 import type { JobState } from "../lib/protocol";
-import type { FailureText } from "../lib/failure";
-import { type Job, type Proposal, type SessionState, baseReport, isFinal } from "../state/session";
+import { type FailureText, NOT_STARTED, STILL_IN_BOX } from "../lib/failure";
+import { type Job, type Proposal, type SessionState, baseReport, isFinal, isStillInBox } from "../state/session";
 import type { Workspace, WorkspaceState } from "../state/workspace";
 import type { View } from "./Design";
 import { FailedIcon } from "./FailedIcon";
@@ -25,6 +25,10 @@ interface Props {
   onToMessage: () => void;
   /** How a failed job reads. */
   failure: (job: Job) => FailureText;
+  /** The plan that a job runs on, such as "Claude". `null` if it is not known. */
+  planOf: (job: Job) => string | null;
+  /** A message can be sent now. */
+  canSend: boolean;
 }
 
 const RUNNING: Partial<Record<JobState, string>> = {
@@ -32,6 +36,14 @@ const RUNNING: Partial<Record<JobState, string>> = {
   running: "Working",
   waiting_laptop: "Waiting for this laptop",
 };
+
+/** What a job that has not ended does now. */
+function runningText(job: Job, planOf: Props["planOf"]): string | undefined {
+  if (job.isStopping) return "Stopping";
+  // The server waits for a reading of the plan before the job may start.
+  if (job.state === "checking") return `Checking FTC CAD's share of ${planOf(job) ?? "the plan"}...`;
+  return RUNNING[job.state];
+}
 
 /** The top of the block: what happens now, and all that the user can do about it. */
 const SEEN = {
@@ -41,17 +53,19 @@ const SEEN = {
 };
 
 export function Strip(props: Props) {
-  const { session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided, onToMessage, failure } = props;
-  const { isSending, job, proposal, notice, newer, draft } = session;
+  const { session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided, onToMessage, failure, planOf, canSend } =
+    props;
+  const { isSending, job, proposal, notice, newer, draft, canRetry } = session;
   const isOn = connection === "on";
   const trouble = connection === "off" || connection === "no_tailscale" ? connection : null;
   const isRunning = !isSending && !!job && !isFinal(job.state);
   const isReady = !isSending && !isRunning && !!proposal;
-  const hasFailed = !isSending && !isRunning && !proposal && job?.state === "failed";
+  // A newer refusal of the same message says it again, so the older one goes.
+  const hasFailed = !isSending && !isRunning && !proposal && job?.state === "failed" && !(notice && failure(job).isShare);
   const isOffered = !proposal && !!newer && !isSending && !isRunning; // the running job is based on this one
   const isUnchecked = isOn && session.isUnchecked;
   const isEmpty = ![trouble, isSending, isRunning, isReady, hasFailed, notice, isOffered, isUnchecked].some(Boolean);
-  const state = isSending ? "Sending" : isRunning ? (job.isStopping ? "Stopping" : RUNNING[job.state]) : null;
+  const state = isSending ? "Sending" : isRunning ? runningText(job, planOf) : null;
 
   return (
     <div className={isEmpty ? "strip empty" : "strip"}>
@@ -96,7 +110,17 @@ export function Strip(props: Props) {
         )}
       </div>
       {isReady && <Facts session={session} />}
-      {notice && <Failure>{notice}</Failure>}
+      {notice && (
+        <Failure>
+          {notice.startsWith(`${NOT_STARTED} `) ? (
+            <>
+              <strong>{NOT_STARTED}</strong> {notice.slice(NOT_STARTED.length + 1)}
+            </>
+          ) : (
+            notice
+          )}
+        </Failure>
+      )}
       {isReady && proposal.conflict && (
         <Conflict key={proposal.conflict.n} proposal={proposal} workspace={workspace} onDecided={onDecided} />
       )}
@@ -122,7 +146,20 @@ export function Strip(props: Props) {
       {hasFailed && (
         <Failure>
           <strong>{failure(job).lead}</strong> {failure(job).text}
+          {isStillInBox(session) && ` ${STILL_IN_BOX}`}
         </Failure>
+      )}
+      {canRetry && !isSending && !isRunning && (
+        <button
+          type="button"
+          disabled={!canSend}
+          onClick={() => {
+            workspace.send();
+            onToMessage(); // the button is gone
+          }}
+        >
+          Try again
+        </button>
       )}
       {hasFailed && job.message !== undefined && !draft && (
         <button

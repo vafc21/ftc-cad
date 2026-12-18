@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { EngineError } from "../lib/engine";
 import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Choices, Settings } from "../lib/settings";
+import { moment } from "../lib/usage";
 import { ARM, CLAW, FakeServer, JOB, JOB_2, MODELS, REPORT as report, json, plansNow, savedSettings } from "../testingServer";
 import { shownSource } from "./session";
 import { Workspace, openSession, whyNotSend } from "./workspace";
@@ -448,6 +449,60 @@ test("a refused message stays in the box, with the server's reason", async () =>
     isSending: false,
     notice: "This project already has a job running.",
   });
+});
+
+test("a refusal at once keeps the message in the box and says why in the laptop's time", async () => {
+  await started();
+  const resets = Date.now() + 3 * 86_400_000 + 3_600_000;
+  workspace.type("make a plate");
+  workspace.send();
+  const refusal = { kind: "share_used", cli: "claude", share: 50, window: "week", model: null, used: 50, resets_at: new Date(resets).toISOString() } as const;
+  server.send({ type: "error", message: "FTC CAD has used its 50% of Claude this week.", refusal });
+  expect(session()).toMatchObject({
+    draft: "make a plate",
+    isSending: false,
+    notice: `Not started: FTC CAD has used its 50% of Claude this week. Starts again ${moment(resets, Date.now())}. Your message is still in the box.`,
+  });
+  expect(session().canRetry).toBeFalsy();
+  expect(workspace.getState().model).toBe("opus"); // never another model
+  // A refusal whose fixed form did not fit still says the server's words.
+  workspace.send();
+  server.send({ type: "error", message: "FTC CAD may not use Claude (share set to 0)." });
+  expect(session().notice).toBe("Not started: FTC CAD may not use Claude (share set to 0). Your message is still in the box.");
+});
+
+test("Try again after 'can't check' sends the message again", async () => {
+  await started();
+  const can = "FTC CAD can't check its share of Claude right now. Try again in a few minutes.";
+  workspace.type("make a plate");
+  workspace.send();
+  server.send({ type: "error", message: can, refusal: { kind: "share_unknown", cli: "claude", share: 50 } });
+  expect(session()).toMatchObject({
+    draft: "make a plate",
+    canRetry: true,
+    notice: `Not started: ${can} Your message is still in the box.`,
+  });
+  workspace.send(); // Try again
+  expect(server.receivedOf("job.start").map(({ message }) => message)).toEqual(["make a plate", "make a plate"]);
+
+  // When its turn came.
+  server.send(state("queued"), state("checking"));
+  expect(session()).toMatchObject({ draft: "", job: { state: "checking" } });
+  server.send({ ...state("failed", { reason: can }), refusal: { kind: "share_unknown", cli: "claude", share: 50 } });
+  expect(session()).toMatchObject({ draft: "make a plate", canRetry: true, job: { state: "failed" } });
+  workspace.send();
+  expect(server.receivedOf("job.start").map(({ message }) => message)).toEqual(Array(3).fill("make a plate"));
+});
+
+test("a refusal with a fixed form that does not fit keeps its reason, so the job does not look stuck", async () => {
+  await started();
+  workspace.type("make a plate");
+  workspace.send();
+  server.send(state("queued"), state("checking"));
+  const reason = "FTC CAD has used its 50% of Claude this week.";
+  server.send({ ...state("failed", { reason }), refusal: { kind: "tired", cli: "claude", share: 50 } } as unknown as ServerMessage);
+  expect(session()).toMatchObject({ draft: "make a plate", job: { state: "failed", reason } });
+  expect(session().job!.refusal).toBeUndefined();
 });
 
 test("a message that got lost with the connection comes back to the box, and is not sent again", async () => {

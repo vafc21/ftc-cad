@@ -71,6 +71,13 @@ test.for([
   ["tool.call.json", "source", ["a"]],
   ["tool.call.json", "call_id", 7],
   ["error.json", "message", undefined],
+  ["error.share.json", "message", undefined],
+  ["job.state.refused.json", "state", "refused"],
+] as const)("%s with %s = %j is refused", ([file, path, value]) => {
+  expect(parseServerMessage(changed(file, path, value))).toBeNull();
+});
+
+test.for([
   ["error.share.json", "refusal", "share used"],
   ["error.share.json", "refusal.kind", "tired"],
   ["error.share.json", "refusal.share", 120],
@@ -81,8 +88,11 @@ test.for([
   ["error.share.json", "refusal.resets_at", "Monday"],
   ["job.state.refused.json", "refusal.kind", undefined],
   ["job.state.refused.json", "refusal.model", 5],
-] as const)("%s with %s = %j is refused", ([file, path, value]) => {
-  expect(parseServerMessage(changed(file, path, value))).toBeNull();
+  ["job.state.refused.json", "refusal", []],
+] as const)("%s with %s = %j keeps the message and its words, without the refusal", ([file, path, value]) => {
+  const parsed = parseServerMessage(changed(file, path, value));
+  const { refusal: _, ...rest } = fixture(file);
+  expect(parsed).toEqual(rest);
 });
 
 test("what is optional may be missing or null, and unknown fields do no harm", () => {

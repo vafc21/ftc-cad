@@ -2,14 +2,20 @@
  * How a failed job reads. A used up plan gets the app's own sentence, in 24-hour time, rather than
  * the AI program's text, which the app writes to its log.
  */
+import type { Refusal } from "./protocol";
 import type { Model } from "./serverClient";
-import { PLANS, type Usage, moment } from "./usage";
+import { PLANS, type Usage, moment, refusalText } from "./usage";
 
 export interface FailureText {
-  /** "Failed:" before a sentence of the app, "Failed." before the server's reason. */
+  /**
+   * "Failed:" before a sentence of the app, "Failed." before the server's reason, "Not started:" before
+   * a refusal at FTC CAD's share.
+   */
   lead: string;
   text: string;
   isLimit: boolean;
+  /** It was not started at FTC CAD's share, so its message can be sent again as it is. */
+  isShare?: boolean;
 }
 
 interface FailedJob {
@@ -17,6 +23,27 @@ interface FailedJob {
   model?: string;
   /** By this computer's clock. */
   endedAt?: number;
+  refusal?: Refusal;
+}
+
+/** Before a refusal at FTC CAD's share. */
+export const NOT_STARTED = "Not started:";
+/** After a refusal at FTC CAD's share, when the box holds the message that was refused. */
+export const STILL_IN_BOX = "Your message is still in the box.";
+
+/** How the server's refusals at FTC CAD's share begin, see refusal_text() in jobs.py. */
+const SHARE = "FTC CAD ";
+const CANT_CHECK = "FTC CAD can't check";
+
+/**
+ * Whether the server did not start a job at FTC CAD's share: "used", or "unknown" when it can't read the
+ * plan. A server that was restarted since sends only the words.
+ */
+export function shareRefusalOf(reason: string | null | undefined, refusal?: Refusal | null): "used" | "unknown" | null {
+  if (refusal) return refusal.kind === "share_unknown" ? "unknown" : "used";
+  const words = reason?.trimStart() ?? "";
+  if (!words.startsWith(SHARE)) return null;
+  return words.startsWith(CANT_CHECK) ? "unknown" : "used";
 }
 
 // As the server's classify() in server/src/ftccad_server/adapters.py.
@@ -43,6 +70,7 @@ const OWN_SENTENCES = [
   "The laptop sent an answer that does not fit.",
   "Laptop was offline",
   "This laptop has a new key",
+  SHARE, // FTC CAD's share, which is not the plan's own limit
 ];
 
 export const isLimit = (reason: string) =>
@@ -55,6 +83,10 @@ export function otherFailureText(reason: string | undefined): string {
 
 export function failureOf(job: FailedJob, models: Model[], usage: Usage | null, now: number): FailureText {
   const reason = job.reason ?? "";
+  if (shareRefusalOf(reason, job.refusal)) {
+    const text = job.refusal ? refusalText(job.refusal, models, now) : reason.trim();
+    return { lead: NOT_STARTED, text, isLimit: false, isShare: true };
+  }
   if (!isLimit(reason)) return { lead: "Failed.", text: otherFailureText(reason), isLimit: false };
   const model = models.find(({ id }) => id === job.model);
   const labelOf = (cli: string) => usage?.plans.find((plan) => plan.cli === cli)?.label ?? PLANS[cli] ?? null;

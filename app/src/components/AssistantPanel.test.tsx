@@ -2,12 +2,13 @@ import { clearMocks } from "@tauri-apps/api/mocks";
 import reports from "../lib/fixtures/reports.json";
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { page, userEvent } from "vitest/browser";
+import { commands, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import "../App.css";
 import type { Report } from "../lib/engine";
 import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Settings } from "../lib/settings";
+import { moment } from "../lib/usage";
 import { shownSource } from "../state/session";
 import { Workspace, openSession } from "../state/workspace";
 import { CLAW, FakeServer, JOB, JOB_2, json, plansNow, proposalFor, savedSettings } from "../testingServer";
@@ -689,4 +690,215 @@ test("the panel has the same width in every state", async () => {
   await keep.click();
   await expect.element(page.getByRole("alert")).toBeVisible();
   expect(width()).toBe(first);
+});
+
+// ---- FTC CAD's share ----
+
+const DAY = 86_400_000;
+const claudeEnd = Date.now() + 3 * DAY;
+const gptEnd = Date.now() + 4 * DAY + 3_600_000;
+/** What FTC CAD used of its 50% of each plan this week. */
+function shared(claude: number, gpt = 10) {
+  const [claudePlan, gptPlan] = plansNow();
+  const week = (used: number, end: number) => ({
+    window: "week",
+    model: null,
+    used_percent: 60,
+    resets_at: new Date(end).toISOString(),
+    ftccad_used: used,
+  });
+  return [
+    { ...claudePlan, share: 50, limits: [week(claude, claudeEnd)] },
+    { ...gptPlan, share: 50, limits: [week(gpt, gptEnd)] },
+  ];
+}
+const when = (end: number) => moment(end, Date.now());
+const shareHint = () => document.getElementById("send-hint");
+const isShown = (element: Element | null) => !!element && element.getBoundingClientRect().height > 1;
+const tryAgain = page.getByRole("button", { name: "Try again" });
+const CANT_CHECK = "FTC CAD can't check its share of Claude right now. Try again in a few minutes.";
+
+test("the share hint shows when the box gets the focus, before typing, and Send is greyed out", async () => {
+  server.usage = shared(50);
+  await opened();
+  const said = `FTC CAD has used its 50% of Claude this week. Starts again ${when(claudeEnd)}. Pick a GPT model, or change the share on the Jetson.`;
+  expect(isShown(shareHint())).toBe(false);
+  await expect.element(sendButton).toBeDisabled();
+  const asked = server.requests.length;
+  await message.click();
+  await vi.waitFor(() => expect(isShown(shareHint())).toBe(true));
+  expect(shareHint()!.textContent).toBe(said);
+  await expect.element(message).toHaveAccessibleDescription(said);
+  await expect.element(message).toHaveValue("");
+  await expect.element(sendButton).toBeDisabled();
+  await vi.waitFor(() => expect(server.requests.slice(asked)).toContain("GET /usage")); // the share may have been changed
+  await userEvent.keyboard("make a plate{Enter}");
+  await expect.element(message).toHaveValue("make a plate");
+  expect(server.receivedOf("job.start")).toEqual([]);
+  await expect.element(sendButton).toBeDisabled();
+
+  // Once the share is changed on the Jetson, it can be sent.
+  server.usage = shared(50).map((plan) => ({ ...plan, share: 60 }));
+  await workspace.refreshUsage();
+  await expect.element(sendButton).toBeEnabled();
+  expect(shareHint()).toBeNull();
+});
+
+test("with both plans used the hint names both times", async () => {
+  server.usage = shared(50, 55);
+  await opened();
+  message.element().focus();
+  await vi.waitFor(() => expect(isShown(shareHint())).toBe(true));
+  expect(shareHint()!.textContent).toBe(
+    `Both plans' shares are used. Claude starts again ${when(claudeEnd)}, GPT ${when(gptEnd)}.`,
+  );
+  // Out of the box again while it is empty, the hint goes; screen readers still find it there.
+  page.getByRole("button", { name: /Model and speed/ }).element().focus();
+  await vi.waitFor(() => expect(isShown(shareHint())).toBe(false));
+  await expect.element(message).toHaveAccessibleDescription(/^Both plans' shares are used\./);
+});
+
+test("the strip says it is checking the share while the job waits for a reading", async () => {
+  await opened();
+  await send("make a plate");
+  server.send(state("queued"), state("checking"));
+  const checking = page.getByText("Checking FTC CAD's share of Claude...", { exact: true });
+  await expect.element(checking).toBeVisible();
+  expect(checking.element().closest("[role=status]")).not.toBeNull();
+  await expect.element(stopButton).toBeEnabled();
+  await expect.element(sendButton).toBeDisabled();
+  server.send(state("running"));
+  await expect.element(page.getByText("Working", { exact: true })).toBeVisible();
+  expect(checking.query()).toBeNull();
+});
+
+test("the app never picks another model at the share", async () => {
+  server.usage = shared(50);
+  await opened();
+  const picker = page.getByRole("button", { name: "Model and speed: Claude Opus 5.5 Normal" });
+  message.element().focus();
+  await vi.waitFor(() => expect(isShown(shareHint())).toBe(true));
+  await expect.element(picker).toBeVisible();
+  expect(workspace.getState().model).toBe("opus");
+
+  // The server's numbers were newer: refused at once, and when its turn came.
+  server.usage = shared(40);
+  await workspace.refreshUsage();
+  await send("make a plate");
+  const refusal = { kind: "share_used", cli: "claude", share: 50, window: "week", model: null, used: 50, resets_at: new Date(claudeEnd).toISOString() } as const;
+  server.send({ type: "error", message: "FTC CAD has used its 50% of Claude this week.", refusal });
+  await expect.element(page.getByRole("alert")).toHaveTextContent(
+    `Not started: FTC CAD has used its 50% of Claude this week. Starts again ${when(claudeEnd)}. Your message is still in the box.`,
+  );
+  await sendButton.click();
+  server.send(state("queued"), { ...state("failed", "FTC CAD has used its 50% of Claude this week."), refusal } as ServerMessage);
+  await expect.element(page.getByRole("alert")).toHaveTextContent(/^Not started: FTC CAD has used its 50%/);
+  await expect.element(picker).toBeVisible();
+  expect(workspace.getState().model).toBe("opus");
+  expect(server.receivedOf("job.start").map(({ model }) => model)).toEqual(["opus", "opus"]);
+});
+
+test("a job refused when its turn came is announced, its message is back in the box, and the sentence goes once it changes", async () => {
+  await opened();
+  await send("make a plate");
+  server.send(state("queued"), state("checking"));
+  await expect.element(message).toHaveValue("");
+  const refusal = { kind: "share_used", cli: "claude", share: 50, window: "week", model: "fable", used: 52, resets_at: new Date(claudeEnd).toISOString() } as const;
+  server.send({ ...state("failed", "FTC CAD has used its 50% of Fable this week."), refusal } as ServerMessage);
+  const alert = page.getByRole("alert");
+  await expect.element(alert).toHaveTextContent(
+    `Not started: FTC CAD has used its 50% of Fable this week. Starts again ${when(claudeEnd)}. Your message is still in the box.`,
+  );
+  await expect.element(message).toHaveValue("make a plate");
+  expect(page.getByRole("button", { name: "Use this message again" }).query()).toBeNull();
+  await message.fill("make a plate with a hole");
+  await expect.element(alert).toHaveTextContent(/this week\. Starts again [^.]+\.$/);
+
+  // Refused again at once: one alert says it, not two.
+  await sendButton.click();
+  server.send({ type: "error", message: "FTC CAD has used its 50% of Fable this week.", refusal });
+  await expect.element(alert).toHaveTextContent(/^Not started: FTC CAD has used its 50% of Fable this week\. .* Your message is still in the box\.$/);
+  expect(document.querySelectorAll("[role=alert]")).toHaveLength(1);
+  expect(alert.element().querySelector("strong")!.textContent).toBe("Not started:");
+});
+
+test("a new message typed while the job waited stays, and the box sentence is left out", async () => {
+  await opened();
+  await send("make a plate");
+  server.send(state("queued"));
+  await message.fill("and a hole");
+  server.send({ ...state("failed", CANT_CHECK), refusal: { kind: "share_unknown", cli: "claude", share: 50 } } as ServerMessage);
+  await expect.element(page.getByRole("alert")).toHaveTextContent(`Not started: ${CANT_CHECK}`);
+  expect(page.getByRole("alert").element().textContent).not.toContain("still in the box");
+  await expect.element(message).toHaveValue("and a hole");
+  expect(tryAgain.query()).toBeNull();
+});
+
+test("Try again after 'can't check' is reached by keyboard and sends the message again", async () => {
+  await opened();
+  await send("make a plate");
+  server.send({ type: "error", message: CANT_CHECK, refusal: { kind: "share_unknown", cli: "claude", share: 50 } });
+  await expect.element(page.getByRole("alert")).toHaveTextContent(`Not started: ${CANT_CHECK} Your message is still in the box.`);
+  await expect.element(message).toHaveValue("make a plate");
+  message.element().focus();
+  await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+  await expect.element(tryAgain).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(server.receivedOf("job.start").map(({ message }) => message)).toEqual(["make a plate", "make a plate"]);
+  await expect.element(message).toHaveFocus();
+  // After a restart of the server a refusal has only its words.
+  server.send(state("queued"), state("failed", CANT_CHECK));
+  await expect.element(page.getByRole("alert")).toHaveTextContent(`Not started: ${CANT_CHECK} Your message is still in the box.`);
+  await tryAgain.click();
+  expect(server.receivedOf("job.start")).toHaveLength(3);
+});
+
+/** WCAG contrast of two colours as the browser gives them, such as "rgb(1, 2, 3)". */
+function contrast(a: string, b: string): number {
+  const [x, y] = [a, b].map((colour) => {
+    const [r, g, b] = colour.match(/[\d.]+/g)!.map((part) => {
+      const value = Number(part) / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+  });
+  return Math.max(x, y) / Math.min(x, y);
+}
+function backgroundOf(element: Element): string {
+  const colour = getComputedStyle(element).backgroundColor;
+  const isClear = colour === "transparent" || colour === "rgba(0, 0, 0, 0)";
+  return isClear && element.parentElement ? backgroundOf(element.parentElement) : colour;
+}
+
+test.for(["light", "dark"] as const)("at 911 x 480 in %s the hint and the refusal fit and can be read", async (theme) => {
+  await commands.setTheme(theme);
+  try {
+    await page.viewport(911, 480);
+    server.usage = shared(50);
+    await opened();
+    const isInside = (element: Element) => {
+      const { left, right, top, bottom } = element.getBoundingClientRect();
+      return left >= 0 && right <= 911 && top >= 0 && bottom <= 480;
+    };
+    const readable = (element: Element) =>
+      expect(contrast(getComputedStyle(element).color, backgroundOf(element)), element.textContent!).toBeGreaterThanOrEqual(4.5);
+    message.element().focus();
+    await vi.waitFor(() => expect(isShown(shareHint())).toBe(true));
+    readable(shareHint()!);
+    for (const element of [shareHint()!, message.element(), sendButton.element()]) expect(isInside(element)).toBe(true);
+
+    server.usage = shared(10);
+    await workspace.refreshUsage();
+    await send("make a plate");
+    server.send({ type: "error", message: CANT_CHECK, refusal: { kind: "share_unknown", cli: "claude", share: 50 } });
+    await expect.element(tryAgain).toBeVisible();
+    const alert = page.getByRole("alert").element();
+    readable(alert.querySelector("p")!);
+    for (const element of [alert, tryAgain.element(), message.element(), sendButton.element()]) {
+      expect(isInside(element), element.textContent!).toBe(true);
+    }
+    expect(document.querySelector(".assistant")!.scrollWidth).toBe(document.querySelector(".assistant")!.clientWidth);
+  } finally {
+    await commands.setTheme("light");
+  }
 });

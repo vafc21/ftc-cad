@@ -1,9 +1,10 @@
-import { type KeyboardEvent, useRef } from "react";
+import { type KeyboardEvent, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { FailureText } from "../lib/failure";
 import { type Job, type SessionState, isFinal } from "../state/session";
-import { type Workspace, type WorkspaceState, openSession, whyNotSend } from "../state/workspace";
+import { type Workspace, type WorkspaceState, openSession, shareHint, whyNotSend } from "../state/workspace";
 import { failureOf } from "../lib/failure";
+import { planLabel } from "../lib/usage";
 import { Chat } from "./Chat";
 import type { View } from "./Design";
 import { ModelPicker } from "./ModelPicker";
@@ -26,6 +27,10 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings, 
   const session = openSession(state);
   const failure = (job: Job) => failureOf(job, state.models, state.usage, Date.now());
   const { connection, isOpening, models, model, usage } = state;
+  const planOf = (job: Job) => {
+    const cli = models.find(({ id }) => id === job.model)?.cli;
+    return cli ? planLabel(usage, cli) : null;
+  };
   return (
     <aside className="assistant" aria-labelledby="assistant">
       <h2 id="assistant">Assistant</h2>
@@ -58,7 +63,9 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings, 
           <p className="quiet">The plate is only an example.</p>
         </>
       )}
-      {session && <Dock session={session} state={state} workspace={workspace} view={view} failure={failure} />}
+      {session && (
+        <Dock session={session} state={state} workspace={workspace} view={view} failure={failure} planOf={planOf} />
+      )}
       {session && <UsageLine usage={usage} model={models.find(({ id }) => id === model)} />}
     </aside>
   );
@@ -102,21 +109,29 @@ function Connection({ state, workspace, onOpenSettings }: Pick<Props, "state" | 
   );
 }
 
-type DockProps = { session: SessionState; view: View | null; failure: (job: Job) => FailureText } & Pick<
-  Props,
-  "state" | "workspace"
->;
+type DockProps = {
+  session: SessionState;
+  view: View | null;
+  failure: (job: Job) => FailureText;
+  planOf: (job: Job) => string | null;
+} & Pick<Props, "state" | "workspace">;
 
-function Dock({ session, state, workspace, view, failure }: DockProps) {
+function Dock({ session, state, workspace, view, failure, planOf }: DockProps) {
   const { draft, isSending, job, proposal } = session;
   const dock = useRef<HTMLDivElement>(null);
   const message = useRef<HTMLTextAreaElement>(null);
+  const [isInBox, setIsInBox] = useState(false);
   const isOn = state.connection === "on";
-  const blocked = whyNotSend(state);
+  const now = Date.now();
+  const blocked = whyNotSend(state, now);
   const isRunning = !!job && !isFinal(job.state);
   const hasText = draft.trim() !== "";
+  // FTC CAD's share is told before anything is typed, so that nobody types for nothing.
+  const isShare = blocked !== null && blocked === shareHint(state, now);
   // Only when somebody wants to send. Without a connection the reason is above the block.
-  const hint = hasText && !isSending && isOn ? blocked : null;
+  const hint = (hasText || isShare) && !isSending && isOn ? blocked : null;
+  // Screen readers get the share hint with the box; the screen shows it once the box has the focus.
+  const isHintShown = hint !== null && (hasText || isInBox);
 
   function sendWithEnter(event: KeyboardEvent) {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -146,6 +161,8 @@ function Dock({ session, state, workspace, view, failure }: DockProps) {
         onDecided={backToMessage}
         onToMessage={toMessage}
         failure={failure}
+        planOf={planOf}
+        canSend={blocked === null}
       />
       <textarea
         ref={message}
@@ -156,9 +173,14 @@ function Dock({ session, state, workspace, view, failure }: DockProps) {
         readOnly={isSending}
         onChange={(event) => workspace.type(event.target.value)}
         onKeyDown={sendWithEnter}
+        onFocus={() => {
+          setIsInBox(true);
+          if (isShare) void workspace.refreshUsage(); // the share may have been changed on the Jetson
+        }}
+        onBlur={() => setIsInBox(false)}
       />
       {hint && (
-        <p className="hint" id="send-hint">
+        <p className={isHintShown ? "hint" : "hint for-readers"} id="send-hint">
           {hint}
         </p>
       )}
