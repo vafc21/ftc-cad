@@ -6,6 +6,7 @@ import os
 import sqlite3
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import uvicorn
@@ -13,12 +14,14 @@ import uvicorn
 import ftccad_server.jobs as jobs_module
 from fake_cli import BAD_PLATE, LIMIT_TEXT, MODEL_TEXT, PLATE, fake_adapters
 from ftccad_server.hub import Hub
-from ftccad_server.jobs import Jobs, Refused, _short, _Visible
+from ftccad_server.jobs import Jobs, Refused, _short, _Visible, refusal_text
 from ftccad_server.launch import local_launcher
 from ftccad_server.protocol import (
-    JobProposal, JobStart, JobStateMsg, JobText, Report, ToolCall, ToolError, ToolResult,
+    JobProposal, JobStart, JobStateMsg, JobText, Refusal, Report, ToolCall, ToolError, ToolResult,
 )
+from ftccad_server.share import Share
 from ftccad_server.tools import ToolServer
+from ftccad_server.usage import Limit, read_claude
 
 ENDED = ("done", "failed", "stopped")
 
@@ -918,6 +921,276 @@ async def test_logs_hold_no_message_text_design_or_token(rig, caplog):
     for secret in ("secret wish", "I'll make", "build123d", "session limit",
                    *(p.env["CAD_JOB_TOKEN"] for p in rig.launches)):
         assert secret not in caplog.text
+
+
+# ---- FTC CAD's share ----
+
+MON = (datetime.now(UTC) + timedelta(days=3)).isoformat(timespec="seconds")   # the week starts again
+USED_50 = "FTC CAD has used its 50% of Claude this week."
+CANT_CHECK = "FTC CAD can't check its share of Claude right now. Try again in a few minutes."
+
+
+def week(used, model=None):
+    return Limit("week", model, used, MON)
+
+
+class Readings:
+    """A Usage whose readings are known: a check reads `plan` at once and hands it on. `fresh` waits
+    for `gate`, as a real check takes a while."""
+
+    def __init__(self):
+        self.on_answer = lambda *_: None
+        self.plan = {"claude": [week(20)], "codex": [week(5)]}
+        self.answering = True                         # False: every check fails
+        self.asking = {"claude": True, "codex": True}
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.fresh_asked = []
+
+    def can_ask(self, cli):
+        return self.asking[cli]
+
+    def check_soon(self, cli):
+        if self.answering and self.asking[cli]:
+            self.on_answer(cli, list(self.plan[cli]), datetime.now(UTC))
+
+    async def fresh(self, cli, timeout, since=None):
+        self.fresh_asked.append(cli)
+        if not self.asking[cli]:
+            return None
+        await asyncio.sleep(0)
+        await self.gate.wait()
+        if not self.answering:
+            return None
+        self.check_soon(cli)
+        return list(self.plan[cli])
+
+
+class SpiedShare(Share):
+    """The real Share; it notes which plans Jobs said a job started and ended on."""
+
+    def __init__(self, store, usage):
+        super().__init__(store, usage)
+        self.started, self.ended = [], []
+
+    def job_started(self, cli):
+        self.started.append(cli)
+        super().job_started(cli)
+
+    def job_ended(self, cli):
+        self.ended.append(cli)
+        super().job_ended(cli)
+
+    def paired(self, *clis):
+        """Each job that started ended once, and no other job did."""
+        return (self.started == list(clis) and sorted(self.ended) == sorted(clis)
+                and all(plan.running == 0 for plan in self._plans.values()))
+
+
+def make_jobs_with_share(rig, max_jobs=2):
+    return Jobs(rig.store, rig.hub, rig.tools, rig.adapters, rig.launches, max_jobs=max_jobs,
+                laptop_wait_s=1800, share=rig.share)
+
+
+@pytest.fixture
+async def srig(rig):
+    rig.readings = Readings()
+    rig.share = SpiedShare(rig.store, rig.readings)
+    rig.readings.on_answer = rig.share.answer
+    rig.make_jobs = make_jobs_with_share
+    yield rig
+    await rig.jobs.close()   # first: the ends of its jobs start the share's timers
+    await rig.share.close()
+
+
+def counted(rig, cli, limits):
+    """A job of the plan (none of the test's) ran, and a reading during it showed `limits`."""
+    Share.job_started(rig.share, cli)
+    rig.readings.plan[cli] = limits
+    rig.readings.check_soon(cli)
+    Share.job_ended(rig.share, cli)
+
+
+def test_the_refusal_texts():
+    labels = {"claude": "Claude", "codex": "GPT", "fable": "Fable"}
+    used = {"kind": "share_used", "cli": "claude", "share": 50, "used": 50, "resets_at": MON}
+    for window, text in [("week", USED_50), ("day", "FTC CAD has used its 50% of Claude today."),
+                         ("month", "FTC CAD has used its 50% of Claude this month."),
+                         ("session", "FTC CAD has used its 50% of Claude in these 5 hours."),
+                         ("other", "FTC CAD has used its 50% of Claude in one of its limits.")]:
+        assert refusal_text(Refusal(**used, window=window), labels) == text
+    assert refusal_text(Refusal(**used, window="week", model="fable"), labels) == (
+        "FTC CAD has used its 50% of Fable this week.")
+    assert refusal_text(Refusal(kind="share_used", cli="codex", share=0), labels) == (
+        "FTC CAD may not use GPT (share set to 0).")
+    assert refusal_text(Refusal(kind="share_unknown", cli="claude", share=50), labels) == CANT_CHECK
+
+
+async def test_a_fable_job_is_refused_by_fables_own_week(srig):
+    """The job's model id is the one the plan's limits name (usage.read_claude), as in models.json."""
+    srig.mode("answer_only")
+    claude_models = {model.id for model in srig.jobs.models if model.cli == "claude"}
+    [fable_line] = read_claude("Current week (Fable): 61% used", claude_models, datetime.now(UTC))
+    assert fable_line.model == "fable"
+    counted(srig, "claude", [week(30), week(61, model=fable_line.model)])
+    with pytest.raises(Refused) as refused:
+        await srig.start(model="fable")
+    assert str(refused.value) == "FTC CAD has used its 50% of Fable this week."
+    assert refused.value.refusal == Refusal(kind="share_used", cli="claude", share=50, window="week",
+                                            model="fable", used=61, resets_at=MON)
+    job = await srig.start(model="opus")   # Claude's week for all models is at 30
+    assert (await srig.desk.got.end(job)).state == "done"
+    assert srig.share.paired("claude")
+
+
+async def test_a_job_queued_while_the_share_fills_is_refused_when_its_turn_comes(srig, tmp_path):
+    srig.mode("gate", max_jobs=1)
+    first = await srig.start(str(tmp_path / "go"))
+    await srig.desk.got.state(first, "running")
+    second = await srig.start(project=srig.store.create_project("arm", "subsystem"))
+    await srig.desk.got.state(second, "queued")
+    srig.readings.plan["claude"] = [week(75)]        # read while the first job runs: 55 are FTC CAD's
+    srig.readings.check_soon("claude")
+    (tmp_path / "go").touch()
+    assert (await srig.desk.got.end(first)).state == "done"
+    end = await srig.desk.got.end(second)
+    assert (end.state, end.reason) == ("failed", USED_50)
+    assert end.refusal == Refusal(kind="share_used", cli="claude", share=50, window="week", used=55,
+                                  resets_at=MON)
+    assert srig.desk.got.states(second) == ["queued", "failed"]
+    assert [p.job_id for p in srig.launches] == [first]
+    assert srig.store.get_job(second)["reason"] == USED_50
+    assert srig.share.paired("claude")
+
+
+async def test_a_job_that_must_wait_for_a_reading_says_checking_first(srig):
+    srig.readings.gate.clear()
+    job = await srig.mode("answer_only").start()
+    await srig.desk.got.state(job, "checking")
+    assert srig.store.get_job(job)["state"] == "checking"
+    assert srig.launches == []
+    srig.readings.gate.set()
+    assert (await srig.desk.got.end(job)).state == "done"
+    assert srig.desk.got.states(job) == ["queued", "checking", "running", "done"]
+    again = await srig.start()   # the last reading is recent: no wait
+    assert (await srig.desk.got.end(again)).state == "done"
+    assert srig.desk.got.states(again) == ["queued", "running", "done"]
+    assert srig.readings.fresh_asked == ["claude"]
+
+
+async def test_with_the_reading_broken_a_new_job_is_refused_with_the_cant_check_text(srig):
+    srig.readings.answering = False
+    job = await srig.mode("answer_only").start()
+    end = await srig.desk.got.end(job)
+    assert (end.state, end.reason) == ("failed", CANT_CHECK)
+    assert end.refusal == Refusal(kind="share_unknown", cli="claude", share=50)
+    assert srig.desk.got.states(job) == ["queued", "checking", "failed"]
+    srig.readings.asking["claude"] = False   # it may not be asked at all: refused without a wait
+    job = await srig.start()
+    assert (await srig.desk.got.end(job)).reason == CANT_CHECK
+    assert srig.desk.got.states(job) == ["queued", "failed"]
+    assert srig.launches == [] and srig.share.paired()
+
+
+async def test_with_the_share_at_100_and_the_reading_broken_a_job_starts(srig):
+    srig.store.set_share("claude", 100)
+    srig.readings.answering = False
+    srig.readings.asking["claude"] = False
+    job = await srig.mode("answer_only").start()
+    assert (await srig.desk.got.end(job)).state == "done"
+    assert srig.desk.got.states(job) == ["queued", "running", "done"]
+    assert srig.readings.fresh_asked == []
+    assert srig.share.paired("claude")
+
+
+async def test_a_refused_job_never_counts_as_started(srig, tmp_path):
+    srig.mode("gate", max_jobs=1)
+    first = await srig.start(str(tmp_path / "go"))
+    await srig.desk.got.state(first, "running")
+    queued = await srig.start(project=srig.store.create_project("arm", "subsystem"))
+    srig.store.set_share("claude", 0)
+    with pytest.raises(Refused, match=r"^FTC CAD may not use Claude \(share set to 0\)\.$") as refused:
+        await srig.start(project=srig.store.create_project("lift", "subsystem"))
+    assert refused.value.refusal == Refusal(kind="share_used", cli="claude", share=0)
+    (tmp_path / "go").touch()
+    assert (await srig.desk.got.end(queued)).reason == "FTC CAD may not use Claude (share set to 0)."
+    assert srig.share.started == ["claude"]   # the first job only
+    assert srig.share.paired("claude")
+    assert srig.share._plans["claude"].running == 0
+
+
+async def test_a_job_that_started_ends_once_for_the_share_when_it_is_done_failed_or_stopped(srig):
+    for mode in ("answer_only", "limit"):
+        await srig.desk.got.end(await srig.mode(mode).start())
+    job = await srig.mode("hang").start()
+    await srig.desk.got.said(job, "Programs:")
+    await srig.jobs.stop(srig.desk.id, job)
+    assert (await srig.desk.got.end(job)).state == "stopped"
+    assert [m.state for m in srig.desk.got if isinstance(m, JobStateMsg) and m.state in ENDED] == [
+        "done", "failed", "stopped"]
+    assert srig.share.paired("claude", "claude", "claude")
+
+
+async def test_a_job_stopped_while_its_share_is_checked_never_counts_as_started(srig):
+    srig.readings.gate.clear()
+    job = await srig.mode("answer_only").start()
+    await srig.desk.got.state(job, "checking")
+    assert await srig.jobs.stop(srig.desk.id, job) is True
+    assert (await srig.desk.got.end(job)).state == "stopped"
+    assert srig.desk.got.states(job) == ["queued", "checking", "stopped"]
+    srig.readings.gate.set()
+    await asyncio.sleep(0.05)
+    assert srig.launches == [] and srig.share.paired()
+
+
+async def test_a_job_that_breaks_or_loses_its_laptop_ends_once_for_the_share(srig, monkeypatch):
+    def broken(*_):
+        raise sqlite3.OperationalError("secret detail")
+
+    srig.mode("hang")
+    monkeypatch.setattr(srig.adapters["claude"], "parse", broken)
+    assert (await srig.desk.got.end(await srig.start())).reason == "Something went wrong on the server."
+    monkeypatch.undo()
+    srig.hub._laptop_wait_s = 0.3
+
+    async def vanish(call):
+        await srig.desk.leave()
+
+    srig.desk.answer = vanish
+    srig.change_mode("plate")
+    job = await srig.start()
+    assert (await srig.hub.sent.end(job)).reason == "Laptop was offline for 30 minutes"
+    assert srig.share.paired("claude", "claude")
+
+
+async def test_a_job_that_the_server_stops_ends_once_for_the_share(srig):
+    srig.mode("hang", max_jobs=1)
+    first = await srig.start()
+    await srig.desk.got.said(first, "Programs:")
+    second = await srig.start(project=srig.store.create_project("arm", "subsystem"))
+    await srig.desk.got.state(second, "queued")
+    await srig.jobs.close()
+    for job in (first, second):
+        assert (await srig.desk.got.end(job)).reason == "The server was restarted."
+    assert srig.share.paired("claude")
+
+
+async def test_a_job_cut_off_when_the_server_stops_still_ends_once_for_the_share(srig, monkeypatch):
+    """Its task is cancelled: the laptop takes its messages too slowly."""
+    monkeypatch.setattr(jobs_module, "CLOSE_S", 0.5)
+    other = srig.new_laptop("other")
+
+    async def never(message):
+        await asyncio.Event().wait()
+
+    await srig.hub.connect(other.id, never)
+    await srig.mode("hang").start(laptop=other)
+    while not srig.share.started:
+        await asyncio.sleep(0.01)
+    began = time.monotonic()
+    await srig.jobs.close()
+    assert time.monotonic() - began < 3
+    assert srig.share.paired("claude")
 
 
 # ---- tidy text ----

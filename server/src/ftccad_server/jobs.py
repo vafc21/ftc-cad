@@ -14,11 +14,11 @@ import logging
 import re
 import sqlite3
 import uuid
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from importlib.resources import files
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
@@ -27,10 +27,14 @@ from .adapters import (
 )
 from .hub import Hub, LaptopGone
 from .launch import Launcher, Process, lines
-from .models import load_models
-from .protocol import JobProposal, JobStart, JobState, JobStateMsg, JobText, Report, ServerMessage
+from .models import Model, load_models
+from .protocol import JobProposal, JobStart, JobState, JobStateMsg, JobText, Refusal, Report, ServerMessage
 from .store import NotFound, Store
 from .tools import JobContext, ToolServer
+from .usage import LABELS
+
+if TYPE_CHECKING:
+    from .share import Share
 
 log = logging.getLogger(__name__)
 
@@ -49,10 +53,37 @@ LOST_CHAT = "The assistant lost its earlier chat for this project. Send your mes
 NO_REASON = "The assistant stopped without saying why."
 BROKEN = "Something went wrong on the server."
 PROGRAMS = {"claude": "Claude Code", "codex": "Codex"}
+WINDOWS = {"week": "this week", "day": "today", "month": "this month", "session": "in these 5 hours",
+           "other": "in one of its limits"}
 
 
 class Refused(Exception):
-    """The job was not started. The message is meant to be shown as it is."""
+    """The job was not started. The message is meant to be shown as it is. `refusal`: it was FTC CAD's
+    share, in a fixed form the app writes in its own words."""
+
+    def __init__(self, text: str, refusal: Refusal | None = None):
+        super().__init__(text)
+        self.refusal = refusal
+
+
+def refusal_text(refusal: Refusal, labels: Mapping[str, str]) -> str:
+    """The refusal in words, for the laptop and the store. `labels` names the plans and the models by
+    their ids, see `labels_of`."""
+    plan = labels.get(refusal.cli, refusal.cli)
+    if refusal.kind == "share_unknown":
+        return f"FTC CAD can't check its share of {plan} right now. Try again in a few minutes."
+    if refusal.window is None:
+        return f"FTC CAD may not use {plan} (share set to 0)."
+    name = plan if refusal.model is None else labels.get(refusal.model, refusal.model)
+    return f"FTC CAD has used its {refusal.share}% of {name} {WINDOWS[refusal.window]}."
+
+
+def labels_of(models: Iterable[Model]) -> dict[str, str]:
+    """The plans' labels, and each model's short name as the app writes it: "Claude Fable 5.2" is "Fable"."""
+    def short(label: str) -> str:
+        return next((word for word in reversed(label.split(" ")) if not re.search(r"\d", word)), label)
+
+    return {**LABELS, **{model.id: short(model.label) for model in models}}
 
 
 class _Stopped(Exception):
@@ -129,6 +160,7 @@ class _End:
     state: JobState
     reason: str | None = None
     proposal: JobProposal | None = None
+    refusal: Refusal | None = None
 
 
 @dataclass
@@ -140,6 +172,7 @@ class _Job:
     stopping: asyncio.Event = field(default_factory=asyncio.Event)   # its program must end now
     stopped: bool = False       # because the laptop asked for it: then it ends as `stopped`
     over: bool = False          # how it ends is decided; it only has to be saved and told
+    counted: bool = False       # FTC CAD's share was told it started, and is still to be told it ended
     unsaved_chat: Callable[[], None] | None = None   # the store call that remembers or forgets its chat
     visible: _Visible = field(default_factory=_Visible)
     outbox: asyncio.Queue[ServerMessage | None] = field(default_factory=asyncio.Queue)
@@ -152,12 +185,14 @@ class _Job:
 class Jobs:
     def __init__(self, store: Store, hub: Hub, tools: ToolServer, adapters: Mapping[str, Adapter],
                  launch: Launcher, *, max_jobs: int, laptop_wait_s: float,
-                 on_end: Callable[[str], None] = lambda cli: None):
+                 on_end: Callable[[str], None] = lambda cli: None, share: Share | None = None):
         self._store, self._hub, self._tools = store, hub, tools
         self._adapters, self._launch = adapters, launch
         self._max_jobs, self._laptop_wait_s = max_jobs, laptop_wait_s
         self._on_end = on_end   # gets the job's `cli` when it has ended; must not block
+        self._share = share     # FTC CAD's share of each plan; None: jobs are not held to one
         self.models = [model for model in load_models() if model.cli in adapters]
+        self._labels = labels_of(load_models())
         self._guide = files("ftccad_server").joinpath("design_guide.md").read_text("utf-8")
         self._jobs: dict[str, _Job] = {}         # queued and running, oldest first
         self._tasks: set[asyncio.Task] = set()   # one for each job, until its last message is sent
@@ -184,6 +219,10 @@ class Jobs:
             raise Refused("No such version.") from None
         if any(job.start.project_id == msg.project_id for job in self._jobs.values()):
             raise Refused(BUSY)
+        # What is known now, without a wait: a job at the share is not even queued. Model ids are the
+        # ones the plans' limits use (usage.read_claude).
+        if self._share is not None and (refusal := self._share.known_refusal(model.cli, model.id)) is not None:
+            raise Refused(refusal_text(refusal, self._labels), refusal)
 
         async def on_wait(waiting: bool) -> None:
             self._set_state(job, "waiting_laptop" if waiting else "running")
@@ -272,10 +311,10 @@ class Jobs:
 
     # ---- messages to the laptop ----
 
-    def _tell(self, job: _Job, state: JobState, reason: str | None = None) -> None:
+    def _tell(self, job: _Job, state: JobState, reason: str | None = None, refusal: Refusal | None = None) -> None:
         log.info("job %s: %s", job.id, state)
         job.outbox.put_nowait(JobStateMsg(
-            job_id=job.id, project_id=job.start.project_id, state=state, reason=reason))
+            job_id=job.id, project_id=job.start.project_id, state=state, reason=reason, refusal=refusal))
 
     def _set_state(self, job: _Job, state: JobState) -> None:
         try:
@@ -299,6 +338,7 @@ class Jobs:
         sending = asyncio.create_task(self._send(job))
         try:
             end = await self._work(job)
+            self._not_counted(job)   # its program is gone
             if job.stopped:   # also if the program had ended well, and was still being cleared away
                 end = _End("stopped")
             job.over = True
@@ -308,12 +348,13 @@ class Jobs:
             self._fill_places()
             if end.proposal is not None:
                 job.outbox.put_nowait(end.proposal)
-            self._tell(job, end.state, end.reason)
+            self._tell(job, end.state, end.reason, end.refusal)
             job.outbox.put_nowait(None)
             self._on_end(job.adapter.cli)
             await sending
         finally:
             sending.cancel()
+            self._not_counted(job)   # also when it was cut off, when the server stops
 
     async def _save(self, job: _Job, end: _End) -> None:
         """Each part on its own, so that one that can't be saved does not take the others with it."""
@@ -342,6 +383,8 @@ class Jobs:
     async def _work(self, job: _Job) -> _End:
         try:
             await self._unless_stopped(job, job.turn.wait())
+            if (refusal := await self._may_start(job)) is not None:
+                return _End("failed", refusal_text(refusal, self._labels), refusal=refusal)
             self._set_state(job, "running")
             said = await self._run_program(job)
             return await self._judge(job, said)
@@ -354,6 +397,35 @@ class Jobs:
         except Exception:
             log.exception("job %s broke", job.id)
             return _End("failed", BROKEN)
+
+    async def _may_start(self, job: _Job) -> Refusal | None:
+        """FTC CAD's share, now that the job has its turn: why it may not start, or None, and then it
+        counts as started. While a reading of its plan is waited for, the job is `checking`."""
+        if self._share is None:
+            return None
+        cli = job.adapter.cli
+        checking = asyncio.ensure_future(self._share.before_job(cli, job.start.model))
+        try:
+            await asyncio.sleep(0)   # it runs up to its first wait: without one it is done now
+        except BaseException:
+            checking.cancel()
+            raise
+        if not checking.done():
+            self._set_state(job, "checking")
+        refusal = await self._unless_stopped(job, checking)
+        if refusal is None:
+            job.counted = True   # first: job_started counts it even if saving that fails
+            try:
+                self._share.job_started(cli)
+            except sqlite3.Error:   # it counts; only a restart now would forget that it ran
+                log.warning("job %s: that it started could not be saved for FTC CAD's share", job.id)
+        return refusal
+
+    def _not_counted(self, job: _Job) -> None:
+        """Tells FTC CAD's share that a job it was told of has ended: once, however it ended."""
+        if job.counted:
+            job.counted = False
+            self._share.job_ended(job.adapter.cli)
 
     async def _unless_stopped[T](self, job: _Job, work: Coroutine[Any, Any, T]) -> T:
         """The result of `work`. Gives it up and raises _Stopped or LaptopGone as soon as the job

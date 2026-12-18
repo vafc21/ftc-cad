@@ -47,6 +47,17 @@ def test_every_message_type_has_a_fixture():
     assert covered == in_code, f"no fixture for {in_code - covered}"
 
 
+def test_the_share_fixtures_say_why_in_a_fixed_form():
+    assert parse_server(json.dumps(fixture("job.state.checking"))).state == "checking"
+    refused = parse_server(json.dumps(fixture("job.state.refused")))
+    assert refused.state == "failed"
+    assert refused.refusal == protocol.Refusal(kind="share_unknown", cli="claude", share=50)
+    assert parse_server(json.dumps(fixture("error.share"))).refusal == protocol.Refusal(
+        kind="share_used", cli="claude", share=50, window="week", model="fable", used=52,
+        resets_at="2026-12-21T14:00:00+00:00")
+    assert parse_server(json.dumps(fixture("error"))).refusal is None
+
+
 def test_job_start_fixture_has_the_awkward_characters():
     text = fixture("job.start")["message"]
     assert '"' in text and "\n" in text and "é" in text and "\U0001F916" in text
@@ -247,6 +258,11 @@ def test_a_normal_emoji_is_unchanged():
 
 # Fields that are not free text: ids, fixed words. Everything else must clean a lone surrogate.
 NOT_FREE_TEXT = {"type", "job_id", "call_id", "project_id", "tool", "state", "effort", "view"}
+REFUSAL_WORDS = {"kind", "cli", "window"}   # fixed words of a refusal; an error's own `kind` is free text
+
+
+def is_free_text(path):
+    return path[-1] not in NOT_FREE_TEXT and not (path[:-1] == ("refusal",) and path[-1] in REFUSAL_WORDS)
 
 
 def string_leaves(node, path=()):
@@ -295,9 +311,9 @@ def test_a_lone_surrogate_is_cleaned_in_every_free_text_field(name, data, path):
         message = parser_for(data)(json.dumps(broken))
     except (BadMessage, ValidationError):
         # only ids and fixed words may refuse it
-        assert path[-1] in NOT_FREE_TEXT, f"{'.'.join(map(str, path))} refuses a lone surrogate"
+        assert not is_free_text(path), f"{'.'.join(map(str, path))} refuses a lone surrogate"
         return
-    assert path[-1] not in NOT_FREE_TEXT
+    assert is_free_text(path)
     dumped = protocol.dump(message)
     dumped.encode("utf-8")
     assert json.loads(dumped) == with_value(data, path, old + "\ufffd")

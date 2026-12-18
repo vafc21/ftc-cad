@@ -9,7 +9,8 @@ import { type Check, flag, list, matches, maybe, number, object, oneOf, table, t
 
 export type Effort = "medium" | "high" | "max";
 export type View = "iso" | "front" | "top" | "right";
-export type JobState = "queued" | "running" | "waiting_laptop" | "done" | "failed" | "stopped";
+/** checking: the server reads the plan to know whether FTC CAD's share lets the job start. */
+export type JobState = "queued" | "checking" | "running" | "waiting_laptop" | "done" | "failed" | "stopped";
 
 export interface Picture {
   view: View;
@@ -117,7 +118,7 @@ const SERVER: Checks<ServerMessage> = {
     type: oneOf("job.state"),
     job_id: uuid,
     project_id: uuid,
-    state: oneOf("queued", "running", "waiting_laptop", "done", "failed", "stopped"),
+    state: oneOf("queued", "checking", "running", "waiting_laptop", "done", "failed", "stopped"),
     reason: maybe(text),
   }),
   "job.text": object<JobText>({ type: oneOf("job.text"), job_id: uuid, text, reset: maybe(flag) }),

@@ -54,7 +54,7 @@ Robot plan: space, mounting, motors per subsystem (1) -> YOU accept
 
 **Cost.** V3 took 16 runs for four subsystems at very high effort; (c) is no fewer, but Vlad starts each part and can stop anywhere. **Cheapest:** 2 per subsystem (plan, build), 6 per robot (plan, 4 builds, one look). It keeps every check, which covers the defects V3's reviewers caught, and loses only "is this what was meant, can it be built?". A Normal run took 3 to 30 minutes on the public board; its share of the weekly limit will show on the usage display.
 
-**Model rule.** Vlad picks model and speed once per job and sees its run limit. "Second look by" starts on the same model; only Vlad changes it. At a usage limit the job stops after its last step and asks.
+**Model rule.** Vlad picks model and speed once per job and sees its run limit. "Second look by" starts on the same model; only Vlad changes it. At a usage limit the job stops after its last step and asks. The same holds at FTC CAD's share.
 
 ## 3. What Vlad sees
 

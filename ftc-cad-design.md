@@ -35,7 +35,7 @@ A Windows CAD app for designing FTC robots and their subsystems (claw, arm, inta
 - **Laptops:** target is Windows 11, Intel or AMD chip, 16 GB RAM, built-in graphics, and Vlad is allowed to install software on them. [Call] The CAD engine has no package for Windows on ARM (Snapdragon).
 - **Logins:** Anthropic's published rules don't allow routing other people's requests through one person's Claude plan. They don't directly cover an app only its owner uses. OpenAI's terms forbid sharing an account and don't mention this setup; its Codex docs recommend API keys for automated jobs such as CI. So this stays single-user. If teammates join, they need their own logins or API keys.
 - **If Codex can't be used** (rules, or it can't be locked down), the app runs with Claude only. Paid API keys are never switched on without asking Vlad. [Call]
-- **Usage:** jobs count against Vlad's normal Claude and ChatGPT plan limits.
+- **Usage:** jobs count against Vlad's normal Claude and ChatGPT plan limits, and against FTC CAD's share of each limit (`sudo ftccad-server limit`, see the 2026-12-18 design).
 - **Vendor files:** no written CAD licence was found for goBILDA or REV. Download for own use, at least 10 seconds between requests per site, never republish. [Notes]
 
 ## 4. Approaches considered

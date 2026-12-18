@@ -31,6 +31,7 @@ from .models import load_models
 from .protocol import (
     BadMessage, ErrorMsg, JobDismiss, JobStart, JobStop, ServerMessage, Text, ToolResult, dump, parse_client,
 )
+from .share import Share, shown
 from .store import Busy, NotFound, Store, VersionConflict
 from .tools import MAX_SOURCE, ToolServer
 from .usage import Usage
@@ -112,14 +113,16 @@ def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
     store = Store(settings.db_path, STORE_WAIT_S)
     hub = Hub(settings.laptop_wait_s)
     tools = ToolServer(hub)
-    usage = Usage(adapters, load_models(), launch)
-    jobs = Jobs(store, hub, tools, adapters, launch,
-                max_jobs=settings.max_jobs, laptop_wait_s=settings.laptop_wait_s, on_end=usage.job_ended)
+    usage = Usage(adapters, load_models(), launch, on_answer=lambda *answer: share.answer(*answer))
+    share = Share(store, usage)   # called inside the running loop (admin.run_server), which its timers need
+    jobs = Jobs(store, hub, tools, adapters, launch, max_jobs=settings.max_jobs,
+                laptop_wait_s=settings.laptop_wait_s, on_end=usage.job_ended, share=share)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.hub, app.state.tools, app.state.jobs, app.state.usage = store, hub, tools, jobs, usage
+    app.state.share = share
     app.add_middleware(_Gate, store=store)
     _add_error_answers(app)
-    _add_routes(app, store, hub, jobs, usage)
+    _add_routes(app, store, hub, jobs, usage, share)
     return app
 
 
@@ -149,7 +152,7 @@ def _add_error_answers(app: FastAPI) -> None:
         return _error(500, BROKEN)   # uvicorn logs it
 
 
-def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage) -> None:
+def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, share: Share) -> None:
     def project_with(project_id: str, n: int | None = None) -> dict:
         version = store.get_version(project_id, n)
         project = next(p for p in store.list_projects() if p["id"] == project_id)
@@ -165,7 +168,7 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage) 
 
     @app.get("/usage")
     async def plan_usage():
-        return usage.answer()
+        return _with_shares(usage.answer(), share.plans())
 
     @app.get("/projects")
     async def projects():
@@ -232,9 +235,9 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage) 
             if event is not None:
                 error = await obey(laptop_id, event.get("text"))
                 if error is not None:
-                    await hub.send(laptop_id, ErrorMsg(message=error))
+                    await hub.send(laptop_id, error)
 
-    async def obey(laptop_id: str, text: str | None) -> str | None:
+    async def obey(laptop_id: str, text: str | None) -> ErrorMsg | None:
         """Does what a message asks. Returns what to tell the laptop if that did not work."""
         try:
             match parse_client(text) if text is not None else None:
@@ -242,21 +245,34 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage) 
                     await jobs.start(laptop_id, start)
                 case JobStop(job_id=job_id):
                     if not await jobs.stop(laptop_id, job_id):
-                        return "That job is not running."
+                        return ErrorMsg(message="That job is not running.")
                 case JobDismiss(job_id=job_id):
                     jobs.dismiss(laptop_id, job_id)
                 case ToolResult() as result:
                     hub.resolve(laptop_id, result)   # too late is normal, after a stop for example
                 case None:
-                    return "Bad message."   # bytes
-        except (BadMessage, Refused) as error:
-            return str(error)
+                    return ErrorMsg(message="Bad message.")   # bytes
+        except Refused as error:
+            return ErrorMsg(message=str(error), refusal=error.refusal)
+        except BadMessage as error:
+            return ErrorMsg(message=str(error))
         except Busy:
-            return BUSY
+            return ErrorMsg(message=BUSY)
         except Exception:
             log.exception("a message from laptop %s could not be handled", laptop_id)
-            return BROKEN
+            return ErrorMsg(message=BROKEN)
         return None
+
+
+def _with_shares(rows: list[dict], plans: dict[str, dict]) -> list[dict]:
+    """GET /usage: each plan's share, and FTC CAD's count of each limit in whole percent (0 without one)."""
+    for row in rows:
+        plan = plans[row["cli"]]
+        counts = {(count.window, count.model): count.used for count in plan["counts"]}
+        row["share"] = plan["share"]
+        for limit in row["limits"]:
+            limit["ftccad_used"] = shown(counts.get((limit["window"], limit["model"]), 0))
+    return rows
 
 
 def _was_removed(store: Store, laptop_id: str) -> bool:
@@ -324,5 +340,6 @@ async def serve(app: FastAPI, settings: Settings, stop: asyncio.Event) -> None:
         checking.cancel()
         # First: an AI program keeps a connection to the MCP port open.
         await asyncio.gather(app.state.jobs.close(), app.state.usage.close())
+        await app.state.share.close()   # after the jobs: their ends start its timers
         public.should_exit = mcp.should_exit = True
         await asyncio.gather(*running)

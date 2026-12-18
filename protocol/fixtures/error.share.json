@@ -1,0 +1,13 @@
+{
+  "type": "error",
+  "message": "FTC CAD has used its 50% of Fable this week.",
+  "refusal": {
+    "kind": "share_used",
+    "cli": "claude",
+    "share": 50,
+    "window": "week",
+    "model": "fable",
+    "used": 52,
+    "resets_at": "2026-12-21T14:00:00+00:00"
+  }
+}

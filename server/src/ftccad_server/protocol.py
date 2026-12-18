@@ -26,7 +26,8 @@ Vec3 = Annotated[list[FiniteFloat], Field(min_length=3, max_length=3)]
 
 Effort = Literal["medium", "high", "max"]
 View = Literal["iso", "front", "top", "right"]
-JobState = Literal["queued", "running", "waiting_laptop", "done", "failed", "stopped"]
+# checking: the job waits for a reading of its plan, to know whether FTC CAD's share lets it start
+JobState = Literal["queued", "checking", "running", "waiting_laptop", "done", "failed", "stopped"]
 ToolName = Literal["run_design", "take_pictures"]
 Window = Literal["session", "day", "week", "month", "other"]   # of a plan's usage limit
 
@@ -129,11 +130,13 @@ class ToolResult(_Model):
 # ---- server to app ----
 
 class JobStateMsg(_Model):
+    """refusal: the job ended `failed` without starting, at FTC CAD's share; `reason` says it in words."""
     type: Literal["job.state"] = "job.state"
     job_id: Uuid4
     project_id: Uuid4
     state: JobState
     reason: Text | None = None
+    refusal: Refusal | None = None
 
 
 class JobText(_Model):
@@ -163,8 +166,10 @@ class JobProposal(_Model):
 
 
 class ErrorMsg(_Model):
+    """refusal: a job was not started at FTC CAD's share; `message` says it in words."""
     type: Literal["error"] = "error"
     message: Text
+    refusal: Refusal | None = None
 
 
 ClientMessage = Annotated[JobStart | JobStop | JobDismiss | ToolResult, Field(discriminator="type")]

@@ -19,14 +19,17 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 import ftccad_server.app as app_module
 import ftccad_server.jobs as jobs_module
+import ftccad_server.share as share_module
 import ftccad_server.usage as usage_module
 from fake_cli import PLATE, fake_adapters
 from ftccad_server.app import create_app, serve
 from ftccad_server.config import ConfigError, Settings
 from ftccad_server.protocol import (
-    ErrorMsg, JobDismiss, JobProposal, JobStart, JobStateMsg, JobStop, JobText, ToolCall, dump, parse_server,
+    ErrorMsg, JobDismiss, JobProposal, JobStart, JobStateMsg, JobStop, JobText, Refusal, ToolCall, dump,
+    parse_server,
 )
 from ftccad_server.store import Busy, Store
+from ftccad_server.usage import Limit
 from test_jobs import Launches, Messages, good, locked, report_for, running
 
 SERVE_FAKE = str(Path(__file__).with_name("serve_fake.py"))
@@ -131,6 +134,9 @@ async def serving(tmp_path, host="127.0.0.1", before=None):
     settings = Settings(tmp_path / "data", host, free_port(host), free_port())
     adapters, launches = fake_adapters("plate", settings.mcp_port), Launches()
     app = create_app(settings, adapters, launches)
+    if before is None:   # no share of its own, as before shares: the tests that need one set it
+        for cli in ("claude", "codex"):
+            app.state.store.set_share(cli, 100)
     stop = asyncio.Event()
     task = asyncio.create_task(serve(app, settings, stop))
     await asyncio.sleep(0)   # its ports are open now; a request waits until they are served
@@ -182,6 +188,72 @@ async def test_every_route_refuses_missing_or_wrong_key(server):
         assert refused.value.response.status_code == 401
 
 
+# ---- FTC CAD's share ----
+
+NOW = datetime(2026, 12, 17, 20, 10, tzinfo=UTC)   # the recorded answers' reset times are from then on
+MON = "2026-12-21T14:00:00+00:00"
+
+
+def counted(server, cli, before, during):
+    """An idle reading `before`, then a job of the plan ran (none of the test's) and a reading showed `during`."""
+    share = server.app.state.share
+    share.answer(cli, before, NOW)
+    share.job_started(cli)
+    share.answer(cli, during, NOW)
+    share.job_ended(cli)
+
+
+async def test_usage_answer_has_the_share_and_ftccad_used(server, monkeypatch):
+    monkeypatch.setattr(usage_module, "_now", lambda: NOW)
+    monkeypatch.setattr(server.app.state.share, "_now", lambda: NOW)
+    server.store.set_share("claude", 50)
+    async with server.http() as http:
+        await usage_of(http, "claude", "codex")
+        resets = "2026-12-18T04:00:00+00:00"
+        counted(server, "claude", [], [Limit("week", None, 34, resets), Limit("week", "fable", 23.5, resets)])
+        rows = (await http.get("/usage")).json()
+        assert [(row["cli"], row["share"]) for row in rows] == [("claude", 50), ("codex", 100)]
+        assert [(limit["model"], limit["used_percent"], limit["ftccad_used"]) for limit in rows[0]["limits"]] == [
+            (None, 30, 4), ("fable", 16, 7)]   # the plan's own numbers, and FTC CAD's whole percents
+        assert [limit["ftccad_used"] for limit in rows[1]["limits"]] == [0]
+        counted(server, "claude", [], [Limit("week", None, 35, resets)])   # Fable's line is gone: no count
+        rows = (await http.get("/usage")).json()
+        assert [limit["ftccad_used"] for limit in rows[0]["limits"]] == [5, 0]
+
+
+async def test_a_job_at_the_share_is_refused_at_once_with_a_refusal(server, monkeypatch):
+    monkeypatch.setattr(server.app.state.share, "_now", lambda: NOW)
+    server.store.set_share("claude", 1)
+    counted(server, "claude", [Limit("week", None, 20, MON)], [Limit("week", None, 21, MON)])
+    async with server.ws() as desk:
+        await desk.send(server.ask())
+        error = await desk.got.until(lambda m: isinstance(m, ErrorMsg))
+        assert error == ErrorMsg(message="FTC CAD has used its 1% of Claude this week.", refusal=Refusal(
+            kind="share_used", cli="claude", share=1, window="week", model=None, used=1, resets_at=MON))
+        await desk.send(server.ask(model="gpt-6-luna"))   # GPT has its own share
+        job = await job_of(desk)
+        assert (await desk.got.end(job)).state == "done"
+    assert desk.got[0] == error   # the refused job was never queued
+    assert [p.job_id for p in server.launches if "app-server" not in p.argv] == [job]
+
+
+async def test_a_job_waiting_for_its_before_reading_does_not_hold_up_the_laptops_messages(server):
+    server.store.set_share("claude", 50)
+    server.adapters["claude"].usage_mode = "usage_hang"
+    began = time.monotonic()
+    async with server.ws() as desk:
+        await desk.send(server.ask())
+        waiting = (await desk.got.until(lambda m: getattr(m, "state", None) == "checking")).job_id
+        await desk.send(server.ask(model="gpt-6-luna", project=server.store.create_project("arm", "subsystem")))
+        other = (await desk.got.until(lambda m: getattr(m, "state", None) == "queued" and m.job_id != waiting)).job_id
+        assert (await desk.got.end(other)).state == "done"
+        assert len(desk.got.proposals(other)) == 1     # its tool.result was handled meanwhile
+        await desk.send(JobStop(job_id=waiting))
+        assert (await desk.got.end(waiting)).state == "stopped"
+        assert desk.got.states(waiting) == ["queued", "checking", "stopped"]
+    assert time.monotonic() - began < share_module.BEFORE_WAIT_S
+
+
 # ---- the HTTP routes ----
 
 async def test_health_models_and_no_docs(server):
@@ -220,15 +292,19 @@ async def test_usage_comes_from_memory_and_is_fetched_behind_it(server, monkeypa
     async with server.http() as http:
         assert server.launches == []
         assert (await http.get("/usage")).json() == [
-            {"cli": "claude", "label": "Claude", **unknown}, {"cli": "codex", "label": "GPT", **unknown}]
+            {"cli": "claude", "label": "Claude", "share": 100, **unknown},
+            {"cli": "codex", "label": "GPT", "share": 100, **unknown}]
         rows = await usage_of(http, "claude", "codex")
     assert [row.pop("age_s") in (0, 1, 2) for row in rows.values()] == [True, True]
     assert list(rows.values()) == [
-        {"cli": "claude", "label": "Claude", "checked_at": "2026-12-17T20:10:00+00:00", "limits": [
-            {"window": "week", "model": None, "used_percent": 30, "resets_at": "2026-12-18T04:00:00+00:00"},
-            {"window": "week", "model": "fable", "used_percent": 16, "resets_at": "2026-12-18T04:00:00+00:00"}]},
-        {"cli": "codex", "label": "GPT", "checked_at": "2026-12-17T20:10:00+00:00", "limits": [
-            {"window": "week", "model": None, "used_percent": 56, "resets_at": "2026-12-21T22:28:47+00:00"}]}]
+        {"cli": "claude", "label": "Claude", "checked_at": "2026-12-17T20:10:00+00:00", "share": 100, "limits": [
+            {"window": "week", "model": None, "used_percent": 30, "resets_at": "2026-12-18T04:00:00+00:00",
+             "ftccad_used": 0},
+            {"window": "week", "model": "fable", "used_percent": 16, "resets_at": "2026-12-18T04:00:00+00:00",
+             "ftccad_used": 0}]},
+        {"cli": "codex", "label": "GPT", "checked_at": "2026-12-17T20:10:00+00:00", "share": 100, "limits": [
+            {"window": "week", "model": None, "used_percent": 56, "resets_at": "2026-12-21T22:28:47+00:00",
+             "ftccad_used": 0}]}]
     assert len(server.launches) == 2
 
 
@@ -730,6 +806,8 @@ class Command:
         self.store = Store(self.settings.db_path)
         self.key = self.store.add_laptop("desk")
         self.project = self.store.create_project("claw", "subsystem")
+        for cli in ("claude", "codex"):   # as before shares
+            self.store.set_share(cli, 100)
 
     @contextlib.asynccontextmanager
     async def run(self, mode):
