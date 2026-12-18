@@ -1246,11 +1246,23 @@ async def test_no_helper_text_reaches_the_chat(rig):
     job = await rig.mode("helpers").start()
     assert (await rig.desk.got.end(job)).state == "done"
     assert rig.desk.got.text(job) == "I'll measure with helpers.\n\nThe holes are 40 mm apart."
-    assert not any(HELPER_SAYS in m.text or "zzz" in m.text for m in rig.desk.got if isinstance(m, JobText))
+    assert not any(HELPER_SAYS in m.text or "zzz" in m.text or "REPORT" in m.text
+                   for m in rig.desk.got if isinstance(m, JobText))
     saved = next(r["text"] for r in rig.store.unseen_results() if r["id"] == job)
     assert saved == "I'll measure with helpers.\n\nThe holes are 40 mm apart."
     said = [m.text for m in helper_messages(rig.desk.got, job) if m.number == 1]
-    assert said[0] == "" and said[-1] == HELPER_SAYS
+    # Its summary, tidied as chat text is: no blank start or end, at most one empty line in a row.
+    assert said[0] == "" and said[-2] == HELPER_SAYS
+    assert said[-1] == f"{HELPER_SAYS}\n\nHELPER ONE REPORT: 40 mm.\n\nDone."
+
+
+def test_a_helpers_text_is_tidied_and_bounded_like_chat_text():
+    from ftccad_server.jobs import _helper_text
+    assert _helper_text("", "\n  Found it.\n\n\n\nDone. \n") == "Found it.\n\nDone."
+    assert _helper_text("Found it.", "   ") == "Found it."
+    assert _helper_text("", "\ud83d half") == "\ud83d half"   # the message cleans it, as it cleans JobText
+    long = _helper_text("a" * 3000, "b" * 3000)
+    assert len(long) == 4000 and long == "…" + ("a" * 3000 + "\n\n" + "b" * 3000)[-3999:]
 
 
 async def test_helpers_are_numbered_and_end_as_done(rig):

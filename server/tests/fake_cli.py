@@ -396,15 +396,16 @@ class Helper:
                      message={"content": [{"type": "tool_result", "tool_use_id": use, "content": "..."}]})
         return blocks
 
-    def end(self) -> None:
+    def end(self, summary: str | None = "The helper is done.") -> None:
         if self.program.name == "claude":
             self.program.line(type="system", subtype="task_notification", tool_use_id=self.id, status="completed",
-                              summary="The helper is done.")
+                              **({} if summary is None else {"summary": summary}))
             self.program.line(type="user", parent_tool_use_id=None, message={"content": [
                 {"type": "tool_result", "tool_use_id": self.id, "content": "The helper is done."}]})
 
 
 HELPER_SAYS = "HELPER ONE: the holes are 40 mm apart."
+HELPER_SUMMARY = "\n\n  HELPER ONE REPORT: 40 mm.\n\n\n\n\nDone.  \n"   # tidied as chat text is
 
 
 def helpers(program: Program) -> None:
@@ -415,7 +416,7 @@ def helpers(program: Program) -> None:
     one.say(HELPER_SAYS)
     one.call("read_design")
     one.call("run_design")
-    one.end()
+    one.end(HELPER_SUMMARY)
     two = Helper(program, task="t" * 300)
     two.say("z" * 5000 + " END")
     two.call("read_design")

@@ -133,6 +133,17 @@ class _Visible:
         return shown
 
 
+def _helper_text(before: str, text: str) -> str:
+    """A helper's text with a new piece (a paragraph of its own), tidied as chat text is (see _Visible), and only
+    its last MAX_HELPER_TEXT characters."""
+    tidy = _Visible()
+    tidy.add(before)
+    tidy.add("\n\n")
+    tidy.add(text.strip())
+    whole = tidy.text
+    return whole if len(whole) <= MAX_HELPER_TEXT else "…" + whole[1 - MAX_HELPER_TEXT:]
+
+
 @dataclass
 class _Said:
     """What the AI program said about itself, apart from its text."""
@@ -346,7 +357,7 @@ class Jobs:
 
     def _helper(self, job: _Job, event: HelperStarted | HelperText | HelperTool | HelperEnded) -> None:
         """A helper's text goes into its own message, never into the job's text. Ids that are no helper's, and
-        news of a helper that has ended, are ignored."""
+        news of a helper that has ended other than its text, are ignored."""
         helper = job.helpers.get(event.id)
         if isinstance(event, HelperStarted):
             if helper is None and len(job.helpers) < MAX_SHOWN_HELPERS:
@@ -354,12 +365,16 @@ class Jobs:
                 job.helpers[event.id] = helper = _Helper(len(job.helpers) + 1, task)
                 self._tell_helper(job, helper)
             return
-        if helper is None or helper.done:
+        if helper is None:
+            return
+        if isinstance(event, HelperText):
+            helper.text = _helper_text(helper.text, event.text)
+            if helper.done:   # no later message would carry it
+                self._tell_helper(job, helper)
+            return
+        if helper.done:
             return
         match event:
-            case HelperText(text=text):
-                text = f"{helper.text}\n\n{text.strip()}" if helper.text else text.strip()
-                helper.text = text if len(text) <= MAX_HELPER_TEXT else "…" + text[1 - MAX_HELPER_TEXT:]
             case HelperTool(tool=tool):
                 helper.tools = [*helper.tools, tool][-MAX_HELPER_TOOLS:]
                 self._tell_helper(job, helper)

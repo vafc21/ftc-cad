@@ -576,8 +576,11 @@ def test_claude_helper_lines_become_helper_events_and_no_text():
         assert [(e.id, e.tool) for e in helpers if isinstance(e, HelperTool)] == [
             (HELPER_ID, "read_design"), (HELPER_ID, "take_pictures")]
         assert {e.id for e in helpers if isinstance(e, HelperEnded)} == {HELPER_ID}
-        # In what was recorded the helper's own words show only in its hand-back, which is no line of its own.
-        assert [e for e in helpers if isinstance(e, HelperText)] == []
+        # In what was recorded the helper's own words show only in its summary, on the task_notification line.
+        summary = next(json.loads(line)["summary"] for line in (FIX / name).read_text().splitlines()
+                       if json.loads(line).get("subtype") == "task_notification")
+        assert [e for e in helpers if isinstance(e, HelperText)] == [HelperText(HELPER_ID, summary)]
+        assert helpers.index(HelperText(HELPER_ID, summary)) < helpers.index(HelperEnded(HELPER_ID))
         chat = joined(events)
         words = helper_words(name)
         assert words and not any(word in chat for word in words)
@@ -628,8 +631,11 @@ def test_a_helper_starts_with_its_task_and_ends_with_its_result():
     assert c.parse(jl({**started, "prompt": None})) == [HelperStarted("toolu_a", "Measure")]
     assert c.parse(jl({**started, "prompt": 5, "description": None})) == [HelperStarted("toolu_a", "")]
     assert c.parse(jl({**started, "tool_use_id": 7})) == []
-    assert c.parse(jl({"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_a",
-                       "status": "completed", "summary": "secret"})) == [HelperEnded("toolu_a")]
+    notification = {"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_a", "status": "completed"}
+    assert c.parse(jl({**notification, "summary": "Found 40 mm."})) == [
+        HelperText("toolu_a", "Found 40 mm."), HelperEnded("toolu_a")]
+    for missing in ({}, {"summary": None}, {"summary": "  \n"}, {"summary": ["x"]}):
+        assert c.parse(jl({**notification, **missing})) == [HelperEnded("toolu_a")]
     # Any tool result of the run's own: the job ignores ids that are no helper's.
     assert c.parse(jl({"type": "user", "parent_tool_use_id": None, "message": {"content": [
         {"type": "tool_result", "tool_use_id": "toolu_a", "content": "secret"},

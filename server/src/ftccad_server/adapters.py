@@ -355,7 +355,11 @@ class ClaudeAdapter:
                             "")
                 return [HelperStarted(call, task.strip())]
             if subtype == "task_notification" and isinstance(call, str):
-                return [HelperEnded(call)]   # its summary is not read: the hand-back is for the run
+                # Its summary is the helper's own report, in its own words (the framed hand-back in the tool
+                # result is for the run, and is not read).
+                summary = obj.get("summary")
+                text = [HelperText(call, summary)] if isinstance(summary, str) and summary.strip() else []
+                return [*text, HelperEnded(call)]
         elif kind == "user":
             # The run's own tool results; a helper's ends with the result of its helper tool call.
             return [HelperEnded(block["tool_use_id"]) for block in _blocks(obj)

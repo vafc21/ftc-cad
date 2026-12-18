@@ -696,8 +696,7 @@ async def _serving(env: Mapping[str, str], laptop: _CheckLaptop, name: str, work
         sock = _open("127.0.0.1", port)
     except ConfigError as error:
         return [_fail(name, f"{error} Stop the server first: sudo systemctl stop ftccad-server")]
-    # Side by side: this laptop runs no design, so calls can't mix, and --trial reads free memory while every
-    # helper of both runs waits on run_design at the laptop (`most_held`), which one call at a time never shows.
+    # One call at a time is off here: this laptop runs no design, and --trial must see all helpers' calls at once.
     tools = ToolServer(laptop, in_turn=False)
     server = _Listener(uvicorn.Config(tools.asgi_app(), lifespan="on", log_config=None, access_log=False))
     serving = asyncio.create_task(server.serve([sock]))
