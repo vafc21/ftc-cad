@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import traceback
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from .adapters import Adapter, ClaudeAdapter, CodexAdapter
 from .config import DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env
@@ -20,6 +20,7 @@ from .launch import Launcher, sudo_launcher
 from .protocol import clean_text
 from .share import ShareBook, _starts_again, shown
 from .store import CLIS, LayoutNotKnown, NameInUse, Store, backup_database
+from .words import moment, row_name, window_words
 
 
 class LogFormat(logging.Formatter):
@@ -60,8 +61,7 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
 PLAN_NAMES = {"claude": "Claude", "codex": "GPT"}
 _PLAN_WORDS = {"claude": "claude", "gpt": "codex", "codex": "codex"}
 _WINDOW_ORDER = {"week": 0, "month": 1, "day": 2, "session": 3, "other": 4}
-_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_NAME_WIDTH = 25   # of a row's name, as in spec 3.4; a longer name gets one space more
 _NOT_A_SHARE = "The share is a whole number from 0 to 100. Nothing was changed."
 
 
@@ -76,19 +76,6 @@ def server_running(port: int = 8788) -> bool:
             return True
     except OSError:
         return False
-
-
-def moment(at: datetime, now: datetime) -> str:
-    """In now's time zone, as the app writes it: "15:10", "Mon 9:00", "Mon 28 Dec 9:00" or "1 Jan"."""
-    then = at.astimezone(now.tzinfo)
-    clock = f"{then.hour}:{then.minute:02d}"
-    if then.date() == now.date():
-        return clock
-    date = f"{then.day} {_MONTHS[then.month - 1]}"
-    if abs(at - now) >= timedelta(days=7):
-        return date
-    # "Mon 9:00" on a Monday would read as this morning.
-    return f"{_WEEKDAYS[then.weekday()]}{' ' + date if then.weekday() == now.weekday() else ''} {clock}"
 
 
 def ago(seconds: float) -> str:
@@ -111,10 +98,7 @@ def _short_names() -> dict[str, str]:
 
 
 def _window_name(window: str, model: str | None, resets_at: datetime | None, now: datetime, names: dict) -> str:
-    base = {"week": "this week", "month": "this month", "day": "today", "other": "other limit"}.get(window)
-    if base is None:
-        base = "5 hours" + (f", until {moment(resets_at, now)}" if resets_at else "")
-    return base + (f", {names.get(model, model)}" if model else "")
+    return row_name(window, names.get(model, model) if model else None, moment(resets_at, now) if resets_at else None)
 
 
 def _books(store: Store) -> dict[str, ShareBook | None | Exception]:
@@ -144,24 +128,27 @@ def limit_table(store: Store, now: datetime, running: bool) -> str:
     elif readings:
         lines.append(f"Checked {ago(max(0.0, (now - max(readings)).total_seconds()))}.")
     lines.append("")
+    rows: list[tuple[str, str] | str] = []   # (name, what follows it), or a line as it is
     for cli in CLIS:
         share, book, label = store.get_share(cli), books[cli], PLAN_NAMES[cli]
-        lines.append(f"{label:<10}share {share}%")
+        rows.append(f"{label:<10}share {share}%")
         if share == 0:
-            lines.append(f"  FTC CAD may not use {label} (share set to 0).")
+            rows.append(f"  FTC CAD may not use {label} (share set to 0).")
         elif isinstance(book, Exception):
-            lines.append("  FTC CAD's use can't be shown yet: its saved counts could not be read. "
-                         "The server starts a new count.")
+            rows.append("  FTC CAD's use can't be shown yet: its saved counts could not be read. "
+                        "The server starts a new count.")
         elif book is None or not (counts := book.current(now)):
-            lines.append("  Not read yet.")
+            rows.append("  Not read yet.")
         else:
             for count in sorted(counts, key=lambda c: (_WINDOW_ORDER[c.window], c.model is not None, c.model or "")):
                 resets = datetime.fromisoformat(count.resets_at) if count.resets_at else None
                 name = _window_name(count.window, count.model, resets, now, names)
-                row = f"  {name:<25}FTC CAD used {shown(count.used):>2} of {share}"
+                row = f"FTC CAD used {shown(count.used):>2} of {share}"
                 if count.window in ("week", "month") and resets is not None and resets > now:
                     row += f"   starts again {moment(resets, now)}"
-                lines.append(row)
+                rows.append((name, row))
+    width = max([_NAME_WIDTH, *(len(row[0]) + 1 for row in rows if isinstance(row, tuple))])
+    lines += [row if isinstance(row, str) else f"  {row[0]:<{width}}{row[1]}" for row in rows]
     lines += ["", "Change it:   sudo ftccad-server limit 50           (both plans)",
               "             sudo ftccad-server limit claude 60    (one plan)"]
     return "\n".join(lines) + "\n"
@@ -175,19 +162,20 @@ def _over(store: Store, cli: str, percent: int, now: datetime) -> str | None:
     used_up = [count for count in book.current(now) if count.used >= percent]
     if not used_up:
         return None
-    # the one that starts again last, as a refused job names; of equals, the plan's own
-    count = max(used_up, key=lambda c: (_starts_again(c), c.model is None))
+    # A window for all models stops every job of the plan, one of a model only that model's jobs
+    # (share.refusal), so the plan's own goes first. Of those, the one that starts again last, as a
+    # refused job names.
+    for_all = [count for count in used_up if count.model is None]
+    count = max(for_all or used_up, key=_starts_again)
     label, names = PLAN_NAMES[cli], _short_names()
     resets = datetime.fromisoformat(count.resets_at) if count.resets_at else None
-    of = f" of {names.get(count.model, count.model)}" if count.model else ""
-    if count.window == "session":
-        when = "in the 5 hours" + (f" until {moment(resets, now)}" if resets else "")
-    else:
-        when = {"week": "this week", "month": "this month", "day": "today", "other": "in another limit"}[count.window]
+    model = names.get(count.model, count.model) if count.model else None
+    of = f" of {model}" if model else ""
+    when = window_words(count.window, moment(resets, now) if resets else None)
     amount = shown(count.used)
     compare = f"all of its {percent}" if amount == percent else f"more than {percent}"
     until = moment(resets, now) if resets else "the share is raised"
-    return f"{label} has already used {amount}{of} {when}, {compare}: no {label} job starts until {until}."
+    return f"{label} has already used {amount}{of} {when}, {compare}: no {model or label} job starts until {until}."
 
 
 def _limit(store: Store, words: list[str]) -> int:

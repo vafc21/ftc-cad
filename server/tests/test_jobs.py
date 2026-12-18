@@ -1016,9 +1016,12 @@ def test_the_refusal_texts():
     used = {"kind": "share_used", "cli": "claude", "share": 50, "used": 50, "resets_at": MON}
     for window, text in [("week", USED_50), ("day", "FTC CAD has used its 50% of Claude today."),
                          ("month", "FTC CAD has used its 50% of Claude this month."),
-                         ("session", "FTC CAD has used its 50% of Claude in these 5 hours."),
                          ("other", "FTC CAD has used its 50% of Claude in one of its limits.")]:
         assert refusal_text(Refusal(**used, window=window), labels) == text
+    # The 5 hours always name their end (spec 3.4), in the server's time; see also test_words.py.
+    now = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+    session = Refusal(**{**used, "resets_at": "2026-12-18T15:10:00+00:00"}, window="session")
+    assert refusal_text(session, labels, now) == "FTC CAD has used its 50% of Claude in the 5 hours until 15:10."
     assert refusal_text(Refusal(**used, window="week", model="fable"), labels) == (
         "FTC CAD has used its 50% of Fable this week.")
     assert refusal_text(Refusal(kind="share_used", cli="codex", share=0), labels) == (

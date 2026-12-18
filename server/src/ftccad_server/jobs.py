@@ -16,6 +16,7 @@ import sqlite3
 import uuid
 from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import partial
 from importlib.resources import files
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,7 @@ from .protocol import (
 from .store import NotFound, Store
 from .tools import JobContext, ToolServer
 from .usage import LABELS
+from .words import moment, used_up
 
 if TYPE_CHECKING:
     from .share import Share
@@ -58,8 +60,6 @@ LOST_CHAT = "The assistant lost its earlier chat for this project. Send your mes
 NO_REASON = "The assistant stopped without saying why."
 BROKEN = "Something went wrong on the server."
 PROGRAMS = {"claude": "Claude Code", "codex": "Codex"}
-WINDOWS = {"week": "this week", "day": "today", "month": "this month", "session": "in these 5 hours",
-           "other": "in one of its limits"}
 
 
 class Refused(Exception):
@@ -71,16 +71,22 @@ class Refused(Exception):
         self.refusal = refusal
 
 
-def refusal_text(refusal: Refusal, labels: Mapping[str, str]) -> str:
+def refusal_text(refusal: Refusal, labels: Mapping[str, str], now: datetime | None = None) -> str:
     """The refusal in words, for the laptop and the store. `labels` names the plans and the models by
-    their ids, see `labels_of`."""
+    their ids, see `labels_of`. The end of the 5 hours is in the server's time zone, that of `now`; the
+    app writes the fixed form in its own."""
     plan = labels.get(refusal.cli, refusal.cli)
     if refusal.kind == "share_unknown":
         return f"FTC CAD can't check its share of {plan} right now. Try again in a few minutes."
     if refusal.window is None:
         return f"FTC CAD may not use {plan} (share set to 0)."
     name = plan if refusal.model is None else labels.get(refusal.model, refusal.model)
-    return f"FTC CAD has used its {refusal.share}% of {name} {WINDOWS[refusal.window]}."
+    now = now or datetime.now().astimezone()
+    try:
+        end = moment(datetime.fromisoformat(refusal.resets_at), now) if refusal.resets_at else None
+    except (TypeError, ValueError):   # the share writes it; this is only a guard
+        end = None
+    return used_up(refusal.share, name, refusal.window, end)
 
 
 def labels_of(models: Iterable[Model]) -> dict[str, str]:

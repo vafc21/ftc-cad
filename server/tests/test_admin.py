@@ -356,6 +356,37 @@ def test_a_count_equal_to_the_share_and_a_session(env, capsys):
                         "no Claude job starts until 15:10.\n")
 
 
+def test_a_models_own_window_stops_only_that_models_jobs(env, capsys):
+    """As share.refusal: Fable's week stops Fable jobs; Opus and Sonnet still start."""
+    fill(db(env), "claude", {("week", None, MON): 20, ("week", "fable", MON): 40})
+    _, out, _ = run(["limit", "claude", "25"], env, capsys)
+    assert out.endswith("Claude has already used 40 of Fable this week, more than 25: "
+                        "no Fable job starts until Mon 9:00.\n")
+
+
+def test_a_used_up_window_for_all_models_is_named_before_a_models_own(env, capsys):
+    fill(db(env), "claude", {("session", None, SESSION): 30, ("week", "fable", MON): 40})
+    _, out, _ = run(["limit", "claude", "25"], env, capsys)
+    assert out.endswith("Claude has already used 30 in the 5 hours until 15:10, more than 25: "
+                        "no Claude job starts until 15:10.\n")
+
+
+def test_a_long_row_name_does_not_run_into_the_count(env, capsys):
+    fill(db(env), "claude", {("week", None, MON): 31, ("session", "fable", SESSION): 4})
+    _, out, _ = run(["limit"], env, capsys)
+    assert "  this week                   FTC CAD used 31 of 50   starts again Mon 9:00\n" in out
+    assert "  5 hours, until 15:10, Fable FTC CAD used  4 of 50\n" in out
+
+
+def test_a_window_without_a_name_is_one_of_its_limits(env, capsys):
+    fill(db(env), "claude", {("other", None, None): 30})
+    _, out, _ = run(["limit"], env, capsys)
+    assert "  one of its limits        FTC CAD used 30 of 50\n" in out
+    _, out, _ = run(["limit", "claude", "25"], env, capsys)
+    assert out.endswith("Claude has already used 30 in one of its limits, more than 25: "
+                        "no Claude job starts until the share is raised.\n")
+
+
 def test_a_window_without_a_reset_time_has_no_starts_again(env, capsys):
     store = db(env)
     fill(store, "claude", {("day", None, None): 12})

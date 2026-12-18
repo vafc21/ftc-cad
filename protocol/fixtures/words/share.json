@@ -1,0 +1,19 @@
+{
+  "about": "The words for a window of a plan at FTC CAD's share. The server (words.py) and the app (usage.ts) both test against this file, so that a refusal, `ftccad-server limit` and the app name a window the same way. `end` is the window's end as each side writes it in its own time zone; only the 5 hours name it.",
+  "windows": [
+    { "window": "week", "end": "Mon 9:00", "words": "this week" },
+    { "window": "month", "end": "1 Jan", "words": "this month" },
+    { "window": "day", "end": "9:00", "words": "today" },
+    { "window": "session", "end": "15:10", "words": "in the 5 hours until 15:10" },
+    { "window": "session", "end": null, "words": "in the 5 hours" },
+    { "window": "other", "end": "15:10", "words": "in one of its limits" },
+    { "window": "other", "end": null, "words": "in one of its limits" }
+  ],
+  "used_up": [
+    { "share": 50, "name": "Claude", "window": "week", "end": "Mon 9:00", "text": "FTC CAD has used its 50% of Claude this week." },
+    { "share": 50, "name": "Fable", "window": "week", "end": "Mon 9:00", "text": "FTC CAD has used its 50% of Fable this week." },
+    { "share": 50, "name": "Claude", "window": "session", "end": "15:10", "text": "FTC CAD has used its 50% of Claude in the 5 hours until 15:10." },
+    { "share": 60, "name": "GPT", "window": "session", "end": null, "text": "FTC CAD has used its 60% of GPT in the 5 hours." },
+    { "share": 50, "name": "Claude", "window": "other", "end": null, "text": "FTC CAD has used its 50% of Claude in one of its limits." }
+  ]
+}
