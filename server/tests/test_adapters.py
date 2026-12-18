@@ -539,3 +539,109 @@ def test_the_claude_fixtures_hold_no_real_ids():
 def test_the_recorded_codex_helper_runs_show_the_helper_and_its_tools():
     for name in ("codex-helpers.jsonl", "codex-helper-other-model.jsonl"):
         assert (FIX / name).read_text().strip()
+
+
+# ---- helpers' lines: to the app, never into the chat (Task 11) ----
+
+from ftccad_server.adapters import HelperEnded, HelperStarted, HelperText, HelperTool  # noqa: E402
+
+HELPER_EVENTS = (HelperStarted, HelperText, HelperTool, HelperEnded)
+HELPER_ID = "toolu_000000000000000000000001"
+
+
+def helper_words(name):
+    """Every text in the helper's own lines, and its hand-back, which only the main run reads."""
+    def texts(value):
+        if isinstance(value, dict):
+            return [t for k, v in value.items() for t in ([v] if k == "text" and isinstance(v, str) else texts(v))]
+        return [t for v in value for t in texts(v)] if isinstance(value, list) else []
+
+    words = []
+    for line in (FIX / name).read_text().splitlines():
+        obj = json.loads(line)
+        if obj.get("parent_tool_use_id"):
+            words += texts(obj)
+        elif obj.get("subtype") == "task_notification":
+            words.append(obj["summary"])
+    return [word.strip() for word in words if len(word.strip()) >= 12]
+
+
+def test_claude_helper_lines_become_helper_events_and_no_text():
+    for name in ("claude-helpers.jsonl", "claude-helper-other-model.jsonl"):
+        events = run(ClaudeAdapter(), name)
+        helpers = [e for e in events if isinstance(e, HELPER_EVENTS)]
+        started = [e for e in helpers if isinstance(e, HelperStarted)]
+        assert [e.id for e in started] == [HELPER_ID]
+        assert started[0].task.startswith("This is a connectivity test of the FTC CAD server")
+        assert [(e.id, e.tool) for e in helpers if isinstance(e, HelperTool)] == [
+            (HELPER_ID, "read_design"), (HELPER_ID, "take_pictures")]
+        assert {e.id for e in helpers if isinstance(e, HelperEnded)} == {HELPER_ID}
+        # In what was recorded the helper's own words show only in its hand-back, which is no line of its own.
+        assert [e for e in helpers if isinstance(e, HelperText)] == []
+        chat = joined(events)
+        words = helper_words(name)
+        assert words and not any(word in chat for word in words)
+
+
+def test_claude_main_text_is_unchanged_with_helpers():
+    for name in ("claude-helpers.jsonl", "claude-helper-other-model.jsonl"):
+        lines = [json.loads(line) for line in (FIX / name).read_text().splitlines()]
+        answer = lines[-1]["result"]
+        events = run(ClaudeAdapter(), name)
+        assert joined(events) == answer.strip()
+        assert events[-1] == Finished(answer)
+
+
+def test_every_line_of_a_helper_is_kept_out_of_the_chat():
+    """Text, a block's end and a tool of a line with a parent: never Text, and only our tools by short name."""
+    parent = {"parent_tool_use_id": HELPER_ID}
+    c = ClaudeAdapter()
+    assert c.parse(jl({"type": "stream_event", **parent, "event": {
+        "type": "content_block_delta", "delta": {"type": "text_delta", "text": "secret"}}})) == []
+    assert c.parse(jl({"type": "stream_event", **parent, "event": {"type": "content_block_stop"}})) == []
+    assert c.parse(jl({"type": "assistant", **parent, "message": {"content": [
+        {"type": "text", "text": "I measured 40 mm."},
+        {"type": "text", "text": "  "},
+        {"type": "tool_use", "id": "toolu_x", "name": "mcp__cad__run_design", "input": {}},
+        {"type": "tool_use", "id": "toolu_y", "name": "Bash", "input": {"command": "id"}},
+        {"type": "tool_use", "id": "toolu_z", "name": "mcp__cad__rm_rf", "input": {}},
+        {"type": "tool_use", "id": "toolu_w", "name": "mcp__other__run_design", "input": {}},
+        {"type": "tool_use", "id": "toolu_v", "name": ["mcp__cad__run_design"], "input": {}},
+    ]}})) == [HelperText(HELPER_ID, "I measured 40 mm."), HelperTool(HELPER_ID, "run_design")]
+    assert c.parse(jl({"type": "user", **parent, "message": {"content": [
+        {"type": "text", "text": "the task, again"}]}})) == []
+    # A parent that is not text is still a helper's line: nothing of it shows.
+    for odd in (5, {"id": "x"}, ["x"], True):
+        for line in ({"type": "stream_event", "parent_tool_use_id": odd, "event": {
+                "type": "content_block_delta", "delta": {"type": "text_delta", "text": "secret"}}},
+                     {"type": "assistant", "parent_tool_use_id": odd, "message": {"content": [
+                         {"type": "text", "text": "secret"}]}},
+                     {"type": "result", "parent_tool_use_id": odd, "is_error": False, "result": "secret"}):
+            assert c.parse(jl(line)) == []
+
+
+def test_a_helper_starts_with_its_task_and_ends_with_its_result():
+    c = ClaudeAdapter()
+    started = {"type": "system", "subtype": "task_started", "tool_use_id": "toolu_a", "description": "Measure",
+               "prompt": "Measure the motor holes."}
+    assert c.parse(jl(started)) == [HelperStarted("toolu_a", "Measure the motor holes.")]
+    assert c.parse(jl({**started, "prompt": None})) == [HelperStarted("toolu_a", "Measure")]
+    assert c.parse(jl({**started, "prompt": 5, "description": None})) == [HelperStarted("toolu_a", "")]
+    assert c.parse(jl({**started, "tool_use_id": 7})) == []
+    assert c.parse(jl({"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_a",
+                       "status": "completed", "summary": "secret"})) == [HelperEnded("toolu_a")]
+    # Any tool result of the run's own: the job ignores ids that are no helper's.
+    assert c.parse(jl({"type": "user", "parent_tool_use_id": None, "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "toolu_a", "content": "secret"},
+        {"type": "tool_result", "tool_use_id": 9, "content": "x"},
+        {"type": "text", "text": "x"}]}})) == [HelperEnded("toolu_a")]
+    # The helper tool's call itself starts nothing: a call that is refused never runs.
+    assert c.parse(jl({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+        {"type": "tool_use", "id": "toolu_b", "name": "Agent", "input": {"prompt": "x"}}]}})) == []
+
+
+def test_codex_helper_events_from_the_recorded_run():
+    """No Codex run with helpers is recorded yet (Task 1), so no Codex line is taken for a helper's."""
+    for name in ("codex-ok.jsonl", "codex-bad-model.jsonl", "codex-reconnecting.jsonl"):
+        assert not [e for e in run(CodexAdapter(), name) if isinstance(e, HELPER_EVENTS)]
+    assert not (FIX / "codex-helpers.jsonl").exists()

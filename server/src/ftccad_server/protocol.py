@@ -147,6 +147,23 @@ class JobText(_Model):
     reset: bool = False
 
 
+MAX_HELPER_TASK = 200     # characters of a helper's task
+MAX_HELPER_TEXT = 4000    # characters of a helper's text: its last ones
+MAX_HELPER_TOOLS = 100    # tool lines of a helper: its last ones
+
+
+class JobHelper(_Model):
+    """A helper the AI started inside a job, as it is now: the whole of it each time, so a newer message with the
+    same number replaces the older one. `tools`: our tools it called, in order, by their short names."""
+    type: Literal["job.helper"] = "job.helper"
+    job_id: Uuid4
+    number: int = Field(ge=1)
+    task: Annotated[Text, Field(max_length=MAX_HELPER_TASK)]
+    state: Literal["working", "done"]
+    tools: Annotated[list[Annotated[Text, Field(max_length=40)]], Field(max_length=MAX_HELPER_TOOLS)]
+    text: Annotated[Text, Field(max_length=MAX_HELPER_TEXT)]
+
+
 class ToolCall(_Model):
     type: Literal["tool.call"] = "tool.call"
     call_id: Uuid4
@@ -174,7 +191,7 @@ class ErrorMsg(_Model):
 
 ClientMessage = Annotated[JobStart | JobStop | JobDismiss | ToolResult, Field(discriminator="type")]
 ServerMessage = Annotated[
-    JobStateMsg | JobText | ToolCall | JobProposal | ErrorMsg, Field(discriminator="type")
+    JobStateMsg | JobText | JobHelper | ToolCall | JobProposal | ErrorMsg, Field(discriminator="type")
 ]
 
 _client = TypeAdapter(ClientMessage)

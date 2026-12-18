@@ -1,0 +1,9 @@
+{
+  "type": "job.helper",
+  "job_id": "4f6b1c52-8a0e-4d2b-9c7a-3e5d1b9f2a60",
+  "number": 1,
+  "task": "Measure the motor holes on the plate and say how far apart they are.",
+  "state": "working",
+  "tools": ["read_design", "take_pictures"],
+  "text": "The holes are 40 mm apart."
+}

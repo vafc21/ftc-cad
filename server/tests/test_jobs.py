@@ -1232,3 +1232,48 @@ def test_long_runs_of_blanks_take_no_time(size):
 def test_a_reason_is_one_short_line():
     assert _short("  Error:\n  the \x1b[1mdisk\x1b[0m is full\n") == "Error: the disk is full"
     assert len(_short("word " * 200)) == 300 and _short("word " * 200).endswith("…")
+
+
+# ---- helpers (Task 11) ----
+
+def helper_messages(messages, job_id):
+    from ftccad_server.protocol import JobHelper
+    return [m for m in messages if isinstance(m, JobHelper) and m.job_id == job_id]
+
+
+async def test_no_helper_text_reaches_the_chat(rig):
+    from fake_cli import HELPER_SAYS
+    job = await rig.mode("helpers").start()
+    assert (await rig.desk.got.end(job)).state == "done"
+    assert rig.desk.got.text(job) == "I'll measure with helpers.\n\nThe holes are 40 mm apart."
+    assert not any(HELPER_SAYS in m.text or "zzz" in m.text for m in rig.desk.got if isinstance(m, JobText))
+    saved = next(r["text"] for r in rig.store.unseen_results() if r["id"] == job)
+    assert saved == "I'll measure with helpers.\n\nThe holes are 40 mm apart."
+    said = [m.text for m in helper_messages(rig.desk.got, job) if m.number == 1]
+    assert said[0] == "" and said[-1] == HELPER_SAYS
+
+
+async def test_helpers_are_numbered_and_end_as_done(rig):
+    job = await rig.mode("helpers").start()
+    assert (await rig.desk.got.end(job)).state == "done"
+    helpers = helper_messages(rig.desk.got, job)
+    one = [(m.state, m.tools) for m in helpers if m.number == 1]
+    assert one == [("working", []), ("working", ["read_design"]), ("working", ["read_design", "run_design"]),
+                   ("done", ["read_design", "run_design"])]
+    assert {m.task for m in helpers if m.number == 1} == {"Measure the motor holes."}
+    two = [m for m in helpers if m.number == 2]
+    # The run ended while it worked: it ends with the job, before the job's own end.
+    assert [(m.state, m.tools) for m in two] == [("working", []), ("working", ["read_design"]),
+                                                 ("done", ["read_design"])]
+    assert {m.task for m in two} == {"t" * 199 + "…"}
+    assert two[-1].text == "…" + ("z" * 5000 + " END")[-3999:] and len(two[-1].text) == 4000
+    assert {m.number for m in helpers} == {1, 2}
+    last = max(i for i, m in enumerate(rig.desk.got) if m in helpers)
+    assert rig.desk.got[last + 1:] == [await rig.desk.got.end(job)]   # the job's end comes after them
+    assert [c.tool for c in rig.desk.calls] == ["run_design"]
+
+
+async def test_codex_runs_show_no_helpers(rig):
+    job = await rig.mode("helpers").start(model="gpt-6-luna")
+    assert (await rig.desk.got.end(job)).state == "done"
+    assert helper_messages(rig.desk.got, job) == []

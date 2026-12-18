@@ -852,3 +852,46 @@ async def test_half_an_emoji_in_kept_text_does_not_lock_the_laptop_out():
     assert socket.sent[-1].text == "ok \ufffd\ufffd \U0001F916"
     from ftccad_server.protocol import dump
     dump(socket.sent[-1]).encode("utf-8")                 # can be written out
+
+
+# ---- helpers (Task 11) ----
+
+def helper(job_id, number, state="working", tools=(), text=""):
+    from ftccad_server.protocol import JobHelper
+    return JobHelper(job_id=job_id, number=number, task=f"part {number}", state=state, tools=list(tools), text=text)
+
+
+async def test_a_reconnect_gets_the_newest_helper_messages():
+    hub = Hub()
+    job, new = uid(), uid()
+    first, connection = await join(hub)
+    await hub.send("desk", state(job, value="queued"))
+    await hub.send("desk", state(job))
+    await hub.send("desk", helper(job, 1))
+    await hub.send("desk", helper(job, 2))
+    await hub.send("desk", JobText(job_id=job, text="Measuring."))
+    await hub.disconnect(connection)
+    await hub.send("desk", helper(job, 1, tools=["read_design"]))
+    await hub.send("desk", helper(job, 1, "done", ["read_design"], "40 mm"))
+    second, _ = await join(hub)
+    assert second.sent == [state(job), JobText(job_id=job, text="Measuring.", reset=True),
+                           helper(job, 1, "done", ["read_design"], "40 mm"), helper(job, 2)]
+    # With a change: as live, the change and the helpers come before the end.
+    proposal = JobProposal(job_id=job, project_id=PROJECT, base_version=1, source="x = 1", report=REPORT)
+    await hub.send("desk", helper(job, 2, "done"))
+    await hub.send("desk", proposal)
+    await hub.send("desk", state(job, value="done"))
+    third, _ = await join(hub)
+    assert third.sent == [proposal, JobText(job_id=job, text="Measuring.", reset=True),
+                          helper(job, 1, "done", ["read_design"], "40 mm"), helper(job, 2, "done"),
+                          state(job, value="done")]
+    # A newer job of the project, a stray helper message and a forgotten job keep nothing of them.
+    await hub.send("desk", helper(uid(), 1))
+    await hub.send("desk", state(new, value="queued"))
+    await hub.send("desk", helper(job, 3))
+    fourth, _ = await join(hub)
+    assert fourth.sent == [state(new, value="queued")]
+    await hub.send("desk", helper(new, 1))
+    hub.forget("desk", new)
+    fifth, _ = await join(hub)
+    assert fifth.sent == []

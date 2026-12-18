@@ -360,15 +360,29 @@ def _colours(blocks: list[dict]) -> list[str]:
 
 
 class Helper:
-    """A helper as Claude Code shows one: a helper tool call, then lines that name it as their parent. Codex
-    shows nothing of its helpers here (no recording of one exists yet), so its helper's calls are plain calls."""
+    """A helper as Claude Code shows one: a helper tool call, the line that says it started, then lines that name
+    it as their parent. Codex shows nothing of its helpers here (no recording of one exists yet), so its helper's
+    calls are plain calls."""
 
-    def __init__(self, program: Program, model: str = MAIN_MODEL):
+    def __init__(self, program: Program, model: str = MAIN_MODEL, task: str = "Help with one part."):
         self.program, self.model = program, model
         self.id = f"toolu_fake{next(program.ids)}"
         if program.name == "claude":
             program.line(type="assistant", parent_tool_use_id=None, message={"model": MAIN_MODEL, "content": [
-                {"type": "tool_use", "id": self.id, "name": "Agent", "input": {"subagent_type": "cad-helper"}}]})
+                {"type": "tool_use", "id": self.id, "name": "Agent",
+                 "input": {"subagent_type": "cad-helper", "prompt": task}}]})
+            program.line(type="system", subtype="task_started", tool_use_id=self.id, description="Helper",
+                         subagent_type="cad-helper", prompt=task)
+
+    def say(self, text: str) -> None:
+        """Claude Code 2.1.346 did not show a helper's own text; if it does, it names the helper as parent."""
+        if self.program.name == "claude":
+            self.program.line(type="stream_event", parent_tool_use_id=self.id, event={
+                "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+            self.program.line(type="stream_event", parent_tool_use_id=self.id,
+                              event={"type": "content_block_stop", "index": 0})
+            self.program.line(type="assistant", parent_tool_use_id=self.id, message={"model": self.model, "content": [
+                {"type": "text", "text": text}]})
 
     def call(self, name: str, **arguments) -> list[dict]:
         program = self.program
@@ -384,8 +398,29 @@ class Helper:
 
     def end(self) -> None:
         if self.program.name == "claude":
+            self.program.line(type="system", subtype="task_notification", tool_use_id=self.id, status="completed",
+                              summary="The helper is done.")
             self.program.line(type="user", parent_tool_use_id=None, message={"content": [
                 {"type": "tool_result", "tool_use_id": self.id, "content": "The helper is done."}]})
+
+
+HELPER_SAYS = "HELPER ONE: the holes are 40 mm apart."
+
+
+def helpers(program: Program) -> None:
+    """Two helpers; the second is still working when the run ends."""
+    program.begin()
+    program.say("I'll measure with helpers.")
+    one = Helper(program, task="Measure the motor holes.")
+    one.say(HELPER_SAYS)
+    one.call("read_design")
+    one.call("run_design")
+    one.end()
+    two = Helper(program, task="t" * 300)
+    two.say("z" * 5000 + " END")
+    two.call("read_design")
+    program.say("The holes are 40 mm apart.")
+    program.finish()
 
 
 def doctor_check(program: Program, order=lambda colours: colours, in_turn: bool = False,
@@ -553,7 +588,7 @@ MODES = {mode.__name__: mode for mode in (
     plate, answer_only, unverified, unverified_bad, limit, bad_model, hang, stubborn, leaves_helper, slow_helper,
     odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative,
     half_emoji, split_emoji, half_emoji_reason, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login,
-    doctor_check, doctor_colours_reversed, doctor_helpers_in_turn, doctor_memory_fails, doctor_shell,
+    helpers, doctor_check, doctor_colours_reversed, doctor_helpers_in_turn, doctor_memory_fails, doctor_shell,
     doctor_impatient)}
 
 

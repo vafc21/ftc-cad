@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import hmac
 import json
 import logging
@@ -58,8 +59,11 @@ class JobContext:
 @dataclass
 class _Job:
     ctx: JobContext
-    calls: set[asyncio.Future] = field(default_factory=set)   # tool calls waiting on the laptop
+    calls: set[asyncio.Future] = field(default_factory=set)   # tool calls waiting on the laptop or their turn
     closed: bool = False
+    # One laptop call at a time, in the order they came: the run and its helpers share one draft, and two runs
+    # of it at once could mix. Other jobs have their own.
+    turn: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _job: ContextVar[_Job] = ContextVar("ftccad_job")
@@ -75,8 +79,11 @@ def _error_text(error: ToolError) -> str:
 
 
 class ToolServer:
-    def __init__(self, hub: Hub):
+    def __init__(self, hub: Hub, in_turn: bool = True):
+        """`in_turn` False: a job's calls go to the laptop side by side, as before helpers. Only for doctor's
+        stand-in laptop, which runs no design."""
         self._hub = hub
+        self._in_turn_only = in_turn
         self._jobs: dict[str, _Job] = {}   # by token
         self._app: ASGIApp | None = None
 
@@ -206,14 +213,12 @@ class ToolServer:
         """The laptop's answer, or plain text if the AI should stop."""
         if job.closed:
             return STOPPED_TEXT
-        ctx = job.ctx
-        call = asyncio.ensure_future(
-            self._hub.call_tool(ctx.laptop_id, ctx.job_id, ctx.project_id, tool, source, ctx.on_wait))
+        call = asyncio.ensure_future(self._in_turn(job, tool, source))
         job.calls.add(call)   # `close` cancels this one, not the request that waits for it
         try:
             return await call
         except LaptopGone:
-            ctx.laptop_gone.set()
+            job.ctx.laptop_gone.set()
             return GONE_TEXT
         except asyncio.CancelledError:
             if call.cancelled() and not asyncio.current_task().cancelling():
@@ -221,6 +226,15 @@ class ToolServer:
             raise
         finally:
             job.calls.discard(call)
+
+    async def _in_turn(self, job: _Job, tool: ToolName, source: str) -> ToolResult:
+        """The laptop's answer, once the job's calls before this one have theirs. Never waits on anything but the
+        laptop, so a run and its helpers can't hold each other up for ever; `close` cancels a waiting call too."""
+        ctx = job.ctx
+        async with job.turn if self._in_turn_only else contextlib.nullcontext():
+            if ctx.laptop_gone.is_set():   # given up on while this call waited: don't wait for it again
+                raise LaptopGone("The laptop did not come back in time.")
+            return await self._hub.call_tool(ctx.laptop_id, ctx.job_id, ctx.project_id, tool, source, ctx.on_wait)
 
     @staticmethod
     def _failure(result: ToolResult) -> str:

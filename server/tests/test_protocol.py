@@ -10,7 +10,7 @@ from ftccad_server.protocol import BadMessage, parse_client, parse_server
 
 FIXTURES = Path(__file__).resolve().parents[2] / "protocol" / "fixtures"
 CLIENT_TYPES = {"job.start", "job.stop", "job.dismiss", "tool.result"}
-SERVER_TYPES = {"job.state", "job.text", "tool.call", "job.proposal", "error"}
+SERVER_TYPES = {"job.state", "job.text", "tool.call", "job.proposal", "error", "job.helper"}
 
 
 def fixture(name):
@@ -334,3 +334,15 @@ def test_error_kind_allows_forty_characters_not_forty_one():
     bad(data)
     data["error"]["kind"] = "k" * 39 + "\ud83d"
     assert parse_client(json.dumps(data)).error.kind == "k" * 39 + "\ufffd"
+
+
+def test_a_helper_message_is_bounded():
+    helper = parse_server(json.dumps(fixture("job.helper")))
+    assert isinstance(helper, protocol.JobHelper)
+    assert (helper.number, helper.state, helper.tools) == (1, "working", ["read_design", "take_pictures"])
+    for field, value in (("number", 0), ("state", "thinking"), ("task", "x" * (protocol.MAX_HELPER_TASK + 1)),
+                         ("text", "x" * (protocol.MAX_HELPER_TEXT + 1)),
+                         ("tools", ["read_design"] * (protocol.MAX_HELPER_TOOLS + 1)), ("tools", [5])):
+        with pytest.raises(ValidationError):
+            parse_server(json.dumps({**fixture("job.helper"), field: value}))
+    assert (protocol.MAX_HELPER_TASK, protocol.MAX_HELPER_TEXT) == (200, 4000)

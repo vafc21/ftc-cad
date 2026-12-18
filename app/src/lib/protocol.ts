@@ -87,6 +87,18 @@ export interface JobText {
   reset?: boolean | null;
 }
 
+/** A helper the AI started inside a job, as it is now: a newer one with the same number replaces it. */
+export interface JobHelper {
+  type: "job.helper";
+  job_id: string;
+  number: number;
+  task: string;
+  state: "working" | "done";
+  /** Our tools it called, in order, by their short names. */
+  tools: string[];
+  text: string;
+}
+
 export interface ToolCall {
   type: "tool.call";
   call_id: string;
@@ -113,7 +125,7 @@ export interface ErrorMessage {
   refusal?: Refusal | null;
 }
 
-export type ServerMessage = JobStateMessage | JobText | ToolCall | JobProposal | ErrorMessage;
+export type ServerMessage = JobStateMessage | JobText | JobHelper | ToolCall | JobProposal | ErrorMessage;
 
 // ---- checks ----
 
@@ -157,6 +169,15 @@ const SERVER: Checks<ServerMessage> = {
     refusal: maybe(refusal),
   }),
   "job.text": object<JobText>({ type: oneOf("job.text"), job_id: uuid, text, reset: maybe(flag) }),
+  "job.helper": object<JobHelper>({
+    type: oneOf("job.helper"),
+    job_id: uuid,
+    number: versionNumber,
+    task: text,
+    state: oneOf("working", "done"),
+    tools: list(text),
+    text,
+  }),
   "tool.call": object<ToolCall>({
     type: oneOf("tool.call"),
     call_id: uuid,

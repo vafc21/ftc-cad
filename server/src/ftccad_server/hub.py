@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from .protocol import JobProposal, JobStateMsg, JobText, ServerMessage, ToolCall, ToolResult
+from .protocol import JobHelper, JobProposal, JobStateMsg, JobText, ServerMessage, ToolCall, ToolResult
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +56,7 @@ class _Kept:
     state: JobStateMsg | None = None
     text: str = ""
     proposal: JobProposal | None = None
+    helpers: dict[int, JobHelper] = field(default_factory=dict)   # the newest of each number
 
 
 @dataclass
@@ -108,9 +109,10 @@ class Hub:
         replay: list[ServerMessage | _Call] = []
         for kept in laptop.kept.values():
             text = JobText(job_id=kept.job_id, text=kept.text, reset=True) if kept.text else None
+            helpers = list(kept.helpers.values())
             # As live, the change comes before the end, so a line that breaks in between never shows
-            # an end without its change. Text can't come first: it does not name its project.
-            order = (kept.proposal, text, kept.state) if kept.proposal else (kept.state, text)
+            # an end without its change. Text and helpers can't come first: they do not name their project.
+            order = (kept.proposal, text, *helpers, kept.state) if kept.proposal else (kept.state, text, *helpers)
             replay += [message for message in order if message is not None]
         replay += laptop.calls.values()
         if old is not None:
@@ -214,7 +216,7 @@ class Hub:
     # ---- messages for the app ----
 
     async def send(self, laptop_id: str, message: ServerMessage) -> None:
-        """Send now if the laptop is here. Job state, text and proposals are also kept for a
+        """Send now if the laptop is here. Job state, text, helpers and proposals are also kept for a
         returning laptop (the newest job of each project only). Never raises for a bad socket."""
         laptop = self._laptop(laptop_id)
         self._keep(laptop, message)
@@ -236,10 +238,14 @@ class Hub:
                 kept.state = message
             else:
                 kept.proposal = message
-        elif isinstance(message, JobText):
-            # Text is kept only for a job whose state came first: the hub learns the project from it.
+        elif isinstance(message, (JobText, JobHelper)):
+            # Kept only for a job whose state came first: the hub learns the project from it.
             kept = next((k for k in laptop.kept.values() if k.job_id == message.job_id), None)
-            if kept is not None:
+            if kept is None:
+                return
+            if isinstance(message, JobHelper):
+                kept.helpers[message.number] = message
+            else:
                 kept.text = message.text if message.reset else kept.text + message.text
 
     def forget(self, laptop_id: str, job_id: str) -> None:

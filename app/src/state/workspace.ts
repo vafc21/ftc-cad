@@ -625,6 +625,7 @@ export class Workspace {
   #receive(client: ServerClient, message: ServerMessage): void {
     if (message.type === "tool.call") return this.#answer(client, message);
     if (message.type === "error") return this.#hearError(message);
+    if (message.type === "job.helper") return; // not shown yet
     const before = message.type === "job.state" ? this.#state.sessions[message.project_id]?.job : undefined;
     this.#dispatch({ type: "message", message, at: Date.now() });
     if (message.type === "job.state" && message.state === "failed" && message.reason && isLimit(message.reason)) {

@@ -577,3 +577,130 @@ async def test_an_unexpected_error_gives_the_ai_short_text_without_the_message(r
         text = "".join(c.text for c in result.content if isinstance(c, TextContent))
         assert "secret detail" not in text and "RuntimeError" not in text and "Traceback" not in text
         assert 0 < len(text) < 200
+
+
+# ---- one job's laptop calls, one at a time (Task 11) ----
+
+class Held:
+    """A laptop that answers a call only when the test lets it; notes how many were open at once."""
+
+    def __init__(self, laptop: FakeLaptop):
+        self.laptop = laptop
+        self.open = 0
+        self.most_at_once = 0
+        self.arrived = asyncio.Event()
+        self.go: dict[str, asyncio.Event] = {}
+        laptop.handle = self
+
+    async def __call__(self, call):
+        self.open += 1
+        self.most_at_once = max(self.most_at_once, self.open)
+        self.go.setdefault(call.call_id, asyncio.Event())
+        self.arrived.set()
+        self.arrived = asyncio.Event()
+        try:
+            await self.go[call.call_id].wait()
+        finally:
+            self.open -= 1
+        return await FakeLaptop.default(call)
+
+    async def until(self, count):
+        while len(self.laptop.calls) < count:
+            await asyncio.wait_for(self.arrived.wait(), 5)
+
+    def answer(self, index):
+        self.go.setdefault(self.laptop.calls[index].call_id, asyncio.Event()).set()
+
+    def answer_all(self):
+        for index in range(len(self.laptop.calls)):
+            self.answer(index)
+
+
+@asynccontextmanager
+async def held_laptop(rig):
+    held = Held(rig.laptop)
+    try:
+        yield held
+    finally:
+        held.answer_all()   # a failed test leaves no call open
+
+
+async def test_tool_calls_of_one_job_reach_the_laptop_one_at_a_time_in_order(rig):
+    _, token = rig.open()
+    async with held_laptop(rig) as held, rig.session(token) as main, rig.session(token) as helper:
+        first = asyncio.ensure_future(main.call_tool("run_design", {}))
+        await held.until(1)
+        second = asyncio.ensure_future(helper.call_tool("take_pictures", {}))
+        await asyncio.sleep(0.2)
+        third = asyncio.ensure_future(helper.call_tool("run_design", {}))
+        await asyncio.sleep(0.3)   # both are in, and wait their turn
+        assert [c.tool for c in rig.laptop.calls] == ["run_design"]
+        held.answer(0)
+        await held.until(2)
+        await asyncio.sleep(0.2)
+        assert [c.tool for c in rig.laptop.calls] == ["run_design", "take_pictures"] and not third.done()
+        held.answer(1)
+        await held.until(3)
+        held.answer(2)
+        results = await asyncio.wait_for(asyncio.gather(first, second, third), 5)
+        assert [c.tool for c in rig.laptop.calls] == ["run_design", "take_pictures", "run_design"]
+        assert not any(result.is_error for result in results)
+    assert held.most_at_once == 1
+
+
+async def test_two_jobs_still_call_the_laptop_side_by_side(rig):
+    (one, token_one), (two, token_two) = rig.open(), rig.open()
+    async with held_laptop(rig) as held, rig.session(token_one) as a, rig.session(token_two) as b:
+        calls = [asyncio.ensure_future(a.call_tool("run_design", {})),
+                 asyncio.ensure_future(b.call_tool("run_design", {}))]
+        await held.until(2)   # neither is answered yet
+        assert {c.job_id for c in rig.laptop.calls} == {one.job_id, two.job_id}
+        held.answer_all()
+        await asyncio.wait_for(asyncio.gather(*calls), 5)
+    assert held.most_at_once == 2
+
+
+async def test_close_also_ends_the_calls_that_wait_their_turn(rig):
+    ctx, token = rig.open()
+    async with held_laptop(rig) as held, rig.session(token) as main, rig.session(token) as helper:
+        await main.list_tools()     # the client asks for this again after a call, and a closed token cannot
+        await helper.list_tools()
+        first = asyncio.ensure_future(main.call_tool("run_design", {}))
+        await held.until(1)
+        second = asyncio.ensure_future(helper.call_tool("take_pictures", {}))
+        await asyncio.sleep(0.3)
+        rig.tools.close(token)
+        for result in await asyncio.wait_for(asyncio.gather(first, second), 5):
+            assert "stopped" in text_of(result).lower()
+        assert len(rig.laptop.calls) == 1 and rig.hub._laptops[LAPTOP].calls == {}
+    assert ctx.verified_source is None
+
+
+async def test_after_the_laptop_is_given_up_on_a_waiting_call_does_not_wait_again(rig):
+    ctx, token = rig.open()
+    rig.hub._laptop_wait_s = 30   # a call that waited for the laptop again would hold up the test
+    async with held_laptop(rig) as held, rig.session(token) as main, rig.session(token) as helper:
+        await main.list_tools()
+        await helper.list_tools()
+        first = asyncio.ensure_future(main.call_tool("run_design", {}))
+        await held.until(1)
+        second = asyncio.ensure_future(helper.call_tool("take_pictures", {}))
+        await asyncio.sleep(0.3)
+        ctx.laptop_gone.set()        # as when the first call gives up on the laptop
+        held.answer(0)
+        await asyncio.wait_for(first, 5)
+        result = await asyncio.wait_for(second, 5)
+        assert "not reachable" in text_of(result)
+        assert len(rig.laptop.calls) == 1
+
+
+def test_the_guide_allows_at_most_max_helpers():
+    from ftccad_server.adapters import CLAUDE_HELPER_KIND, MAX_HELPERS
+    guide = resources.files("ftccad_server").joinpath("design_guide.md").read_text(encoding="utf-8")
+    words = " ".join(guide.split())
+    assert f"at most {MAX_HELPERS} helpers" in words
+    first = " ".join(guide.split("\n\n")[1].split())   # the lines after the title
+    assert all(f"`{tool}`" in first for tool in ("read_design", "write_design", "run_design", "take_pictures"))
+    assert "helper tool" in first
+    assert "only the CAD tools" in words and "one helper change the design at a time" in words
+    assert f"`{CLAUDE_HELPER_KIND}`" in words

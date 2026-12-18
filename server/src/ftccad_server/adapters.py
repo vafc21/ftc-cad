@@ -148,7 +148,33 @@ class Trouble:
     message: str
 
 
-Event = Text | Session | Failed | Finished | Trouble
+# ---- a helper's lines: they go to the app in a message of their own, never into the chat ----
+
+@dataclass
+class HelperStarted:
+    id: str     # the program's id of the helper tool call
+    task: str   # what the AI told the helper to do: its own words, like its chat text
+
+
+@dataclass
+class HelperText:
+    id: str
+    text: str
+
+
+@dataclass
+class HelperTool:
+    id: str
+    tool: str   # one of CAD_TOOLS; a helper's other tools are never named
+
+
+@dataclass
+class HelperEnded:
+    """Also made for any tool result of the run's own: the job ignores ids that are no helper's."""
+    id: str
+
+
+Event = Text | Session | Failed | Finished | Trouble | HelperStarted | HelperText | HelperTool | HelperEnded
 
 
 def claude_mcp_config(port: int) -> dict:
@@ -229,6 +255,20 @@ def clean_env() -> dict[str, str]:
     return env
 
 
+def _our_tool(name: object) -> str | None:
+    """The short name of one of our CAD tools as the programs name it (`mcp__cad__run_design`), or None."""
+    if isinstance(name, str) and name.startswith("mcp__cad__") and name[len("mcp__cad__"):] in CAD_TOOLS:
+        return name[len("mcp__cad__"):]
+    return None
+
+
+def _blocks(obj: dict) -> list[dict]:
+    """The content blocks of a Claude Code "assistant" or "user" line."""
+    inner = obj.get("message")
+    content = inner.get("content") if isinstance(inner, dict) else None
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
 def _load(line: str) -> dict | None:
     try:
         obj = json.loads(line)
@@ -301,10 +341,25 @@ class ClaudeAdapter:
         obj = _load(line)
         if obj is None:
             return []
+        if obj.get("parent_tool_use_id") is not None:
+            return self._helper_line(obj)   # never Text, whatever it holds
         kind = obj["type"]
         if kind == "system":
-            if obj.get("subtype") == "init" and isinstance(obj.get("session_id"), str):
+            subtype, call = obj.get("subtype"), obj.get("tool_use_id")
+            if subtype == "init" and isinstance(obj.get("session_id"), str):
                 return [Session(obj["session_id"])]
+            # Claude Code 2.1.346 (fixtures/cli/claude-helpers.jsonl): a helper that really runs gets a
+            # task_started line; a helper tool call that is refused gets none, so it is never shown.
+            if subtype == "task_started" and isinstance(call, str):
+                task = next((t for t in (obj.get("prompt"), obj.get("description")) if isinstance(t, str) and t.strip()),
+                            "")
+                return [HelperStarted(call, task.strip())]
+            if subtype == "task_notification" and isinstance(call, str):
+                return [HelperEnded(call)]   # its summary is not read: the hand-back is for the run
+        elif kind == "user":
+            # The run's own tool results; a helper's ends with the result of its helper tool call.
+            return [HelperEnded(block["tool_use_id"]) for block in _blocks(obj)
+                    if block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str)]
         elif kind == "stream_event":
             ev = obj.get("event")
             if not isinstance(ev, dict):
@@ -328,6 +383,22 @@ class ClaudeAdapter:
         # "assistant" lines repeat the streamed text (or carry an error that the
         # following "result" line reports), so they are ignored.
         return []
+
+    @staticmethod
+    def _helper_line(obj: dict) -> list[Event]:
+        """A line that names a helper tool call as its parent is that helper's (Claude Code 2.1.346). Only its
+        complete "assistant" lines are read: their text, and the tools it calls, by our short names only. Its
+        streamed pieces, if any, would repeat that text."""
+        helper = obj["parent_tool_use_id"]
+        if not isinstance(helper, str) or obj["type"] != "assistant":
+            return []
+        events: list[Event] = []
+        for block in _blocks(obj):
+            if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+                events.append(HelperText(helper, block["text"]))
+            elif block.get("type") == "tool_use" and (tool := _our_tool(block.get("name"))) is not None:
+                events.append(HelperTool(helper, tool))
+        return events
 
     @staticmethod
     def _failed(obj: dict) -> Failed:
@@ -407,6 +478,9 @@ class CodexAdapter:
         return {}
 
     def parse(self, line: str) -> list[Event]:
+        """No Helper* events: no Codex run with helpers has been recorded yet (Codex 0.177.1; its helpers stay off,
+        and the recording follows the Codex tools fix), so no event of its JSON output can be named as a helper's
+        with certainty. Until then a helper's lines would be read as the run's own."""
         obj = _load(line)
         if obj is None:
             return []

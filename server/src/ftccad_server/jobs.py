@@ -23,12 +23,16 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from .adapters import (
-    Adapter, Failed, Finished, Session, Text, Trouble, classify, is_session_id, stdin_text,
+    Adapter, Failed, Finished, HelperEnded, HelperStarted, HelperText, HelperTool, Session, Text, Trouble, classify,
+    is_session_id, stdin_text,
 )
 from .hub import Hub, LaptopGone
 from .launch import Launcher, Process, lines
 from .models import Model, load_models
-from .protocol import JobProposal, JobStart, JobState, JobStateMsg, JobText, Refusal, Report, ServerMessage
+from .protocol import (
+    MAX_HELPER_TASK, MAX_HELPER_TEXT, MAX_HELPER_TOOLS, JobHelper, JobProposal, JobStart, JobState, JobStateMsg,
+    JobText, Refusal, Report, ServerMessage,
+)
 from .store import NotFound, Store
 from .tools import JobContext, ToolServer
 from .usage import LABELS
@@ -45,6 +49,7 @@ STDERR_TAIL = 8192        # bytes of stderr that are kept
 LAST_OUTPUT_S = 2         # after the program ended, for what is still in its pipes
 CLOSE_S = 5               # for all jobs to end when the server stops
 SAVE_PAUSES_S = (0.5, 1, 2)   # between the tries to save what must not get lost
+MAX_SHOWN_HELPERS = 100   # helpers of one job that the laptop is told of; the hub keeps each for a reconnect
 
 BUSY = "This project already has a job running."
 STOPPING = "The server is stopping. Try again in a minute."
@@ -156,6 +161,16 @@ class _Said:
 
 
 @dataclass
+class _Helper:
+    """A helper the AI started inside the job, as the laptop is told of it."""
+    number: int
+    task: str
+    tools: list[str] = field(default_factory=list)
+    text: str = ""
+    done: bool = False
+
+
+@dataclass
 class _End:
     state: JobState
     reason: str | None = None
@@ -175,6 +190,7 @@ class _Job:
     counted: bool = False       # FTC CAD's share was told it started, and is still to be told it ended
     unsaved_chat: Callable[[], None] | None = None   # the store call that remembers or forgets its chat
     visible: _Visible = field(default_factory=_Visible)
+    helpers: dict[str, _Helper] = field(default_factory=dict)   # by the program's id of the helper
     outbox: asyncio.Queue[ServerMessage | None] = field(default_factory=asyncio.Queue)
 
     @property
@@ -328,6 +344,42 @@ class Jobs:
         if text:
             job.outbox.put_nowait(JobText(job_id=job.id, text=text))
 
+    def _helper(self, job: _Job, event: HelperStarted | HelperText | HelperTool | HelperEnded) -> None:
+        """A helper's text goes into its own message, never into the job's text. Ids that are no helper's, and
+        news of a helper that has ended, are ignored."""
+        helper = job.helpers.get(event.id)
+        if isinstance(event, HelperStarted):
+            if helper is None and len(job.helpers) < MAX_SHOWN_HELPERS:
+                task = event.task if len(event.task) <= MAX_HELPER_TASK else event.task[:MAX_HELPER_TASK - 1] + "…"
+                job.helpers[event.id] = helper = _Helper(len(job.helpers) + 1, task)
+                self._tell_helper(job, helper)
+            return
+        if helper is None or helper.done:
+            return
+        match event:
+            case HelperText(text=text):
+                text = f"{helper.text}\n\n{text.strip()}" if helper.text else text.strip()
+                helper.text = text if len(text) <= MAX_HELPER_TEXT else "…" + text[1 - MAX_HELPER_TEXT:]
+            case HelperTool(tool=tool):
+                helper.tools = [*helper.tools, tool][-MAX_HELPER_TOOLS:]
+                self._tell_helper(job, helper)
+            case HelperEnded():
+                helper.done = True
+                self._tell_helper(job, helper)
+
+    def _helpers_done(self, job: _Job) -> None:
+        """The program is gone, and its helpers with it."""
+        for helper in job.helpers.values():
+            if not helper.done:
+                helper.done = True
+                self._tell_helper(job, helper)
+
+    @staticmethod
+    def _tell_helper(job: _Job, helper: _Helper) -> None:
+        job.outbox.put_nowait(JobHelper(job_id=job.id, number=helper.number, task=helper.task,
+                                        state="done" if helper.done else "working", tools=helper.tools,
+                                        text=helper.text))
+
     async def _send(self, job: _Job) -> None:
         while (message := await job.outbox.get()) is not None:
             await self._hub.send(job.ctx.laptop_id, message)
@@ -463,6 +515,7 @@ class Jobs:
             self._tools.close(token)
             if process is not None:
                 await process.stop()
+            self._helpers_done(job)   # its output is no longer read, and its helpers are gone with it
 
     async def _talk(self, job: _Job, process: Process, message: bytes) -> _Said:
         """All pipes at the same time, or a program that fills one of them would block."""
@@ -491,6 +544,8 @@ class Jobs:
                         said.finished = event
                     case Trouble(text):
                         said.trouble = text
+                    case HelperStarted() | HelperText() | HelperTool() | HelperEnded():
+                        self._helper(job, event)
 
     def _remember_chat(self, job: _Job, session_id: str) -> None:
         if not is_session_id(session_id):   # every later job would fail with it
