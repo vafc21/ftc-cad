@@ -660,7 +660,9 @@ export class Workspace {
       // The box can't be changed while the message is on its way, so it still holds it.
       const words = refusal ? refusalText(refusal, this.#state.models, Date.now()) : said.trim();
       const notice = `${NOT_STARTED} ${words} ${STILL_IN_BOX}`;
-      return this.#dispatch({ type: "refused", notice, canRetry: share === "unknown" });
+      this.#dispatch({ type: "refused", notice, canRetry: share === "unknown", refusal: refusal ?? undefined });
+      void this.refreshUsage(); // the server's numbers were newer than the app's
+      return;
     }
     if (isAnswer) return this.#dispatch({ type: "refused", notice: said });
     console.error("The server said:", said);

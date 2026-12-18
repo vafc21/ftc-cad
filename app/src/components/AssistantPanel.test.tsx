@@ -718,11 +718,11 @@ const isShown = (element: Element | null) => !!element && element.getBoundingCli
 const tryAgain = page.getByRole("button", { name: "Try again" });
 const CANT_CHECK = "FTC CAD can't check its share of Claude right now. Try again in a few minutes.";
 
-test("the share hint shows when the box gets the focus, before typing, and Send is greyed out", async () => {
+test("the share hint shows before typing, wherever the focus is, and Send is greyed out", async () => {
   server.usage = shared(50);
   await opened();
   const said = `FTC CAD has used its 50% of Claude this week. Starts again ${when(claudeEnd)}. Pick a GPT model, or change the share on the Jetson.`;
-  expect(isShown(shareHint())).toBe(false);
+  await vi.waitFor(() => expect(isShown(shareHint())).toBe(true));
   await expect.element(sendButton).toBeDisabled();
   const asked = server.requests.length;
   await message.click();
@@ -752,10 +752,55 @@ test("with both plans used the hint names both times", async () => {
   expect(shareHint()!.textContent).toBe(
     `Both plans' shares are used. Claude starts again ${when(claudeEnd)}, GPT ${when(gptEnd)}.`,
   );
-  // Out of the box again while it is empty, the hint goes; screen readers still find it there.
+  // On the model button, which is where Vlad goes next, the reason stays on screen.
   page.getByRole("button", { name: /Model and speed/ }).element().focus();
-  await vi.waitFor(() => expect(isShown(shareHint())).toBe(false));
+  await frames(2);
+  expect(isShown(shareHint())).toBe(true);
   await expect.element(message).toHaveAccessibleDescription(/^Both plans' shares are used\./);
+});
+
+test("once the window starts again, the hint goes and Send is free, without typing again", async () => {
+  await opened();
+  await message.fill("make a plate");
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  try {
+    const end = Date.now() + 90_000;
+    server.usage = shared(50).map((plan) =>
+      plan.cli === "claude" ? { ...plan, limits: [{ ...plan.limits[0], resets_at: new Date(end).toISOString() }] } : plan,
+    );
+    await workspace.refreshUsage();
+    await vi.waitFor(() => expect(shareHint()?.textContent).toMatch(/^FTC CAD has used its 50% of Claude this week\./));
+    await expect.element(sendButton).toBeDisabled();
+    vi.advanceTimersByTime(2 * 60_000);
+    await frames(2); // nothing else happens meanwhile that would draw it again
+    expect(sendButton.element()).toBeEnabled();
+    expect(shareHint()).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a refusal at once asks for the usage, and once its time has passed it says the share started again", async () => {
+  await opened();
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  try {
+    await send("make a plate");
+    const asked = server.requests.length;
+    const end = Date.now() + 90_000;
+    const refusal = { kind: "share_used", cli: "claude", share: 50, window: "week", model: null, used: 50, resets_at: new Date(end).toISOString() } as const;
+    server.send({ type: "error", message: "FTC CAD has used its 50% of Claude this week.", refusal });
+    const alert = page.getByRole("alert");
+    await expect.element(alert).toHaveTextContent(
+      `Not started: FTC CAD has used its 50% of Claude this week. Starts again ${when(end)}. Your message is still in the box.`,
+    );
+    await vi.waitFor(() => expect(server.requests.slice(asked)).toContain("GET /usage"));
+    vi.advanceTimersByTime(2 * 60_000);
+    await expect.element(alert).toHaveTextContent(
+      `Not started: FTC CAD's share of Claude started again at ${moment(end, Date.now())}. Your message is still in the box.`,
+    );
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("the strip says it is checking the share while the job waits for a reading", async () => {

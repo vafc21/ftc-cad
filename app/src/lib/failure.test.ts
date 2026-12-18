@@ -121,7 +121,7 @@ const refused = (change: Partial<Refusal> = {}): Refusal => ({
 test("a share refusal is never taken for a used up plan", () => {
   for (const reason of [
     "FTC CAD has used its 50% of Claude this week.",
-    "FTC CAD has used its 50% of Fable in these 5 hours.",
+    "FTC CAD has used its 50% of Fable in the 5 hours until 15:10.",
     "FTC CAD may not use GPT (share set to 0).",
     "FTC CAD can't check its share of Claude right now. Try again in a few minutes.",
     "FTC CAD has reached its weekly limit of Claude.", // words that would be a used up plan
@@ -146,8 +146,12 @@ test("the refusal names the model's own window: of Fable this week", () => {
   expect(refusalText(refused({ model: "claude-nova-6" }), models, NOW)).toBe(
     "FTC CAD has used its 50% of claude-nova-6 this week. Starts again Mon 9:00.",
   );
+  // The 5 hours name their end, so they need no "Starts again".
   expect(refusalText(refused({ window: "session", resets_at: at(17, 15, 10) }), models, NOW)).toBe(
-    "FTC CAD has used its 50% of Claude this session. Starts again 15:10.",
+    "FTC CAD has used its 50% of Claude in the 5 hours until 15:10.",
+  );
+  expect(refusalText(refused({ window: "other", resets_at: null }), models, NOW)).toBe(
+    "FTC CAD has used its 50% of Claude in one of its limits.",
   );
   expect(refusalText(refused({ cli: "codex", share: 60, resets_at: at(22, 8) }), models, NOW)).toBe(
     "FTC CAD has used its 60% of GPT this week. Starts again Tue 8:00.",
@@ -190,10 +194,10 @@ test("the hint before sending says whose share is used and what can be done", ()
   expect(shareUsedUp(shares({ share: 0 }), opus, models, NOW)).toBe(
     "FTC CAD may not use Claude (share set to 0). Pick a GPT model, or change the share on the Jetson.",
   );
-  // Fable's own week; Opus is not stopped by it.
+  // Fable's own week; Opus is not stopped by it, so it is named first.
   const fableUsed = shares({ limits: [week(20), week(55, { model: "fable" })] });
   expect(shareUsedUp(fableUsed, fable, models, NOW)).toBe(
-    "FTC CAD has used its 50% of Fable this week. Starts again Mon 9:00. Pick a GPT model, or change the share on the Jetson.",
+    "FTC CAD has used its 50% of Fable this week. Starts again Mon 9:00. Pick another Claude model, such as Opus, or a GPT model.",
   );
   expect(shareUsedUp(fableUsed, opus, models, NOW)).toBeNull();
   // Nothing to say below the share, at share 100, and without numbers.
@@ -237,3 +241,27 @@ test("a window that has started again since the reading does not stop anything",
   const over = shares({ limits: [week(50, { resets_at: at(17, 14) })] });
   expect(shareUsedUp(over, opus, models, NOW)).toBeNull();
 });
+
+test("with Fable's week and GPT used up, the hint names Opus, not the Jetson", () => {
+  const fableAndGpt = shares({ limits: [week(20), week(55, { model: "fable" })] }, { limits: [week(60, { resets_at: at(22, 8) })] });
+  expect(shareUsedUp(fableAndGpt, fable, models, NOW)).toBe(
+    "FTC CAD has used its 50% of Fable this week. Starts again Mon 9:00. Pick another Claude model, such as Opus.",
+  );
+  // Only a model of the other plan is free.
+  const gptOnly = shares({ limits: [week(50)] });
+  expect(shareUsedUp(gptOnly, fable, models, NOW)).toBe(
+    "FTC CAD has used its 50% of Claude this week. Starts again Mon 9:00. Pick a GPT model, or change the share on the Jetson.",
+  );
+});
+
+test("a refusal whose time has passed says that the share started again", () => {
+  const later = new Date(2026, 11, 21, 9, 2).getTime();
+  expect(refusalText(refused(), models, later)).toBe("FTC CAD's share of Claude started again at 9:00.");
+  expect(refusalText(refused({ model: "fable", window: "session", resets_at: at(17, 15, 10) }), models, at17(15, 11))).toBe(
+    "FTC CAD's share of Fable started again at 15:10.",
+  );
+  const job = { reason: "FTC CAD has used its 50% of Claude this week.", refusal: refused(), endedAt: NOW };
+  expect(failureOf(job, models, null, later).text).toBe("FTC CAD's share of Claude started again at 9:00.");
+});
+
+const at17 = (hour: number, minute: number) => new Date(2026, 11, 17, hour, minute).getTime();

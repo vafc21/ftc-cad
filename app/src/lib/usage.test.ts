@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { MODELS } from "../testingServer";
 import { toModels } from "./serverClient";
@@ -11,6 +12,8 @@ import {
   ftcCadSummary,
   ftcCadUsageFor,
   leftForFtcCad,
+  usedUpWords,
+  windowWords,
 } from "./usage";
 
 const models = toModels(MODELS);
@@ -350,7 +353,7 @@ test("the list has a row for every limit of every plan", () => {
   expect(list(first, second)).toMatchObject({ title: "Left on your plans", checked: "Checked 4 min ago." });
 
   const session = { ...second, age_s: 7200, limits: [limit(5, { window: "session", resets_at: null })] };
-  expect(texts(list(session))).toEqual(["GPT, this session: 95% left"]);
+  expect(texts(list(session))).toEqual(["GPT, 5 hours: 95% left"]);
   expect(list(first, session)).toMatchObject({ checked: "Checked: Claude 4 min ago, GPT 2 h ago." });
   const unknown = { ...second, age_s: null, checked_at: null, limits: [] };
   expect(texts(list(unknown))).toEqual(["GPT / usage not known"]);
@@ -359,4 +362,30 @@ test("the list has a row for every limit of every plan", () => {
   expect(list({ ...first, share: 50 }, { ...unknown, share: 50 })).toMatchObject({
     plans: "Your plans: Claude 62% left · GPT not known",
   });
+});
+
+// ---- the same words as the server's (protocol/fixtures/words/share.json, server/tests/test_words.py) ----
+
+interface WindowCase {
+  window: Limit["window"];
+  end: string | null;
+  words: string;
+}
+interface UsedUpCase {
+  share: number;
+  name: string;
+  window: Limit["window"];
+  end: string | null;
+  text: string;
+}
+const WORDS: { windows: WindowCase[]; used_up: UsedUpCase[] } = JSON.parse(
+  readFileSync(new URL("../../../protocol/fixtures/words/share.json", import.meta.url), "utf8"),
+);
+
+test.for(WORDS.windows)("the window $window, ending $end, has the server's words", ({ window, end, words }) => {
+  expect(windowWords(window, end)).toBe(words);
+});
+
+test.for(WORDS.used_up)("a used up share reads as the server's: $text", ({ share, name, window, end, text }) => {
+  expect(usedUpWords(share, name, window, end)).toBe(text);
 });

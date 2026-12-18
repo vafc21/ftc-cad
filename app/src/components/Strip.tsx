@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { whatChanged } from "../lib/changes";
 import { count, minutes } from "../lib/format";
-import type { JobState } from "../lib/protocol";
+import type { JobState, Refusal } from "../lib/protocol";
 import { type FailureText, NOT_STARTED, STILL_IN_BOX } from "../lib/failure";
 import { type Job, type Proposal, type SessionState, baseReport, isFinal, isStillInBox } from "../state/session";
 import type { Workspace, WorkspaceState } from "../state/workspace";
@@ -25,6 +25,8 @@ interface Props {
   onToMessage: () => void;
   /** How a failed job reads. */
   failure: (job: Job) => FailureText;
+  /** A refusal at FTC CAD's share in words, at the time it is read. */
+  refused: (refusal: Refusal) => string;
   /** The plan that a job runs on, such as "Claude". `null` if it is not known. */
   planOf: (job: Job) => string | null;
   /** A message can be sent now. */
@@ -56,9 +58,13 @@ const SEEN = {
 };
 
 export function Strip(props: Props) {
-  const { session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided, onToMessage, failure, planOf, canSend } =
+  const { session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided, onToMessage, failure, refused, planOf } =
     props;
-  const { isSending, job, proposal, notice, newer, draft, canRetry } = session;
+  const { canSend } = props;
+  const { isSending, job, proposal, newer, draft, canRetry, refusal } = session;
+  // Drawn again each minute, so that a refusal whose time has passed says that its share started again.
+  useMinutes(refusal ?? job?.refusal);
+  const notice = refusal && session.notice ? `${NOT_STARTED} ${refused(refusal)} ${STILL_IN_BOX}` : session.notice;
   const isOn = connection === "on";
   const trouble = connection === "off" || connection === "no_tailscale" ? connection : null;
   const isRunning = !isSending && !!job && !isFinal(job.state);

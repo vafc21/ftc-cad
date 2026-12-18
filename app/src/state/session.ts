@@ -124,6 +124,11 @@ export interface SessionState {
   doubtful?: Sent;
   /** Why the last step did not work, for the user. */
   notice?: string;
+  /**
+   * The server's refusal at FTC CAD's share that `notice` tells of, so that it is said at the time it is
+   * read: a time that has passed is not said as still to come. It goes with its notice.
+   */
+  refusal?: Refusal;
   /** The server could not check FTC CAD's share, and the box holds the message it did not start. */
   canRetry?: boolean;
   /** The change of the job that was undone last, until the next message or another project. */
@@ -147,7 +152,7 @@ export type SessionEvent =
   | { type: "typed"; projectId: string; text: string }
   | { type: "sent"; projectId: string; model: string; effort: Effort }
   /** The server did not take the message that is on its way, or did not answer it. */
-  | { type: "refused" | "unanswered"; notice: string; canRetry?: boolean }
+  | { type: "refused" | "unanswered"; notice: string; canRetry?: boolean; refusal?: Refusal }
   /** The same, because another job runs in its project. It may have shown up as the job of this message. */
   | { type: "refusedForJob"; notice: string }
   | { type: "stopping"; projectId: string }
@@ -194,13 +199,18 @@ export const baseReport = ({ proposal, version, report }: SessionState): Report 
 export const CONFLICT = "This project changed on another laptop. Your change was not saved over it.";
 
 export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
+  /** A refusal goes with the notice that tells of it. */
+  const withNotice = (session: SessionState, changed: SessionState): SessionState =>
+    changed.refusal && changed.notice !== session.notice && event.type !== "refused"
+      ? { ...changed, refusal: undefined }
+      : changed;
   const change = (projectId: string, next: (session: SessionState) => SessionState): Sessions => {
     const session = sessions[projectId] ?? empty(projectId);
-    const changed = next(session);
+    const changed = withNotice(session, next(session));
     return changed === session ? sessions : { ...sessions, [projectId]: changed };
   };
   const changeAll = (next: (session: SessionState) => SessionState): Sessions =>
-    Object.fromEntries(Object.entries(sessions).map(([id, session]) => [id, next(session)]));
+    Object.fromEntries(Object.entries(sessions).map(([id, session]) => [id, withNotice(session, next(session))]));
 
   switch (event.type) {
     case "message": {
@@ -247,7 +257,8 @@ export function reduce(sessions: Sessions, event: SessionEvent): Sessions {
         if (!s.isSending) return s;
         if (event.type === "unanswered") return { ...s, isSending: false, notice };
         const canRetry = event.type === "refused" ? event.canRetry : undefined;
-        return { ...s, isSending: false, sent: s.doubtful, doubtful: undefined, notice, canRetry };
+        const refusal = event.type === "refused" ? event.refusal : undefined;
+        return { ...s, isSending: false, sent: s.doubtful, doubtful: undefined, notice, canRetry, refusal };
       });
     case "stopping":
       return change(event.projectId, (s) => withJob(s, { isStopping: true }));

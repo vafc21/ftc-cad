@@ -1,16 +1,18 @@
-import { type KeyboardEvent, useRef, useState } from "react";
+import { type KeyboardEvent, useRef } from "react";
 import { flushSync } from "react-dom";
 import type { FailureText } from "../lib/failure";
 import { type Job, type SessionState, isFinal } from "../state/session";
 import { type Workspace, type WorkspaceState, openSession, shareHint, whyNotSend } from "../state/workspace";
 import { failureOf } from "../lib/failure";
-import { planLabel } from "../lib/usage";
+import type { Refusal } from "../lib/protocol";
+import { planLabel, refusalText } from "../lib/usage";
 import { Chat } from "./Chat";
 import type { View } from "./Design";
 import { ModelPicker } from "./ModelPicker";
 import { Strip } from "./Strip";
 import { Trouble } from "./Trouble";
 import { UsageLine } from "./UsageLine";
+import { useMinutes } from "./useMinutes";
 
 interface Props {
   state: WorkspaceState;
@@ -26,6 +28,7 @@ interface Props {
 export function AssistantPanel({ state, workspace, view = null, onOpenSettings, onProjects }: Props) {
   const session = openSession(state);
   const failure = (job: Job) => failureOf(job, state.models, state.usage, Date.now());
+  const refused = (refusal: Refusal) => refusalText(refusal, state.models, Date.now());
   const { connection, isOpening, models, model, usage } = state;
   const planOf = (job: Job) => {
     const cli = models.find(({ id }) => id === job.model)?.cli;
@@ -64,7 +67,15 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings, 
         </>
       )}
       {session && (
-        <Dock session={session} state={state} workspace={workspace} view={view} failure={failure} planOf={planOf} />
+        <Dock
+          session={session}
+          state={state}
+          workspace={workspace}
+          view={view}
+          failure={failure}
+          refused={refused}
+          planOf={planOf}
+        />
       )}
       {session && <UsageLine usage={usage} model={models.find(({ id }) => id === model)} />}
     </aside>
@@ -113,25 +124,25 @@ type DockProps = {
   session: SessionState;
   view: View | null;
   failure: (job: Job) => FailureText;
+  refused: (refusal: Refusal) => string;
   planOf: (job: Job) => string | null;
 } & Pick<Props, "state" | "workspace">;
 
-function Dock({ session, state, workspace, view, failure, planOf }: DockProps) {
+function Dock({ session, state, workspace, view, failure, refused, planOf }: DockProps) {
   const { draft, isSending, job, proposal } = session;
   const dock = useRef<HTMLDivElement>(null);
   const message = useRef<HTMLTextAreaElement>(null);
-  const [isInBox, setIsInBox] = useState(false);
   const isOn = state.connection === "on";
-  const now = Date.now();
+  // Drawn again each minute, so that the hint and Send follow a window that starts again.
+  const now = useMinutes(state.usage);
   const blocked = whyNotSend(state, now);
   const isRunning = !!job && !isFinal(job.state);
   const hasText = draft.trim() !== "";
-  // FTC CAD's share is told before anything is typed, so that nobody types for nothing.
+  // FTC CAD's share is told before anything is typed, so that nobody types for nothing. It stays
+  // while the focus goes to the model button that it points to.
   const isShare = blocked !== null && blocked === shareHint(state, now);
   // Only when somebody wants to send. Without a connection the reason is above the block.
   const hint = (hasText || isShare) && !isSending && isOn ? blocked : null;
-  // Screen readers get the share hint with the box; the screen shows it once the box has the focus.
-  const isHintShown = hint !== null && (hasText || isInBox);
 
   function sendWithEnter(event: KeyboardEvent) {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -161,6 +172,7 @@ function Dock({ session, state, workspace, view, failure, planOf }: DockProps) {
         onDecided={backToMessage}
         onToMessage={toMessage}
         failure={failure}
+        refused={refused}
         planOf={planOf}
         canSend={blocked === null}
       />
@@ -174,13 +186,11 @@ function Dock({ session, state, workspace, view, failure, planOf }: DockProps) {
         onChange={(event) => workspace.type(event.target.value)}
         onKeyDown={sendWithEnter}
         onFocus={() => {
-          setIsInBox(true);
           if (isShare) void workspace.refreshUsage(); // the share may have been changed on the Jetson
         }}
-        onBlur={() => setIsInBox(false)}
       />
       {hint && (
-        <p className={isHintShown ? "hint" : "hint for-readers"} id="send-hint">
+        <p className="hint" id="send-hint">
           {hint}
         </p>
       )}

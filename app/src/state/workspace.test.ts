@@ -1493,6 +1493,27 @@ test("the usage is asked for after connecting and for the list, and not on a tim
   expect(usageRequests()).toBe(2);
 });
 
+test("a refusal at FTC CAD's share asks for the usage again, and keeps the refusal to say it later", async () => {
+  await started();
+  workspace.type("make a plate");
+  const before = usageRequests();
+  workspace.send();
+  const refusal = { kind: "share_used", cli: "claude", share: 50, window: "week", model: null, used: 50, resets_at: new Date(Date.now() + 60_000).toISOString() } as const;
+  server.send({ type: "error", message: "FTC CAD has used its 50% of Claude this week.", refusal });
+  await seconds(0);
+  expect(usageRequests()).toBe(before + 1);
+  expect(session().refusal).toEqual(refusal);
+  // Another refusal, or typing, takes it away with its sentence.
+  workspace.type("make a plate with a hole");
+  expect(session()).toMatchObject({ notice: undefined, refusal: undefined });
+  // A refusal for another reason asks for nothing.
+  workspace.send();
+  server.send({ type: "error", message: "This project already has a job running." });
+  await seconds(0);
+  expect(usageRequests()).toBe(before + 1);
+  expect(session().refusal).toBeUndefined();
+});
+
 const aged = (age_s: number | null) =>
   plansNow().map((plan) => ({ ...plan, age_s, ...(age_s === null && { checked_at: null, limits: [] }) }));
 

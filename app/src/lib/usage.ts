@@ -47,13 +47,38 @@ const OLD_S = 60 * 60;
 const UNKNOWN = "usage not known";
 /** For a server that can't tell. */
 export const PLANS: Record<string, string> = { claude: "Claude", codex: "GPT" };
-const WINDOWS = { session: "this session", day: "today", week: "this week", month: "this month", other: "" };
+/**
+ * The words for a window, the same as the server's (server/src/ftccad_server/words.py). Both sides test
+ * them against protocol/fixtures/words/share.json.
+ */
+const NAMED: Partial<Record<Limit["window"], string>> = { day: "today", week: "this week", month: "this month" };
+/** A window the plan gives no name. */
+const OTHER = "one of its limits";
 const isLong = ({ window }: Limit) => window === "week" || window === "month";
+
+/**
+ * For a sentence, such as "this week" or "in the 5 hours until 15:10". `end`: the window's end, as
+ * `moment` writes it. Only the 5 hours name it: the others say "Starts again" where they need it.
+ */
+export function windowWords(window: Limit["window"], end: string | null): string {
+  if (window === "session") return `in the 5 hours${end ? ` until ${end}` : ""}`;
+  return NAMED[window] ?? `in ${OTHER}`;
+}
+
+/** Such as "FTC CAD has used its 50% of Claude in the 5 hours until 15:10." */
+export const usedUpWords = (share: number, name: string, window: Limit["window"], end: string | null) =>
+  `FTC CAD has used its ${share}% of ${name} ${windowWords(window, end)}.`;
 
 /** Such as "this week" or "until 18:05", for a label like "Claude, this week". */
 function windowName(limit: Limit, now: number): string {
-  if (isLong(limit) || limit.resets_at === null) return WINDOWS[limit.window];
-  return `until ${moment(Date.parse(limit.resets_at), now)}`;
+  if (!isLong(limit) && limit.resets_at !== null) return `until ${moment(Date.parse(limit.resets_at), now)}`;
+  return limit.window === "session" ? "5 hours" : (NAMED[limit.window] ?? OTHER);
+}
+
+/** Such as "this week", "until 18:05" or "in the 5 hours", to follow "Your plan has 6% left". */
+function windowAfterLeft(limit: Limit, now: number): string {
+  if (!isLong(limit) && limit.resets_at !== null) return windowName(limit, now);
+  return windowWords(limit.window, null);
 }
 
 const withWindow = (label: string, limit: Limit, now: number) =>
@@ -246,7 +271,7 @@ export function ftcCadRows(usage: Usage, models: Model[], now: number) {
       }
       let first: string | null = null;
       if (share < 100 && leftOf(limit) < share - used) {
-        first = ["Your plan has", amountOf(leftOf(limit)), windowName(limit, now)].filter(Boolean).join(" ");
+        first = ["Your plan has", amountOf(leftOf(limit)), windowAfterLeft(limit, now)].join(" ");
       } else if (share < 100 && used > 0) {
         first = `FTC CAD used ${used} of its ${share}`;
       }
@@ -317,20 +342,29 @@ export function ftcCadSummary(usage: Usage | null, models: Model[], now: number)
 
 // ---- at FTC CAD's share ----
 
-/** Such as "FTC CAD has used its 50% of Claude this week. Starts again Mon 9:00." */
+/**
+ * Such as "FTC CAD has used its 50% of Claude this week. Starts again Mon 9:00." The 5 hours name their
+ * end already.
+ */
 function usedText(share: number, name: string, window: Limit["window"], resetsAt: number | null, now: number): string {
-  const again = resetsAt === null ? "" : ` Starts again ${moment(resetsAt, now)}.`;
-  return `FTC CAD has used its ${share}% of ${[name, WINDOWS[window]].filter(Boolean).join(" ")}.${again}`;
+  const end = resetsAt === null ? null : moment(resetsAt, now);
+  const again = end === null || window === "session" ? "" : ` Starts again ${end}.`;
+  return `${usedUpWords(share, name, window, end)}${again}`;
 }
 
-/** Why the server did not start a job, in this computer's time, without "Not started:". */
+/**
+ * Why the server did not start a job, in this computer's time, without "Not started:". Once its window
+ * has started again, it says so in place of a time that has passed.
+ */
 export function refusalText(refusal: Refusal, models: Model[], now: number): string {
   const plan = PLANS[refusal.cli] ?? refusal.cli;
   if (refusal.kind === "share_unknown") return `FTC CAD can't check its share of ${plan} right now. Try again in a few minutes.`;
   if (!refusal.window || refusal.share === 0) return notAllowed({ label: plan });
   const model = models.find(({ id }) => id === refusal.model);
   const name = !refusal.model ? plan : model ? shortName(model) : refusal.model;
-  const resetsAt = refusal.resets_at ? Date.parse(refusal.resets_at) : null;
+  const parsed = refusal.resets_at ? Date.parse(refusal.resets_at) : NaN;
+  const resetsAt = Number.isNaN(parsed) ? null : parsed;
+  if (resetsAt !== null && resetsAt <= now) return `FTC CAD's share of ${name} started again at ${moment(resetsAt, now)}.`;
   return usedText(refusal.share, name, refusal.window, resetsAt, now);
 }
 
@@ -364,11 +398,16 @@ export function shareUsedUp(usage: Usage | null, model: Model, models: Model[], 
   const own = usedUpFor(usage, model, now);
   if (!own) return null;
   const others = models.filter(({ cli }) => cli !== model.cli);
-  const free = others.find((other) => !usedUpFor(usage, other, now));
-  if (free) return `${own.text} Pick a ${planLabel(usage, free.cli)} model, or change the share on the Jetson.`;
-  if (others.length === 0 || models.some((other) => !usedUpFor(usage, other, now))) {
-    return `${own.text} ${CHANGE_SHARE.text}`;
+  const isFree = (other: Model) => other.id !== model.id && !usedUpFor(usage, other, now);
+  // A model of the same plan first: it keeps Vlad on the plan he picked.
+  const same = models.find((other) => other.cli === model.cli && isFree(other));
+  const other = others.find(isFree);
+  if (same) {
+    const also = other ? `, or a ${planLabel(usage, other.cli)} model` : "";
+    return `${own.text} Pick another ${planLabel(usage, model.cli)} model, such as ${shortName(same)}${also}.`;
   }
+  if (other) return `${own.text} Pick a ${planLabel(usage, other.cli)} model, or change the share on the Jetson.`;
+  if (others.length === 0) return `${own.text} ${CHANGE_SHARE.text}`;
   // Each plan starts again when the first of its models may be used again.
   const clis = [...new Set([model.cli, ...others.map(({ cli }) => cli)])];
   const times = clis.flatMap((cli) => {
