@@ -106,6 +106,7 @@ const limit = object<Limit>({
   model: maybe(text) as Check<string | null>,
   used_percent: percent,
   resets_at: maybe(time) as Check<string | null>,
+  ftccad_used: maybe((value): value is number => whole(value) && value >= 0),
 });
 const plan = object<Plan>({
   cli: text,
@@ -113,6 +114,7 @@ const plan = object<Plan>({
   checked_at: maybe(time) as Check<string | null>,
   age_s: maybe((value): value is number => whole(value) && value >= 0) as Check<number | null>,
   limits: list(limit),
+  share: maybe((value): value is number => whole(value) && value >= 0 && value <= 100),
 });
 
 /** A server that does not know ranks, or ranks that make no sense, must not cost the model itself. */

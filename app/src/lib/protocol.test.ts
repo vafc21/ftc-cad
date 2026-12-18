@@ -19,6 +19,22 @@ test.for(files)("the fixture %s parses, for its own side only", (file) => {
   expect(other(text)).toBeNull();
 });
 
+test("every fixture parses, also the refusal and checking ones", () => {
+  for (const file of ["error.share.json", "job.state.refused.json", "job.state.checking.json"]) {
+    expect(files).toContain(file);
+    expect(parseServerMessage(read(file))).toEqual(fixture(file));
+  }
+  expect(parseServerMessage(read("error.share.json"))).toMatchObject({
+    refusal: { kind: "share_used", cli: "claude", share: 50, window: "week", model: "fable", used: 52 },
+  });
+  expect(parseServerMessage(read("job.state.checking.json"))).toMatchObject({ state: "checking" });
+  // A refusal that only says what it is, as the server leaves out what is not set.
+  expect(parseServerMessage(read("job.state.refused.json"))).toMatchObject({
+    state: "failed",
+    refusal: { kind: "share_unknown", cli: "claude", share: 50 },
+  });
+});
+
 test("there is a fixture for every type of message", () => {
   const types = new Set(files.map((file) => fixture(file).type));
   expect([...types].sort()).toEqual(
@@ -55,6 +71,16 @@ test.for([
   ["tool.call.json", "source", ["a"]],
   ["tool.call.json", "call_id", 7],
   ["error.json", "message", undefined],
+  ["error.share.json", "refusal", "share used"],
+  ["error.share.json", "refusal.kind", "tired"],
+  ["error.share.json", "refusal.share", 120],
+  ["error.share.json", "refusal.share", 49.5],
+  ["error.share.json", "refusal.cli", undefined],
+  ["error.share.json", "refusal.window", "year"],
+  ["error.share.json", "refusal.used", -1],
+  ["error.share.json", "refusal.resets_at", "Monday"],
+  ["job.state.refused.json", "refusal.kind", undefined],
+  ["job.state.refused.json", "refusal.model", 5],
 ] as const)("%s with %s = %j is refused", ([file, path, value]) => {
   expect(parseServerMessage(changed(file, path, value))).toBeNull();
 });
@@ -63,6 +89,8 @@ test("what is optional may be missing or null, and unknown fields do no harm", (
   for (const value of [undefined, null]) {
     expect(parseServerMessage(changed("job.state.json", "reason", value))).not.toBeNull();
     expect(parseServerMessage(changed("job.text.json", "reset", value))).not.toBeNull();
+    expect(parseServerMessage(changed("error.share.json", "refusal", value))).not.toBeNull();
+    expect(parseServerMessage(changed("error.share.json", "refusal.resets_at", value))).not.toBeNull();
   }
   expect(parseServerMessage(changed("job.state.json", "since", "2027"))).not.toBeNull();
 });

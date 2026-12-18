@@ -6,6 +6,7 @@
  */
 import type { EngineError, Report } from "./engine";
 import { type Check, flag, list, matches, maybe, number, object, oneOf, table, text, whole } from "./shape";
+import type { Limit } from "./usage";
 
 export type Effort = "medium" | "high" | "max";
 export type View = "iso" | "front" | "top" | "right";
@@ -49,12 +50,33 @@ export type ClientMessage = JobStart | JobStop | JobDismiss | ToolResult;
 
 // ---- server to app ----
 
+/**
+ * Why a job may not start, for the app to say in its own words. share_used: FTC CAD has used its share of
+ * `window` (for all models when `model` is null); without a window the share is 0. share_unknown: the
+ * plan's usage can't be read now.
+ */
+export interface Refusal {
+  kind: "share_used" | "share_unknown";
+  /** The plan, such as "claude" or "codex". */
+  cli: string;
+  /** In percent. */
+  share: number;
+  window?: Limit["window"] | null;
+  model?: string | null;
+  /** What FTC CAD used of it, in whole percent. */
+  used?: number | null;
+  /** UTC. `null`: the window does not start again by time. */
+  resets_at?: string | null;
+}
+
 export interface JobStateMessage {
   type: "job.state";
   job_id: string;
   project_id: string;
   state: JobState;
   reason?: string | null;
+  /** The job ended `failed` without starting, at FTC CAD's share. `reason` says it in words. */
+  refusal?: Refusal | null;
 }
 
 export interface JobText {
@@ -87,6 +109,8 @@ export interface JobProposal {
 export interface ErrorMessage {
   type: "error";
   message: string;
+  /** A job was not started at FTC CAD's share. `message` says it in words. */
+  refusal?: Refusal | null;
 }
 
 export type ServerMessage = JobStateMessage | JobText | ToolCall | JobProposal | ErrorMessage;
@@ -109,6 +133,16 @@ const report = object<Report>({
   connections: whole,
 });
 
+const refusal = object<Refusal>({
+  kind: oneOf("share_used", "share_unknown"),
+  cli: text,
+  share: (value): value is number => whole(value) && value >= 0 && value <= 100,
+  window: maybe(oneOf("session", "day", "week", "month", "other")),
+  model: maybe(text),
+  used: maybe((value): value is number => whole(value) && value >= 0),
+  resets_at: maybe((value): value is string => text(value) && !Number.isNaN(Date.parse(value))),
+});
+
 const picture = object<Picture>({ view: oneOf("iso", "front", "top", "right"), png_base64: text });
 
 type Checks<M extends { type: string }> = { [T in M["type"]]: Check<Extract<M, { type: T }>> };
@@ -120,6 +154,7 @@ const SERVER: Checks<ServerMessage> = {
     project_id: uuid,
     state: oneOf("queued", "checking", "running", "waiting_laptop", "done", "failed", "stopped"),
     reason: maybe(text),
+    refusal: maybe(refusal),
   }),
   "job.text": object<JobText>({ type: oneOf("job.text"), job_id: uuid, text, reset: maybe(flag) }),
   "tool.call": object<ToolCall>({
@@ -138,7 +173,7 @@ const SERVER: Checks<ServerMessage> = {
     source: text,
     report,
   }),
-  error: object<ErrorMessage>({ type: oneOf("error"), message: text }),
+  error: object<ErrorMessage>({ type: oneOf("error"), message: text, refusal: maybe(refusal) }),
 };
 
 const engineError = object<EngineError>({

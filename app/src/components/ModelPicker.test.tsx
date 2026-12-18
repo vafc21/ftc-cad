@@ -14,6 +14,26 @@ const models = toModels(MODELS);
 const usage = { plans: plansNow() as any, receivedAt: Date.now() };
 const state = { models, model: "opus" as string | null, effort: "high" as Effort, usage };
 
+/** As in the spec's mock-up: FTC CAD may use 50% of each limit. */
+function shares(change: { claude?: object[] } = {}) {
+  const [claude, gpt] = plansNow() as any[];
+  const in5Hours = new Date(Date.now() + 5 * 3_600_000).toISOString();
+  const limits = change.claude ?? [
+    { ...claude.limits[0], ftccad_used: 31 },
+    { ...claude.limits[1], ftccad_used: 40 },
+    { window: "session", model: null, used_percent: 30, resets_at: in5Hours, ftccad_used: 4 },
+  ];
+  return {
+    plans: [
+      { ...claude, share: 50, limits },
+      { ...gpt, share: 50, limits: [{ ...gpt.limits[0], ftccad_used: 0 }] },
+    ],
+    receivedAt: Date.now(),
+  };
+}
+const COMMAND =
+  "Only on the Jetson: sudo ftccad-server limit 50 (both plans), or sudo ftccad-server limit claude 60 (one plan)";
+
 beforeEach(() => {
   choose.mockReset();
   refreshUsage.mockReset();
@@ -154,13 +174,84 @@ test("while a job runs, another choice is for the next one", async () => {
 });
 
 test("the list says what is left on all plans", async () => {
-  await render(<Dock />);
+  await render(<Dock />); // an older server, which knows no shares
   await open();
   for (const text of ["Left on your plans", "Claude, this week", "62% left", "41% left", "88% left"]) {
     await expect.element(list.getByText(text)).toBeVisible();
   }
-  const note = "Anything else you do on these plans counts too. Checked 4 min ago.";
-  await expect.element(list.getByText(note)).toBeVisible();
+  await expect.element(list.getByText("Checked 4 min ago.", { exact: true })).toBeVisible();
+  expect(list.getByText(/Anything else you do/).query()).toBeNull();
+  expect(list.getByText(/Change the share|Your plans/).query()).toBeNull(); // there is none to change
+});
+
+test("the list says what is left for FTC CAD at its top and keeps it there while it scrolls", async () => {
+  await page.viewport(911, 480);
+  await render(<Dock usage={shares()} />);
+  await open();
+  const summary = list.getByText("Left for FTC CAD: Claude 19% · Fable 10% · GPT 50%");
+  await expect.element(summary).toBeVisible();
+  const speed = list.element().querySelector(".speed")!.getBoundingClientRect();
+  expect(summary.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(speed.bottom);
+  expect(summary.element().getBoundingClientRect().top).toBeLessThan(speed.bottom + 20);
+
+  const box = list.element();
+  expect(box.scrollHeight).toBeGreaterThan(box.clientHeight); // it scrolls inside
+  box.scrollTop = box.scrollHeight;
+  await vi.waitFor(() => expect(speed.top - box.querySelector(".speed")!.getBoundingClientRect().top).toBeGreaterThan(50));
+  const top = box.getBoundingClientRect().top;
+  const kept = summary.element().getBoundingClientRect();
+  expect(kept.top).toBeGreaterThanOrEqual(top);
+  expect(kept.top).toBeLessThanOrEqual(top + 2);
+  // Nothing that scrolls under it shows through.
+  for (const x of [box.getBoundingClientRect().left + 4, kept.left + 30, kept.right - 4]) {
+    const hit = document.elementFromPoint(x, kept.top + kept.height / 2)!;
+    expect(summary.element().contains(hit) || hit === summary.element()).toBe(true);
+  }
+  await expect.element(list.getByText("Change the share on the Jetson.")).toBeVisible();
+});
+
+test("the tooltip of 'Change the share on the Jetson.' has the command", async () => {
+  await render(<Dock usage={shares()} />);
+  await open();
+  await expect.element(list.getByText("FTC CAD may use 50% of each limit")).toBeVisible();
+  await expect.element(list.getByText("Your plans: Claude 62% left · GPT 88% left")).toBeVisible();
+  const change = list.getByText("Change the share on the Jetson.");
+  await expect.element(change).toBeVisible();
+  expect(change.element().getAttribute("title")).toBe(COMMAND);
+  expect(change.element().parentElement!.textContent).toBe("Checked 4 min ago. Change the share on the Jetson.");
+  expect(list.element().textContent).not.toContain("sudo"); // only Vlad can use it, on the Jetson
+  expect(list.getByText(/Anything else you do/).query()).toBeNull();
+});
+
+test("at 256 pixels nothing in a share row is cut", async () => {
+  await page.viewport(911, 480);
+  const [claude] = plansNow() as any[];
+  const usage = shares({
+    claude: [
+      { ...claude.limits[0], ftccad_used: 52 }, // over the share
+      { ...claude.limits[1], used_percent: 94, ftccad_used: 31 }, // the plan has less left
+      { window: "session", model: null, used_percent: 30, resets_at: new Date(Date.now() + 3_600_000).toISOString(), ftccad_used: 4 },
+    ],
+  });
+  await render(<Dock usage={usage} />);
+  await open();
+  const box = list.element();
+  box.style.width = `${256 + 2 * 12 + 2}px`; // 256 inside its padding and border
+  const plans = box.querySelector(".plans")!;
+  await vi.waitFor(() => expect(plans.getBoundingClientRect().width).toBe(256));
+  const usedUp = list.getByText(/^Claude, this week: 0% left\. FTC CAD used 52 of its 50 · starts again /);
+  await expect.element(usedUp).toBeVisible();
+  await expect.element(list.getByText(/^Your plan has 6% left this week$/)).toBeVisible();
+  await expect.element(list.getByText("FTC CAD used 4 of its 50")).toBeVisible();
+  const right = plans.getBoundingClientRect().right;
+  for (const cell of plans.querySelectorAll(":scope > p, :scope > p > *")) {
+    expect(cell.scrollWidth, cell.textContent!).toBeLessThanOrEqual(cell.clientWidth);
+    expect(cell.getBoundingClientRect().right, cell.textContent!).toBeLessThanOrEqual(right + 0.5);
+  }
+  // The row at the share is in the warning colour, as the amount of a low one, and says so in words.
+  const low = list.getByText("6% left", { exact: true }).element();
+  expect(getComputedStyle(usedUp.element()).color).toBe(getComputedStyle(low).color);
+  expect(getComputedStyle(usedUp.element()).color).not.toBe(getComputedStyle(plans).color);
 });
 
 test("a server that knows neither ranks nor usage still gives a list", async () => {
@@ -179,7 +270,7 @@ test("an old reading is grey in the short line too", async () => {
   const old = { ...usage, receivedAt: Date.now() - 2 * 3_600_000 };
   await render(<Dock usage={old} />);
   await open();
-  const summary = list.getByText(/^Left: .* · 2 h ago$/);
+  const summary = list.getByText(/^Left for FTC CAD: .* · 2 h ago$/);
   await expect.element(summary).toBeVisible();
   expect(summary.element().classList.contains("old")).toBe(true);
   const amount = summary.element().querySelector("b")!;
@@ -210,21 +301,21 @@ test.for([
   expect(box.right).toBeLessThanOrEqual(width);
   expect(box.width).toBe(296);
   expect(box.height).toBeGreaterThan(200);
-  const summary = list.getByText("Left: Claude 62% · Fable 41% · GPT 88% · 4 min ago");
+  // What is left is told right under the speed, also when the plans are below the cut.
+  const summary = list.getByText("Left for FTC CAD: Claude 62% · Fable 41% · GPT 88%");
+  await expect.element(summary).toBeVisible();
+  const speed = list.element().querySelector(".speed")!.getBoundingClientRect();
+  expect(summary.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(speed.bottom);
+  expect(summary.element().getBoundingClientRect().top).toBeLessThan(speed.bottom + 20);
   if (height > 560) {
     const stop = page.getByRole("button", { name: "Stop" }).element().getBoundingClientRect();
     expect(box.bottom).toBeLessThanOrEqual(stop.top);
     expect(list.element().scrollHeight).toBeLessThanOrEqual(list.element().clientHeight + 1);
-    expect(summary.element().checkVisibility()).toBe(false);
     expect(list.element()).not.toHaveClass("cramped");
   } else {
-    // The plans are below the cut, so what is left is told right under the speed.
     expect(list.element().scrollHeight).toBeGreaterThan(list.element().clientHeight);
-    await expect.element(summary).toBeVisible();
-    const speed = list.element().querySelector(".speed")!.getBoundingClientRect();
-    expect(summary.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(speed.bottom);
-    expect(summary.element().getBoundingClientRect().top).toBeLessThan(speed.bottom + 20);
-    expect(list.element()).toHaveClass("cramped"); // with a fade at the bottom edge
+    // Once it is shown: it opens before it is known whether all of it fits.
+    await expect.element(list).toHaveClass("cramped"); // with a fade at the bottom edge
     expect(getComputedStyle(list.element(), "::after").backgroundImage).toContain("gradient");
   }
 });

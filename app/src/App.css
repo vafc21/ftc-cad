@@ -767,13 +767,14 @@ input[aria-invalid="true"] {
   gap: 8px;
 }
 
+/* What is left for FTC CAD stays at the top while the list scrolls under it. */
 .models .summary {
-  display: none;
-  margin-top: -4px;
-}
-
-.models.cramped .summary {
-  display: block;
+  position: sticky;
+  top: -12px; /* over the padding */
+  z-index: 1;
+  padding: 4px 12px;
+  margin: -8px -12px -4px;
+  background: var(--surface);
 }
 
 /* As in the usage line: the numbers stand out, unless they are old. */
@@ -936,7 +937,7 @@ input[aria-invalid="true"] {
   }
 }
 
-/* Rows such as "Claude, this week ▬ 62% left", with "until Mon 9:00" under the amount. */
+/* Rows such as "Claude, this week ▬ 19% left", with "FTC CAD used 31 of its 50" under them. */
 .plans {
   display: grid;
   grid-template-columns: fit-content(130px) 40px minmax(0, 1fr);
@@ -961,13 +962,31 @@ input[aria-invalid="true"] {
   text-overflow: ellipsis;
 }
 
-/* Under the bar and the amount, where a date fits. */
-.plans .usage .rest {
+.plans .usage .wide {
   grid-column: 2 / -1;
 }
 
-.plans .usage .wide {
-  grid-column: 2 / -1;
+/* The second line, as wide as the row, so that nothing in it is cut. */
+.plans .usage .detail {
+  grid-column: 1 / -1;
+  padding-left: 12px;
+}
+
+/* A row in words, such as at FTC CAD's share. */
+.plans .line {
+  display: block;
+}
+
+/* The words say it too. */
+.used-up {
+  color: var(--low);
+}
+
+/* Its tooltip has the command. */
+.command {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: help;
 }
 
 @keyframes appear {

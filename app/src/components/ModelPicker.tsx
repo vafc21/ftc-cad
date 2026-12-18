@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { type ModelRow, modelTable } from "../lib/models";
 import type { Effort } from "../lib/protocol";
 import type { Model } from "../lib/serverClient";
-import { type Usage, planRows, summaryOf } from "../lib/usage";
+import { CHANGE_SHARE, type ShareRow, type Usage, ftcCadRows, ftcCadSummary } from "../lib/usage";
 import type { Workspace, WorkspaceState } from "../state/workspace";
 import { UsageBar, usageClass } from "./UsageLine";
 import { useMinutes } from "./useMinutes";
@@ -135,7 +135,7 @@ export function ModelPicker({ state, workspace, running, dock, message }: Props)
 
 /**
  * Over the panel, which leaves the top bar free. If there is too little room, it scrolls inside: then
- * it is "cramped", which shows what is left at the top and fades the bottom edge.
+ * it is "cramped", which fades the bottom edge. What is left stays at the top.
  */
 function placeAbove(list: HTMLElement, dock: HTMLElement, message: HTMLElement): void {
   const { top, right } = dock.getBoundingClientRect();
@@ -152,12 +152,12 @@ function placeAbove(list: HTMLElement, dock: HTMLElement, message: HTMLElement):
 /** Read out in full below, so only for the eye. */
 function Summary({ usage, models }: { usage: Usage | null; models: Model[] }) {
   const now = useMinutes(usage);
-  const summary = summaryOf(usage, models, now);
+  const summary = ftcCadSummary(usage, models, now);
   if (!summary) return null;
   const { entries, age, isOld } = summary;
   return (
     <p className={isOld ? "summary small old" : "summary small"} aria-hidden="true">
-      Left:{" "}
+      Left for FTC CAD:{" "}
       {entries.map(({ name, amount }, i) => (
         <span key={name}>
           {i > 0 && " · "}
@@ -229,21 +229,41 @@ function spoken({ model, rank, score }: ModelRow): string {
 
 function Plans({ usage, models }: { usage: Usage; models: Model[] }) {
   const now = useMinutes(usage);
-  const { title, rows, checked } = planRows(usage, models, now);
+  const { title, rows, plans, checked } = ftcCadRows(usage, models, now);
   return (
     <div className="plans">
       <p>{title}</p>
       {rows.map((row, i) => (
-        <p key={i} className={usageClass(row)}>
-          <span className="name">{row.label}</span>
-          <UsageBar left={row.left} />
-          {row.amount !== null && <b>{row.amount}</b>}
-          {row.rest && <span className={row.amount === null ? "wide" : "rest"}>{row.rest}</span>}
-        </p>
+        <Row key={i} row={row} />
       ))}
-      <p className="small">
-        Anything else you do on these plans counts too. {checked}
-      </p>
+      {plans && <p className="small">{plans}</p>}
+      {(checked || plans) && (
+        <p className="small">
+          {checked}
+          {/* Only an older server has no shares, and nothing to change. */}
+          {plans && (
+            <>
+              {checked && " "}
+              <span className="command" title={CHANGE_SHARE.command}>
+                {CHANGE_SHARE.text}
+              </span>
+            </>
+          )}
+        </p>
+      )}
     </div>
+  );
+}
+
+/** Two lines: the label, the bar and the amount, then the detail. At the share, one line in words. */
+function Row({ row }: { row: ShareRow }) {
+  if (row.text) return <p className={`${usageClass(row)} line${row.isUsedUp ? " used-up" : ""}`}>{row.text}</p>;
+  return (
+    <p className={usageClass(row)}>
+      <span className="name">{row.label}</span>
+      <UsageBar left={row.left} />
+      {row.amount !== null && <b>{row.amount}</b>}
+      {row.detail && <span className={row.amount === null ? "wide" : "detail"}>{row.detail}</span>}
+    </p>
   );
 }

@@ -1,4 +1,4 @@
-/** Says in words how much is left of the plans that the models run on. */
+/** Says in words how much is left for FTC CAD of the plans that the models run on. */
 import type { Model } from "./serverClient";
 
 export interface Limit {
@@ -7,6 +7,8 @@ export interface Limit {
   model: string | null;
   used_percent: number;
   resets_at: string | null;
+  /** FTC CAD's own use of it, in whole percent. An older server leaves it out: 0. */
+  ftccad_used?: number | null;
 }
 
 export interface Plan {
@@ -17,6 +19,8 @@ export interface Plan {
   /** Seconds since then, when the server answered. `null` if it never could read the limits. */
   age_s: number | null;
   limits: Limit[];
+  /** FTC CAD may use this percent of each limit. An older server leaves it out: 100, the plan's own. */
+  share?: number | null;
 }
 
 export interface Usage {
@@ -111,46 +115,141 @@ const unknown = (label: string): UsageText => ({
   isOld: false,
 });
 
-/** One line for the plan of this model: the limit with the least left. */
-export function usageFor(usage: Usage | null, model: Model, now: number): UsageText {
-  const plan = usage?.plans.find(({ cli }) => cli === model.cli);
-  const planLabel = plan?.label ?? PLANS[model.cli] ?? model.label;
-  const limits = plan?.limits.filter((limit) => limit.model === null || limit.model === model.id) ?? [];
-  const age = plan && usage ? ageOf(plan, usage, now) : null;
-  if (!usage || !plan || age === null || limits.length === 0) return unknown(planLabel);
+const shareOf = ({ share }: Plan) => share ?? 100;
+const notAllowed = ({ label }: Plan) => `FTC CAD may not use ${label} (share set to 0).`;
 
-  const label = limits.some((limit) => limit.model !== null) ? shortName(model) : planLabel;
-  const known = limits.filter((limit) => !hasStartedAgain(limit, plan, usage, now));
-  if (known.length === 0) return { ...unknown(label), rest: startedAgainText(limits[0], now) };
-
-  const tightest = known.reduce((a, b) => (leftOf(b) < leftOf(a) ? b : a));
-  const left = leftOf(tightest);
-  const isOld = age > OLD_S;
-  const isLow = left <= LOW_PERCENT;
-  // A long window names its end only when little is left. A short one has it in the label.
-  const { resets_at } = tightest;
-  const until = isLow && isLong(tightest) && resets_at !== null ? `until ${moment(Date.parse(resets_at), now)}` : "";
-  const rest = [until, "·", agoText(age)].filter(Boolean).join(" ");
-  return { label: withWindow(label, tightest, now), left, amount: amountOf(left), rest, isLow: isLow && !isOld, isOld };
+/** In percent: the smaller of what is left of FTC CAD's share and of the plan. */
+export function leftForFtcCad(limit: Limit, share: number): number {
+  if (share >= 100) return leftOf(limit);
+  return Math.max(0, Math.min(share - (limit.ftccad_used ?? 0), leftOf(limit)));
 }
 
-/** Every limit of every plan, for the list of models. */
-export function planRows(usage: Usage, models: Model[], now: number) {
+type Tightest =
+  | { kind: "unknown"; text: UsageText }
+  | { kind: "not allowed"; name: string; plan: Plan }
+  | { kind: "known"; name: string; limit: Limit; left: number; age: number };
+
+/** The limit of this model's plan with the least left for FTC CAD. */
+function tightestFor(usage: Usage | null, model: Model, now: number): Tightest {
+  const plan = usage?.plans.find(({ cli }) => cli === model.cli);
+  const planLabel = plan?.label ?? PLANS[model.cli] ?? model.label;
+  if (plan && shareOf(plan) === 0) return { kind: "not allowed", name: planLabel, plan };
+  const limits = plan?.limits.filter((limit) => limit.model === null || limit.model === model.id) ?? [];
+  const age = plan && usage ? ageOf(plan, usage, now) : null;
+  if (!usage || !plan || age === null || limits.length === 0) return { kind: "unknown", text: unknown(planLabel) };
+
+  const name = limits.some((limit) => limit.model !== null) ? shortName(model) : planLabel;
+  const known = limits.filter((limit) => !hasStartedAgain(limit, plan, usage, now));
+  if (known.length === 0) return { kind: "unknown", text: { ...unknown(name), rest: startedAgainText(limits[0], now) } };
+  const share = shareOf(plan);
+  const leftIn = (limit: Limit) => leftForFtcCad(limit, share);
+  const limit = known.reduce((a, b) => (leftIn(b) < leftIn(a) ? b : a));
+  return { kind: "known", name, limit, left: leftIn(limit), age };
+}
+
+/** The usage line: what is left for FTC CAD of the plan of this model, such as "FTC CAD: 19% left · Claude, this week". */
+export function ftcCadUsageFor(usage: Usage | null, model: Model, now: number): UsageText {
+  const found = tightestFor(usage, model, now);
+  if (found.kind === "unknown") return found.text;
+  if (found.kind === "not allowed") return { ...unknown(notAllowed(found.plan)), rest: "" };
+  const { name, limit, left, age } = found;
+  const isOld = age > OLD_S;
+  const rest = ["·", withWindow(name, limit, now), ...(isOld ? ["·", agoText(age)] : [])].join(" ");
+  return { label: "FTC CAD:", left, amount: amountOf(left), rest, isLow: left <= LOW_PERCENT && !isOld, isOld };
+}
+
+/** A row of the list of models for one limit, or for a plan that FTC CAD may not use. */
+export interface ShareRow {
+  /** Such as "Claude, this week". */
+  label: string;
+  /** In percent, for FTC CAD. `null` if it is not known. */
+  left: number | null;
+  /** Such as "19% left". */
+  amount: string | null;
+  /** The second line, such as "FTC CAD used 31 of its 50 · until Mon 9:00". */
+  detail: string | null;
+  /** FTC CAD may not start a job that counts on it. Said in `text`. */
+  isUsedUp: boolean;
+  isLow: boolean;
+  isOld: boolean;
+  /** All of the row in one line, in place of the others. */
+  text?: string;
+}
+
+export const CHANGE_SHARE = {
+  text: "Change the share on the Jetson.",
+  command:
+    "Only on the Jetson: sudo ftccad-server limit 50 (both plans), or sudo ftccad-server limit claude 60 (one plan)",
+};
+
+const unknownRow = (label: string, detail: string | null = UNKNOWN): ShareRow => ({
+  label,
+  left: null,
+  amount: null,
+  detail,
+  isUsedUp: false,
+  isLow: false,
+  isOld: false,
+});
+
+/** What is left of the plan itself, for the limits for all of its models. */
+function planAmount(plan: Plan, usage: Usage, now: number): string {
+  const known = plan.limits.filter((limit) => !hasStartedAgain(limit, plan, usage, now));
+  const forAll = known.filter(({ model }) => model === null);
+  const limits = forAll.length > 0 ? forAll : known;
+  if (ageOf(plan, usage, now) === null || limits.length === 0) return "not known";
+  return amountOf(Math.min(...limits.map(leftOf)));
+}
+
+function sharesTitle(plans: Plan[]): string {
+  const shares = plans.map(shareOf);
+  if (shares.every((share) => share === shares[0])) return `FTC CAD may use ${shares[0]}% of each limit`;
+  return `FTC CAD may use ${plans.map((plan) => `${shareOf(plan)}% of each ${plan.label} limit`).join(", ")}`;
+}
+
+/**
+ * Every limit of every plan, for the list of models: what is left of each for FTC CAD, and what FTC CAD
+ * used of its share. `plans` is "" for an older server, which knows no shares.
+ */
+export function ftcCadRows(usage: Usage, models: Model[], now: number) {
   const { plans } = usage;
-  const rows = plans.flatMap((plan): UsageText[] => {
+  const hasShares = plans.some((plan) => plan.share !== undefined && plan.share !== null);
+  /** The ends of weeks and months that a row above names already. */
+  const named = new Set<string>();
+  const rows = plans.flatMap((plan): ShareRow[] => {
+    const share = shareOf(plan);
+    if (share === 0) return [{ ...unknownRow(plan.label, null), left: 0, isUsedUp: true, text: notAllowed(plan) }];
     const age = ageOf(plan, usage, now);
-    if (age === null || plan.limits.length === 0) return [unknown(plan.label)];
-    return plan.limits.map((limit) => {
+    if (age === null || plan.limits.length === 0) return [unknownRow(plan.label)];
+    const isOld = age > OLD_S;
+    return plan.limits.map((limit): ShareRow => {
       const model = models.find(({ id }) => id === limit.model);
       // A model that the list does not know keeps its own name, so that it is not taken for the plan.
-      const label = model ? shortName(model) : (limit.model ?? plan.label);
-      if (hasStartedAgain(limit, plan, usage, now)) return { ...unknown(label), rest: startedAgainText(limit, now) };
-      const left = leftOf(limit);
-      const isShort = !isLong(limit) || limit.resets_at === null;
-      const rest = isShort ? "" : `until ${moment(Date.parse(limit.resets_at!), now)}`;
-      const isOld = age > OLD_S;
-      const isLow = left <= LOW_PERCENT && !isOld;
-      return { label: withWindow(label, limit, now), left, amount: amountOf(left), rest, isLow, isOld };
+      const name = model ? shortName(model) : (limit.model ?? plan.label);
+      if (hasStartedAgain(limit, plan, usage, now)) return unknownRow(name, startedAgainText(limit, now));
+      const label = withWindow(name, limit, now);
+      const left = leftForFtcCad(limit, share);
+      const row = { label, left, amount: amountOf(left), isUsedUp: false, isLow: left <= LOW_PERCENT && !isOld, isOld };
+      // A short window has its end in its label.
+      const end = isLong(limit) && limit.resets_at !== null ? moment(Date.parse(limit.resets_at), now) : null;
+      const used = limit.ftccad_used ?? 0;
+      if (share < 100 && used >= share) {
+        if (end) named.add(end);
+        const again = end ? ` · starts again ${end}` : "";
+        const text = `${label}: 0% left. FTC CAD used ${used} of its ${share}${again}`;
+        return { ...row, detail: null, isUsedUp: true, isLow: false, text };
+      }
+      let first: string | null = null;
+      if (share < 100 && leftOf(limit) < share - used) {
+        first = ["Your plan has", amountOf(leftOf(limit)), windowName(limit, now)].filter(Boolean).join(" ");
+      } else if (share < 100 && used > 0) {
+        first = `FTC CAD used ${used} of its ${share}`;
+      }
+      // Where FTC CAD's share counts, the end goes on a second line, and there is none without one.
+      const until = end !== null && !named.has(end) && (first !== null || share >= 100) ? `until ${end}` : null;
+      if (until) named.add(end!);
+      const detail = [first, until].filter(Boolean).join(" · ") || null;
+      return { ...row, detail };
     });
   });
   const ages = plans.flatMap((plan) => {
@@ -158,50 +257,55 @@ export function planRows(usage: Usage, models: Model[], now: number) {
     return age === null ? [] : [{ label: plan.label, text: agoText(age) }];
   });
   const isOneAge = ages.every(({ text }) => text === ages[0].text);
+  const checked =
+    ages.length === 0
+      ? ""
+      : isOneAge
+        ? `Checked ${ages[0].text}.`
+        : `Checked: ${ages.map(({ label, text }) => `${label} ${text}`).join(", ")}.`;
   return {
-    title: "Left on your plans", // each row names its window
+    title: hasShares ? sharesTitle(plans) : "Left on your plans", // each row names its window
     rows,
-    checked: isOneAge
-      ? ages.length > 0 && `Checked ${ages[0].text}.`
-      : `Checked: ${ages.map(({ label, text }) => `${label} ${text}`).join(", ")}.`,
+    plans: hasShares
+      ? `Your plans: ${plans.map((plan) => `${plan.label} ${planAmount(plan, usage, now)}`).join(" · ")}`
+      : "",
+    checked,
   };
 }
 
 export interface Summary {
-  /** Such as `{ name: "Claude", amount: "62%" }`. */
+  /** Such as `{ name: "Claude", amount: "19%" }`. */
   entries: { name: string; amount: string }[];
-  /** The age of the oldest reading in it, such as "4 min ago". */
+  /** The age of the oldest reading in it, such as "2 h ago", once it is old. */
   age: string | null;
   /** As in the usage line: older than an hour. */
   isOld: boolean;
-  /** All of it, such as "Left: Claude 62% · Fable 41% · GPT 88% · 4 min ago". */
+  /** All of it, such as "Left for FTC CAD: Claude 19% · Fable 10% · GPT 50%". */
   text: string;
 }
 
-/**
- * For a list that is cut: what the usage line would say for each kind of model. `null` without
- * models.
- */
-export function summaryOf(usage: Usage | null, models: Model[], now: number): Summary | null {
+/** At the top of the list: what the usage line would say for each kind of model. `null` without models. */
+export function ftcCadSummary(usage: Usage | null, models: Model[], now: number): Summary | null {
   const clis = [...new Set(models.map(({ cli }) => cli))];
   const found = new Map<string, { order: number; amount: string }>();
   let oldest: number | null = null;
   for (const model of models) {
-    const { label, left } = usageFor(usage, model, now);
-    const name = label.split(",")[0];
+    const tightest = tightestFor(usage, model, now);
+    const name = tightest.kind === "unknown" ? tightest.text.label.split(",")[0] : tightest.name;
     if (found.has(name)) continue;
     // By plan, and the plan before a model with a limit of its own.
     const plan = usage?.plans.find(({ cli }) => cli === model.cli);
     const planLabel = plan?.label ?? PLANS[model.cli];
     const order = clis.indexOf(model.cli) * 2 + (name === planLabel ? 0 : 1);
+    const left = tightest.kind === "known" ? tightest.left : tightest.kind === "not allowed" ? 0 : null;
     const amount = left === null ? "not known" : amountOf(left).replace(" left", "");
     found.set(name, { order, amount });
-    const age = plan && usage && left !== null ? ageOf(plan, usage, now) : null;
-    if (age !== null) oldest = Math.max(oldest ?? 0, age);
+    if (tightest.kind === "known") oldest = Math.max(oldest ?? 0, tightest.age);
   }
   if (found.size === 0) return null;
   const entries = [...found].sort(([, a], [, b]) => a.order - b.order).map(([name, { amount }]) => ({ name, amount }));
-  const age = oldest === null ? null : agoText(oldest);
-  const text = `Left: ${[...entries.map(({ name, amount }) => `${name} ${amount}`), ...(age ? [age] : [])].join(" · ")}`;
-  return { entries, age, isOld: oldest !== null && oldest > OLD_S, text };
+  const isOld = oldest !== null && oldest > OLD_S;
+  const age = isOld ? agoText(oldest!) : null;
+  const text = `Left for FTC CAD: ${[...entries.map(({ name, amount }) => `${name} ${amount}`), ...(age ? [age] : [])].join(" · ")}`;
+  return { entries, age, isOld, text };
 }

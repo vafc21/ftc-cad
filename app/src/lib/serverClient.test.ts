@@ -417,11 +417,18 @@ test("the usage of the plans", async () => {
     [{ ...claude, limits: [{ ...limit, used_percent: "38" }] }],
     [{ ...claude, limits: [{ ...limit, resets_at: "soon" }] }],
     [{ ...claude, age_s: -5 }],
+    [{ ...claude, share: 120 }],
+    [{ ...claude, share: "50" }],
+    [{ ...claude, limits: [{ ...limit, ftccad_used: 2.5 }] }],
+    [{ ...claude, limits: [{ ...limit, ftccad_used: -1 }] }],
   ]) {
     server.usage = broken; // a limit that is left out could be the one that counts
     await expect(client.usage()).rejects.toMatchObject({ status: 200 });
   }
   server.usage = [{ cli: "codex", label: "GPT", checked_at: null, age_s: null, limits: [] }];
+  expect(await client.usage()).toEqual(server.usage);
+  // FTC CAD's share, and its count, which can go over the share.
+  server.usage = [{ ...claude, share: 50, limits: [{ ...limit, ftccad_used: 52 }] }, { ...gpt, share: 0 }];
   expect(await client.usage()).toEqual(server.usage);
   server.usage = null; // an older server
   await expect(client.usage()).rejects.toMatchObject({ status: 404 });
