@@ -28,7 +28,8 @@ not a command line. `run-cli` checks that it runs as that program's user and bui
 line itself, with every lockdown flag, from `server/src/ftccad_server/lockdown.py` in the root-owned
 venv. Only these requests exist: `job MODEL EFFORT [SESSION]` (a model of that program in
 `models.json`, effort `medium`, `high` or `max`, a session id that is a UUID; the message comes on
-stdin), `usage`, `version`, `auth-status` (Claude), `login-status` and `features` (Codex). Anything
+stdin), `trial` (both programs: a run on the smallest model with helpers, for `doctor --trial`),
+`usage`, `version`, `auth-status` (Claude), `login-status` and `features` (Codex). Anything
 else is refused and logged without what was asked. Our tools are always at `127.0.0.1:8788`.
 `run-cli` writes its process id to `/run/ftccad/claude/JOB.pid` (each program user has its own
 folder there) and becomes the program, in an empty folder it can't write to

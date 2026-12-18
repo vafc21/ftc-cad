@@ -439,3 +439,41 @@ async def test_with_them_switched_off_the_jetsons_list_passes(setup):
     listed = GOOD_FEATURES + features(off=JETSON_0_177_1_NEW)
     checks = await check(setup, Programs(codex_features_list=(0, listed)))
     assert named(checks, "Codex features").status == "ok"
+
+
+# ---- the tools on Claude Code's command line (no run needed) ----
+
+async def test_the_claude_command_line_names_no_tool_but_ours_and_the_helper_tool(setup):
+    found = named(await check(setup), "Claude tools")
+    assert found.status == "ok"
+    assert found.text == "The command line gives Claude Code only our tools."
+
+
+async def test_with_claude_helpers_on_the_check_names_the_helper_tool(setup, monkeypatch):
+    from ftccad_server import adapters
+    monkeypatch.setitem(adapters.HELPERS_ON, "claude", True)
+    found = named(await check(setup), "Claude tools")
+    assert (found.status, found.text) == ("ok", "The command line gives Claude Code only our tools and the helper tool.")
+
+
+@pytest.mark.parametrize("request_, flag, value", [
+    (["job", "haiku", "medium"], "--tools", "Bash"),
+    (["trial"], "--tools", "Agent,Bash"),
+    (["trial"], "--allowedTools", "Bash"),
+    (["trial"], "--agents", '{"cad-helper":{"tools":["mcp__cad__read_design","Bash"]}}'),
+])
+async def test_a_foreign_tool_on_the_claude_command_line_fails(setup, monkeypatch, request_, flag, value):
+    from ftccad_server import lockdown
+    real = lockdown.build
+
+    def build(cli, request):
+        argv = real(cli, request)
+        if cli == "claude" and request == request_:
+            at = argv.index(flag) + 1
+            keep = at if flag == "--allowedTools" else at + 1   # added to the list, or in place of the value
+            argv = [*argv[:at], value, *argv[keep:]]
+        return argv
+
+    monkeypatch.setattr(lockdown, "build", build)
+    message = failed(await check(setup))["Claude tools"]
+    assert message == "The command line gives Claude Code tools that are not ours: Bash. Fix adapters.py."

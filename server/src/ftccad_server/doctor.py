@@ -23,9 +23,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
+from . import adapters as _adapters
 from .adapters import (
-    _CODEX_DISABLE, CODEX_ALLOWED_FEATURES, CODEX_DISABLED_FEATURES, MCP_TIMEOUT_MS, Adapter, Failed, Finished,
-    Text, claude_mcp_config, clean_env,
+    _CODEX_DISABLE, CLAUDE_HELPER_KIND, CLAUDE_HELPER_TOOL, CODEX_ALLOWED_FEATURES, CODEX_DISABLED_FEATURES,
+    MCP_TIMEOUT_MS, SMALLEST_MODELS, Adapter, Failed, Finished, Text, claude_mcp_config, clean_env,
 )
 from .config import (
     DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env, mcp_port_from_env,
@@ -46,7 +47,6 @@ LOGIN_FILES = {"claude": "~/.claude/.credentials.json", "codex": "~/.codex/auth.
 LOW_MEMORY_KB = 1.5 * 2**20      # 1.5 GB; one job needs about 1 GB
 BACKUP_OLD = timedelta(days=2)
 COMMAND_S = 30                   # for one answer of a program, such as its version
-LIVE_MODELS = {"claude": "haiku", "codex": "gpt-6-luna"}   # the smallest of each
 LIVE_WAIT_S = 360                # the tool call that must be survived: 6 minutes
 LIVE_EXTRA_S = 600               # for the rest of the live request
 LAST_OUTPUT_S = 2
@@ -127,7 +127,7 @@ async def run_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], la
     now = now or datetime.now(UTC)
     checks = [await _address(env, machine), _database(env)]
     if "claude" in adapters:
-        checks.append(_mcp_settings(env, adapters["claude"]))
+        checks += [_mcp_settings(env, adapters["claude"]), _claude_tools()]
     checks += [await _memory(machine), _backup(env, now)]
     logged_in = []
     for cli in adapters:
@@ -207,6 +207,40 @@ def _mcp_settings(env: Mapping[str, str], claude: Adapter) -> Check:
         return _fail(name, f"{path} is not what the server needs (our tools on port {port}, with tool calls of "
                            f"up to {int(MCP_TIMEOUT_MS) // 1000} seconds). Run install.sh again.")
     return _ok(name, f"Our tools on port {port}; a tool call may take {int(MCP_TIMEOUT_MS) // 60000} minutes.")
+
+
+def _claude_tools() -> Check:
+    """What run-cli would start: the tools on Claude Code's command line for a job and for the trial."""
+    from . import lockdown
+
+    def values(argv: list[str], flag: str) -> list[str]:
+        if flag not in argv:
+            return []
+        start = argv.index(flag) + 1
+        end = next((i for i in range(start, len(argv)) if argv[i].startswith("--")), len(argv))
+        return argv[start:end]
+
+    def ours(tool: str) -> bool:
+        return tool in ("mcp__cad", CLAUDE_HELPER_TOOL, f"{CLAUDE_HELPER_TOOL}({CLAUDE_HELPER_KIND})") \
+            or tool.startswith("mcp__cad__")
+
+    name, found = "Claude tools", []
+    for request in (["job", SMALLEST_MODELS["claude"], "medium"], ["trial"]):
+        argv = lockdown.build("claude", request)
+        tools = [t for value in values(argv, "--tools") + values(argv, "--allowedTools")
+                 for t in re.split(r"[,\s]+", value) if t]
+        for value in values(argv, "--agents"):
+            try:
+                kinds = json.loads(value)
+                tools += [str(t) for kind in kinds.values() for t in kind.get("tools", ["(all)"])]
+            except (ValueError, AttributeError, TypeError):
+                tools.append("(--agents that can't be read)")
+        found += [tool for tool in tools if not ours(tool)]
+    if found:
+        return _fail(name, f"The command line gives Claude Code tools that are not ours: "
+                           f"{', '.join(dict.fromkeys(found))}. Fix adapters.py.")
+    helper = " and the helper tool" if _adapters.HELPERS_ON["claude"] else ""
+    return _ok(name, f"The command line gives Claude Code only our tools{helper}.")
 
 
 async def _memory(machine: Machine) -> Check:
@@ -493,7 +527,7 @@ async def _live_one(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop, lau
     process = None
     try:
         try:
-            process = await launch(job_id, cli, adapter.command(LIVE_MODELS[cli], "medium", None), adapter.env(token))
+            process = await launch(job_id, cli, adapter.command(SMALLEST_MODELS[cli], "medium", None), adapter.env(token))
         except OSError as error:
             return [_fail(f"{program} live", f"{program} could not be started ({type(error).__name__}).")]
         heard = await _talk(cli, adapter, process, message, wait_s + LIVE_EXTRA_S)

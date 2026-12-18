@@ -5,13 +5,15 @@ command line, only a request in a closed form, and run-cli (through `python -I -
 from the root-owned venv) builds the command line here, with the same adapters the server uses:
 
     job MODEL EFFORT [SESSION_ID]     the message comes on stdin
+    trial                             both programs: a run on the smallest model with helpers, for doctor --trial
     usage | version                   both programs
     auth-status                       Claude Code
     login-status | features           Codex
 
 MODEL must be one of that program's models in models.json, EFFORT one of EFFORTS, SESSION_ID a UUID.
 Our tools are always at 127.0.0.1:MCP_PORT. Anything else is refused, and the refusal never repeats
-what was asked.
+what was asked. A run with helpers also gets the environment that holds its helpers to its model (extra_env):
+run-cli sets it here, the server can't.
 """
 from __future__ import annotations
 
@@ -19,7 +21,8 @@ import os
 import signal
 import sys
 
-from .adapters import _CODEX_DISABLE, ClaudeAdapter, CodexAdapter
+from . import adapters
+from .adapters import _CODEX_DISABLE, SMALLEST_MODELS, ClaudeAdapter, CodexAdapter
 
 MCP_PORT = 8788
 MCP_CONFIG = "/etc/ftccad/claude-mcp.json"
@@ -33,7 +36,8 @@ class Refused(Exception):
 
 def _fixed(cli: str) -> dict[str, list[str]]:
     adapter = _adapter(cli)
-    lines = {"usage": adapter.usage_command(), "version": [cli, "--version"]}
+    lines = {"usage": adapter.usage_command(), "version": [cli, "--version"],
+             "trial": adapter.command(SMALLEST_MODELS[cli], "medium", None, helpers=True)}
     if cli == "claude":
         lines["auth-status"] = ["claude", "auth", "status"]
     else:
@@ -87,7 +91,7 @@ def request_for(cli: str, argv: list[str]) -> list[str]:
         raise Refused
     candidates = [[mode] for mode in _fixed(cli)]
     if (job := _job_request(cli, argv)) is not None:
-        candidates.append(job)
+        candidates.insert(0, job)   # first: with helpers on, a job on the smallest model is the trial's line
     for request in candidates:
         try:
             if build(cli, request) == argv:
@@ -95,6 +99,17 @@ def request_for(cli: str, argv: list[str]) -> list[str]:
         except Refused:
             pass
     raise Refused
+
+
+def extra_env(cli: str, request: list[str]) -> dict[str, str]:
+    """What run-cli adds to the environment for a request it builds: for a run with helpers, the setting
+    that holds them to the run's model. Call it only after build() took the request."""
+    mode = request[0] if request else None
+    if mode == "trial":
+        return _adapter(cli).helper_env(SMALLEST_MODELS[cli])
+    if mode == "job" and adapters.HELPERS_ON[cli]:
+        return _adapter(cli).helper_env(request[1])
+    return {}
 
 
 def main(args: list[str]) -> int:
@@ -123,7 +138,7 @@ def main(args: list[str]) -> int:
         return 0
     for ignored_by_python in (signal.SIGPIPE, signal.SIGXFSZ):   # an exec would hand on Python's own choice
         signal.signal(ignored_by_python, signal.SIG_DFL)
-    os.execv(program, [cli, *argv[1:]])
+    os.execve(program, [cli, *argv[1:]], {**os.environ, **extra_env(cli, request)})
     return 0   # never reached
 
 

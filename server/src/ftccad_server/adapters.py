@@ -59,6 +59,60 @@ CODEX_ALLOWED_FEATURES = (
     "worktrees", "write_stdin_approval",
 )
 
+# ---- helpers (subagents) inside a run ----
+# Built here and by run-cli (lockdown.py) only; the server can't ask for any part of it.
+
+HELPERS_ON: dict[str, bool] = {"claude": False, "codex": False}   # Task 12 switches them, after the first tests
+MAX_HELPERS = 3
+SMALLEST_MODELS = {"claude": "haiku", "codex": "gpt-6-luna"}      # for doctor's runs and the `trial` request
+CAD_TOOLS = ("read_design", "write_design", "run_design", "take_pictures")
+
+# Claude Code 2.1.346: `--tools Agent` gives the helper tool, whose tool uses are named "Agent"; the init line lists
+# it as "Task". Both names are the helper tool.
+CLAUDE_HELPER_TOOL = "Agent"
+CLAUDE_HELPER_TOOL_NAMES = ("Agent", "Task")
+# Claude Code 2.1.346: its built-in helper kinds (the init line's agents, and "fork", which it does not list).
+# `--disallowedTools Agent(KIND)` refuses each of them ("Agent type 'KIND' has been denied by permission rule").
+# `--tools` is the real guard: without this deny list a general-purpose and a fork helper both started, and each had
+# only Agent and our mcp__cad__ tools, so `id`, reading a file and the web all failed. `--allowedTools` limits
+# nothing here. The deny list is a second guard that keeps the kind (and so the tools and model) to cad-helper,
+# which has no helper tool (task-1-report.md).
+CLAUDE_BUILTIN_HELPERS = ("claude", "Explore", "general-purpose", "Plan", "statusline-setup", "web-fetch", "fork")
+# Claude Code 2.1.346: the helpers' model. Alone it does not hold them (a helper call that asked for "sonnet" ran on
+# sonnet); with CLAUDE_HELPER_MODEL_FORCE_ENV=1 beside it every helper runs on it, and the helper tool's calls
+# carry no model (fixtures/cli/claude-helper-other-model.jsonl).
+CLAUDE_HELPER_MODEL_ENV: str | None = "CLAUDE_CODE_SUBAGENT_MODEL"
+CLAUDE_HELPER_MODEL_FORCE_ENV = "CLAUDE_CODE_SUBAGENT_MODEL_FORCE"
+# Claude Code 2.1.346: at most this many helpers at once; a 4th call at once was refused ("Concurrent subagent limit
+# reached. You can run 3 subagents at once."). CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH is not set: our helper kind has
+# no helper tool, so a helper can't start helpers, and no cheap run could show what the setting does.
+CLAUDE_HELPER_LIMIT_ENV = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"
+CLAUDE_HELPER_KIND = "cad-helper"
+CLAUDE_HELPER_PROMPT = (
+    "You help the main assistant with one part of an FTC CAD job. You have only the CAD tools read_design, "
+    "write_design, run_design and take_pictures: no shell, files or internet. Change the design only if the main "
+    "assistant asked you to. All sizes are millimetres. End with a short report of what you found or did.")
+CLAUDE_HELPER_DESCRIPTION = ("Does one part of an FTC CAD job with the CAD tools only: reading or measuring the "
+                             "design, taking pictures, or one change the main assistant asks for.")
+
+# Codex 0.177.1 (`codex features list` on the Jetson): `multi_agent` gives spawn_agent and its tools.
+CODEX_HELPER_FEATURES = ("multi_agent",)
+# Codex 0.177.1: `agents.max_threads` is read as `agents.max_concurrent_threads_per_session`; `agents.max_depth=1`
+# lets no helper start helpers. No `-c` setting holds a helper's model there: `agents.default_subagent_model` is
+# only a default that spawn_agent's `model` field overrides, and `multi_agent_v2.*` can't be set with `-c`.
+CODEX_HELPER_SETTINGS: tuple[str, ...] = ("-c", f"agents.max_threads={MAX_HELPERS}", "-c", "agents.max_depth=1")
+
+
+def claude_agents_json() -> str:
+    """The one helper kind Claude Code gets (`--agents`): only our tools, on the job's own model."""
+    return json.dumps({CLAUDE_HELPER_KIND: {
+        "description": CLAUDE_HELPER_DESCRIPTION,
+        "prompt": CLAUDE_HELPER_PROMPT,
+        "tools": [f"mcp__cad__{tool}" for tool in CAD_TOOLS],
+        "model": "inherit",
+    }}, sort_keys=True, separators=(",", ":"))
+
+
 # Only these names are copied from the server's environment. Paid-key names and
 # things like ANTHROPIC_BASE_URL can therefore never reach a CLI.
 _ENV_ALLOW = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR")
@@ -185,8 +239,11 @@ def _load(line: str) -> dict | None:
 
 class Adapter(Protocol):
     cli: str
-    def command(self, model: str, effort: str, session_id: str | None) -> list[str]: ...
+    def command(self, model: str, effort: str, session_id: str | None,
+                helpers: bool | None = None) -> list[str]: ...
     def env(self, job_token: str) -> dict[str, str]: ...
+    def helper_env(self, model: str) -> dict[str, str]:
+        """Set by run-cli (lockdown.py) only, for a run with helpers."""
     def parse(self, line: str) -> list[Event]: ...
     def usage_command(self) -> list[str]:
         """For the question how much of the plan is used, see usage.py."""
@@ -200,17 +257,36 @@ class ClaudeAdapter:
     def __init__(self, mcp_config: str = "/etc/ftccad/claude-mcp.json"):
         self.mcp_config = mcp_config
 
-    def command(self, model: str, effort: str, session_id: str | None) -> list[str]:
+    def command(self, model: str, effort: str, session_id: str | None,
+                helpers: bool | None = None) -> list[str]:
+        """`helpers` None: as HELPERS_ON says. With helpers Claude Code gets the helper tool, for our one
+        helper kind only, beside our tools."""
         _check(self.cli, model, effort, session_id)
+        if helpers is None:
+            helpers = HELPERS_ON[self.cli]
         cmd = ["claude", "-p", "--model", model, "--effort", effort]
         if session_id:
             cmd += ["--resume", session_id]
+        if helpers:
+            tools = ["--tools", CLAUDE_HELPER_TOOL]
+            allowed = ["--allowedTools", "mcp__cad", f"{CLAUDE_HELPER_TOOL}({CLAUDE_HELPER_KIND})",
+                       "--disallowedTools", *(f"{CLAUDE_HELPER_TOOL}({kind})" for kind in CLAUDE_BUILTIN_HELPERS),
+                       "--agents", claude_agents_json()]
+        else:
+            tools = ["--tools", ""]
+            allowed = ["--allowedTools", "mcp__cad"]
         return cmd + [
             "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-            "--restricted", "--tools", "", "--strict-mcp-config",
-            "--mcp-config", self.mcp_config, "--allowedTools", "mcp__cad",
+            "--restricted", *tools, "--strict-mcp-config",
+            "--mcp-config", self.mcp_config, *allowed,
             "--permission-prompts", "none",
         ]
+
+    def helper_env(self, model: str) -> dict[str, str]:
+        if not CLAUDE_HELPER_MODEL_ENV:
+            return {}
+        return {CLAUDE_HELPER_MODEL_ENV: model, CLAUDE_HELPER_MODEL_FORCE_ENV: "1",
+                CLAUDE_HELPER_LIMIT_ENV: str(MAX_HELPERS)}
 
     def usage_command(self) -> list[str]:
         # Without the last option it saves the answer, with its private part, in a file of its own.
@@ -288,8 +364,19 @@ class CodexAdapter:
     def __init__(self, mcp_port: int = 8788):
         self.mcp_port = mcp_port
 
-    def command(self, model: str, effort: str, session_id: str | None) -> list[str]:
+    def command(self, model: str, effort: str, session_id: str | None,
+                helpers: bool | None = None) -> list[str]:
+        """`helpers` None: as HELPERS_ON says. With helpers only CODEX_HELPER_FEATURES are switched on,
+        with CODEX_HELPER_SETTINGS."""
         _check(self.cli, model, effort, session_id)
+        if helpers is None:
+            helpers = HELPERS_ON[self.cli]
+        features = _CODEX_DISABLE
+        if helpers:
+            features = [arg for feature in CODEX_DISABLED_FEATURES if feature not in CODEX_HELPER_FEATURES
+                        for arg in ("--disable", feature)]
+            features += [arg for feature in CODEX_HELPER_FEATURES for arg in ("--enable", feature)]
+            features += CODEX_HELPER_SETTINGS
         opts = [
             "--json", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
             "-m", model,
@@ -301,7 +388,7 @@ class CodexAdapter:
             "-c", "mcp_servers.cad.tool_timeout_sec=2000",
             "-c", 'mcp_servers.cad.default_tools_approval_mode="approve"',
             "-c", "mcp_servers.cad.required=true",
-            *_CODEX_DISABLE,
+            *features,
         ]
         if session_id:
             return ["codex", "exec", "resume", session_id, *opts,
@@ -315,6 +402,9 @@ class CodexAdapter:
 
     def env(self, job_token: str) -> dict[str, str]:
         return {**clean_env(), "CAD_JOB_TOKEN": job_token}
+
+    def helper_env(self, model: str) -> dict[str, str]:
+        return {}
 
     def parse(self, line: str) -> list[Event]:
         obj = _load(line)

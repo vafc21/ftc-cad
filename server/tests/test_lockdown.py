@@ -143,3 +143,84 @@ def test_the_program_gets_the_normal_signals_not_pythons_ignored_ones(tmp_path, 
     program.chmod(0o755)
     result = run("job-1", str(program), "claude", "version")
     assert "survived" not in result.stdout and result.returncode != 0
+
+
+# ---- helpers: the `trial` request, and helper jobs once they are on ----
+
+from ftccad_server import adapters as adapters_module  # noqa: E402
+from ftccad_server.adapters import (  # noqa: E402
+    CLAUDE_HELPER_LIMIT_ENV, CLAUDE_HELPER_MODEL_ENV, CLAUDE_HELPER_MODEL_FORCE_ENV, SMALLEST_MODELS,
+)
+from ftccad_server.lockdown import extra_env  # noqa: E402
+
+ADAPTERS = {"claude": CLAUDE, "codex": CODEX}
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+def test_trial_is_a_closed_form_with_no_arguments(cli):
+    for request_ in (["trial", "opus"], ["trial", SMALLEST_MODELS[cli]], ["trial", "medium"], ["trial", "--debug"]):
+        with pytest.raises(Refused):
+            build(cli, request_)
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+def test_trial_builds_the_helper_command_line_on_the_smallest_model(cli):
+    assert build(cli, ["trial"]) == ADAPTERS[cli].command(SMALLEST_MODELS[cli], "medium", None, helpers=True)
+    assert build(cli, ["trial"]) != build(cli, ["job", SMALLEST_MODELS[cli], "medium"])   # helpers are off for jobs
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+def test_request_for_finds_trial_and_a_job_on_the_trial_model_is_still_a_job(cli, monkeypatch):
+    assert request_for(cli, build(cli, ["trial"])) == ["trial"]
+    monkeypatch.setitem(adapters_module.HELPERS_ON, cli, True)
+    job = ["job", SMALLEST_MODELS[cli], "medium"]
+    assert build(cli, job) == build(cli, ["trial"])
+    assert request_for(cli, build(cli, job)) == job
+
+
+def test_extra_env_is_only_for_helper_runs(monkeypatch):
+    assert extra_env("claude", ["trial"]) == {
+        CLAUDE_HELPER_MODEL_ENV: "haiku", CLAUDE_HELPER_MODEL_FORCE_ENV: "1", CLAUDE_HELPER_LIMIT_ENV: "3"}
+    assert extra_env("claude", ["job", "opus", "high"]) == {}
+    assert extra_env("codex", ["trial"]) == {}
+    for request_ in (["usage"], ["version"], ["auth-status"]):
+        assert extra_env("claude", request_) == {}
+    monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", True)
+    assert extra_env("claude", ["job", "opus", "high", SESSION]) == {
+        CLAUDE_HELPER_MODEL_ENV: "opus", CLAUDE_HELPER_MODEL_FORCE_ENV: "1", CLAUDE_HELPER_LIMIT_ENV: "3"}
+
+
+def test_a_claude_helper_run_gets_its_model_setting_from_run_cli(tmp_path):
+    program = tmp_path / "claude"
+    program.write_text(f"#!/bin/sh\necho \"model=${{{CLAUDE_HELPER_MODEL_ENV}-none}} "
+                       f"force=${{{CLAUDE_HELPER_MODEL_FORCE_ENV}-none}} at_once=${{{CLAUDE_HELPER_LIMIT_ENV}-none}} "
+                       f"only=$ONLY\"\n")
+    program.chmod(0o755)
+    trial = run("job-1", str(program), "claude", "trial")
+    assert trial.returncode == 0, trial.stderr
+    assert trial.stdout.splitlines() == ["model=haiku force=1 at_once=3 only=this"]
+    job = run("job-2", str(program), "claude", "job", "haiku", "medium")
+    assert job.returncode == 0, job.stderr
+    assert job.stdout.splitlines() == ["model=none force=none at_once=none only=this"]
+
+
+def changed_one_flag(argv):
+    for i in range(len(argv)):
+        yield [*argv[:i], argv[i] + "x", *argv[i + 1:]]
+        yield [*argv[:i], *argv[i + 1:]]
+    for extra in (["--agents", '{"x":{"tools":["Bash"]}}'], ["--tools", "Bash"], ["--disallowedTools", "Agent(x)"],
+                  ["--enable", "shell_tool"], ["-c", "agents.max_depth=5"], ["--allowedTools", "Bash"]):
+        yield with_extra(argv, *extra)
+
+
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+@pytest.mark.parametrize("helpers_on", [False, True])
+def test_no_request_lets_the_server_choose_a_helper_flag(cli, helpers_on, monkeypatch):
+    monkeypatch.setitem(adapters_module.HELPERS_ON, cli, helpers_on)
+    lines = [build(cli, ["trial"]), ADAPTERS[cli].command(MODELS[cli][0], "high", SESSION, helpers=True)]
+    for argv in lines[:1] + (lines[1:] if helpers_on else []):
+        for changed in changed_one_flag(argv):
+            if changed == argv:
+                continue
+            with pytest.raises(Refused):
+                request_for(cli, changed)

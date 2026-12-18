@@ -388,3 +388,154 @@ def test_stdin_slash_message_is_not_first_and_guide_comes_first():
     assert not out.startswith("/")
     assert re.search(r"GUIDE TEXT\n\n---\n\nMessage from the student:", out)
     assert "GUIDE TEXT" not in stdin_text("/clear", "GUIDE TEXT", first=False).decode()
+
+
+# ---- helpers (subagents): built here, switched off until the first tests pass ---------------------------
+
+from ftccad_server import adapters as adapters_module  # noqa: E402
+from ftccad_server.adapters import (  # noqa: E402
+    CAD_TOOLS, CLAUDE_BUILTIN_HELPERS, CLAUDE_HELPER_MODEL_ENV, CLAUDE_HELPER_MODEL_FORCE_ENV, CLAUDE_HELPER_TOOL,
+    CLAUDE_HELPER_LIMIT_ENV, CLAUDE_HELPER_TOOL_NAMES, CODEX_ALLOWED_FEATURES,
+    CODEX_HELPER_FEATURES, CODEX_HELPER_SETTINGS, HELPERS_ON, MAX_HELPERS, SMALLEST_MODELS, claude_agents_json,
+)
+
+CODEX_FIXTURES_PENDING = pytest.mark.skip(reason="Codex fixtures pending: recorded after the Codex tools fix")
+
+
+def after(cmd, flag):
+    """The values of a flag that takes several, up to the next flag."""
+    start = cmd.index(flag) + 1
+    end = next((i for i in range(start, len(cmd)) if cmd[i].startswith("--")), len(cmd))
+    return cmd[start:end]
+
+
+def test_helpers_are_off_for_both_programs_until_the_first_tests_pass():
+    assert HELPERS_ON == {"claude": False, "codex": False}
+    assert MAX_HELPERS == 3 and SMALLEST_MODELS == {"claude": "haiku", "codex": "gpt-6-luna"}
+    assert CAD_TOOLS == ("read_design", "write_design", "run_design", "take_pictures")
+
+
+@pytest.mark.parametrize("session", [None, SID])
+def test_with_helpers_off_every_command_line_is_exactly_as_before(session):
+    for helpers in (None, False):
+        assert ClaudeAdapter().command("opus", "high", session, helpers=helpers) == [
+            "claude", "-p", "--model", "opus", "--effort", "high", *(["--resume", SID] if session else []), *CLAUDE_TAIL]
+        tail = ["exec", "resume", SID, *codex_opts("gpt-6-luna", "medium"), "-c", "sandbox_mode=read-only", "-"] \
+            if session else ["exec", "-s", "read-only", *codex_opts("gpt-6-luna", "medium"), "-"]
+        assert CodexAdapter().command("gpt-6-luna", "medium", session, helpers=helpers) == ["codex", *tail]
+
+
+def test_claude_helpers_get_only_the_helper_tool_and_ours():
+    cmd = ClaudeAdapter().command("haiku", "medium", None, helpers=True)
+    assert after(cmd, "--tools") == [CLAUDE_HELPER_TOOL] == ["Agent"]
+    assert after(cmd, "--allowedTools") == ["mcp__cad", f"{CLAUDE_HELPER_TOOL}(cad-helper)"]
+    agents = json.loads(after(cmd, "--agents")[0])
+    assert list(agents) == ["cad-helper"]
+    assert agents["cad-helper"]["tools"] == [f"mcp__cad__{t}" for t in CAD_TOOLS]
+    assert agents["cad-helper"]["model"] == "inherit"
+    assert agents["cad-helper"]["prompt"] == (
+        "You help the main assistant with one part of an FTC CAD job. You have only the CAD tools read_design, "
+        "write_design, run_design and take_pictures: no shell, files or internet. Change the design only if the "
+        "main assistant asked you to. All sizes are millimetres. End with a short report of what you found or did.")
+    assert after(cmd, "--agents") == [claude_agents_json()]
+    assert claude_agents_json() == json.dumps(agents, sort_keys=True, separators=(",", ":"))
+    # Everything else is the lockdown of a job without helpers, in the same order.
+    plain = ClaudeAdapter().command("haiku", "medium", None)
+    rest = [a for a in cmd if a not in (CLAUDE_HELPER_TOOL, f"{CLAUDE_HELPER_TOOL}(cad-helper)", claude_agents_json(),
+                                        "--disallowedTools", "--agents", *after(cmd, "--disallowedTools"))]
+    assert rest == [a for a in plain if a != ""]
+
+
+def test_claude_turns_off_every_built_in_helper_kind():
+    assert set(CLAUDE_BUILTIN_HELPERS) >= {"general-purpose", "Explore", "Plan", "fork"}
+    cmd = ClaudeAdapter().command("haiku", "medium", SID, helpers=True)
+    assert after(cmd, "--disallowedTools") == [f"{CLAUDE_HELPER_TOOL}({kind})" for kind in CLAUDE_BUILTIN_HELPERS]
+    assert "cad-helper" not in CLAUDE_BUILTIN_HELPERS
+
+
+def test_claude_helpers_run_on_the_jobs_model_through_run_cli():
+    assert CLAUDE_HELPER_MODEL_ENV == "CLAUDE_CODE_SUBAGENT_MODEL"
+    assert CLAUDE_HELPER_MODEL_FORCE_ENV == "CLAUDE_CODE_SUBAGENT_MODEL_FORCE"
+    assert CLAUDE_HELPER_LIMIT_ENV == "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"
+    assert ClaudeAdapter().helper_env("opus") == {
+        CLAUDE_HELPER_MODEL_ENV: "opus", CLAUDE_HELPER_MODEL_FORCE_ENV: "1", CLAUDE_HELPER_LIMIT_ENV: "3"}
+    assert not set(ClaudeAdapter().helper_env("opus")) & set(ClaudeAdapter().env("token"))
+    assert CLAUDE_HELPER_TOOL_NAMES == ("Agent", "Task") and CLAUDE_HELPER_TOOL in CLAUDE_HELPER_TOOL_NAMES
+    assert CodexAdapter().helper_env("gpt-6-luna") == {}
+
+
+def test_codex_helpers_enable_multi_agent_and_nothing_else():
+    cmd = CodexAdapter().command("gpt-6-luna", "medium", None, helpers=True)
+    off = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--disable"]
+    assert off == [f for f in CODEX_DISABLED_FEATURES if f not in CODEX_HELPER_FEATURES]
+    assert CODEX_HELPER_FEATURES == ("multi_agent",)
+    assert cmd.count("--enable") == 1 and cmd[cmd.index("--enable") + 1] == "multi_agent"
+    plain = CodexAdapter().command("gpt-6-luna", "medium", None)
+    assert cmd == [*plain[:-1][:plain.index("--disable")], *(a for f in off for a in ("--disable", f)),
+                   "--enable", "multi_agent", *CODEX_HELPER_SETTINGS, "-"]
+
+
+def test_codex_helpers_are_capped_at_3_and_cannot_start_helpers():
+    assert CODEX_HELPER_SETTINGS[:4] == ("-c", "agents.max_threads=3", "-c", "agents.max_depth=1")
+    for session in (None, SID):
+        cmd = CodexAdapter().command("gpt-6-luna", "medium", session, helpers=True)
+        assert "agents.max_threads=3" in cmd and "agents.max_depth=1" in cmd
+        assert cmd[-1] == "-"
+
+
+def test_multi_agent_is_allowed_exactly_when_codex_helpers_are_on():
+    assert ("multi_agent" in CODEX_ALLOWED_FEATURES) == HELPERS_ON["codex"] \
+        != ("multi_agent" in CODEX_DISABLED_FEATURES)
+
+
+def test_helpers_none_means_what_helpers_on_says(monkeypatch):
+    monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", True)
+    assert ClaudeAdapter().command("opus", "high", None) == ClaudeAdapter().command("opus", "high", None, helpers=True)
+    assert CodexAdapter().command("gpt-6-luna", "high", None) == CodexAdapter().command(
+        "gpt-6-luna", "high", None, helpers=False)
+
+
+def test_helper_command_lines_still_refuse_bad_values():
+    with pytest.raises(ValueError):
+        ClaudeAdapter().command("gpt-6-luna", "high", None, helpers=True)
+    with pytest.raises(ValueError):
+        CodexAdapter().command("gpt-6-luna", "high", "../x", helpers=True)
+
+
+def test_the_recorded_claude_helper_runs_show_the_helper_and_its_tools():
+    for name in ("claude-helpers.jsonl", "claude-helper-other-model.jsonl"):
+        lines = [json.loads(line) for line in (FIX / name).read_text().splitlines()]
+        calls = [b for o in lines if o.get("type") == "assistant" and not o.get("parent_tool_use_id")
+                 for b in o["message"]["content"] if b.get("type") == "tool_use" and b["name"] == CLAUDE_HELPER_TOOL]
+        assert calls and all(b["input"].get("subagent_type") == "cad-helper" for b in calls)
+        helper_tools = {b["name"] for o in lines if o.get("type") == "assistant" and o.get("parent_tool_use_id")
+                        for b in o["message"]["content"] if b.get("type") == "tool_use"}
+        assert {"mcp__cad__read_design", "mcp__cad__take_pictures"} <= helper_tools
+        assert all(tool.startswith("mcp__cad__") for tool in helper_tools)
+
+
+def test_the_recorded_claude_helper_asked_for_sonnet_still_ran_on_haiku():
+    """The run was told to start its helper on sonnet. With the model held, the helper tool offers no model
+    (the call carries none and the run says so), and the helper ran on haiku."""
+    lines = [json.loads(line) for line in (FIX / "claude-helper-other-model.jsonl").read_text().splitlines()]
+    calls = [b for o in lines if o.get("type") == "assistant" and not o.get("parent_tool_use_id")
+             for b in o["message"]["content"] if b.get("type") == "tool_use" and b["name"] == CLAUDE_HELPER_TOOL]
+    assert calls and all("model" not in b["input"] for b in calls)
+    assert "no model parameter" in lines[-1]["result"]
+    models = {o["message"]["model"] for o in lines if o.get("type") == "assistant" and o.get("parent_tool_use_id")}
+    assert models == {"claude-haiku-5-5"}
+
+
+def test_the_claude_fixtures_hold_no_real_ids():
+    for name in ("claude-helpers.jsonl", "claude-helper-other-model.jsonl"):
+        text = (FIX / name).read_text()
+        assert not re.search(r"\b(toolu|msg|req)_01[A-Za-z0-9]{16}", text)   # the real ones' form
+        assert not re.search(r"utilization|overage|var/folders", text)          # the account's use of its plan
+        uuids = set(re.findall(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", text))
+        assert all(u.startswith("00000000-0000-4000-8000-") for u in uuids), uuids
+
+
+@CODEX_FIXTURES_PENDING
+def test_the_recorded_codex_helper_runs_show_the_helper_and_its_tools():
+    for name in ("codex-helpers.jsonl", "codex-helper-other-model.jsonl"):
+        assert (FIX / name).read_text().strip()
