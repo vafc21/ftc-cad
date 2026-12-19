@@ -25,11 +25,17 @@ const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 pub struct Version(u64, u64, u64);
 
 impl Version {
-    /// "0.1.0", as in tauri.conf.json. Nothing else: no "v", no pre-release, no build.
+    /// "0.1.0", as in tauri.conf.json. Nothing else: no "v", no pre-release, no build, and no
+    /// leading zeros, as in semver.
     pub fn parse(text: &str) -> Option<Version> {
         let number = |part: &str| {
             let is_digits = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-            if is_digits { part.parse().ok() } else { None }
+            let has_leading_zero = part.len() > 1 && part.starts_with('0');
+            if is_digits && !has_leading_zero {
+                part.parse().ok()
+            } else {
+                None
+            }
         };
         let mut parts = text.split('.');
         let version = Version(
@@ -126,9 +132,10 @@ pub async fn check_for_updates<R: Runtime>(app: AppHandle<R>) -> Result<UpdateCh
     Ok(compare(own, &release))
 }
 
-/// In the browser. Only a version is taken, so the window can't open any other page.
+/// In the browser. Only a version is taken, so the window can't open any other page. Async, so
+/// that it never runs on the main thread.
 #[tauri::command]
-pub fn open_release_page(version: String) -> Result<(), String> {
+pub async fn open_release_page(version: String) -> Result<(), String> {
     let version = Version::parse(&version).ok_or("not a version")?;
     tauri_plugin_opener::open_url(release_page(version), None::<&str>)
         .map_err(|error| error.to_string())
@@ -215,6 +222,8 @@ mod tests {
             "v0.2.0+build",
             "v0.2.x",
             "v0..2",
+            "v0.01.0",
+            "v00.1.0",
             "v+0.2.0",
             "v-0.2.0",
             " v0.2.0",

@@ -125,7 +125,8 @@ export function App() {
 
 /** The release page, in the browser. */
 function download(version: string): void {
-  openReleasePage(version).catch(() => {}); // nothing to tell: the browser shows what happened
+  // If the page can't be opened, nothing appears and the press does nothing.
+  openReleasePage(version).catch(() => {});
 }
 
 /** What waits in a project that is not on screen. */
