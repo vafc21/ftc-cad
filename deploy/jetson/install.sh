@@ -46,6 +46,10 @@ UV_ASSET=uv-aarch64-unknown-linux-gnu
 UV_URL=https://github.com/astral-sh/uv/releases/download/$UV_VERSION/$UV_ASSET.tar.gz
 CODEX_ASSET=codex-aarch64-unknown-linux-musl
 CODEX_URL=https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/$CODEX_ASSET.tar.gz
+# Codex calls tools through this program, a separate file of the same release, which it starts from the
+# folder its own file is in (ruling R72). Without it Codex runs but can't call our tools.
+CODEX_HOST_ASSET=codex-code-mode-host-aarch64-unknown-linux-musl
+CODEX_HOST_URL=https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/$CODEX_HOST_ASSET.tar.gz
 CODEX_RELEASE=https://api.github.com/repos/openai/codex/releases/tags/rust-v$CODEX_VERSION
 # The versioned download that Anthropic's own installer uses; that installer always takes the newest
 # version, so it is not used. The manifest has the SHA-256 of each platform's file.
@@ -225,22 +229,34 @@ install_server() {
     chmod -R a+rX "$VENV"
 }
 
-codex_ok() { [ -x "$CODEX_DIR/codex" ] && links_to "$CODEX_CURRENT" "$CODEX_VERSION"; }
-get_codex() {
+codex_ok() { [ -x "$CODEX_DIR/codex" ] && [ -x "$CODEX_DIR/codex-code-mode-host" ] && links_to "$CODEX_CURRENT" "$CODEX_VERSION"; }
+# ASSET URL PINNED: one file of Codex's release, checked against GitHub's digest and versions.env, and
+# unpacked in $WORK/codex; the program in it must be a plain file of the asset's name.
+get_codex_file() {
     local tmp=$WORK/codex want
-    mkdir "$tmp"
-    curl -fsSL -o "$tmp/codex.tar.gz" "$CODEX_URL"
-    # GitHub keeps a digest for each file of a release.
-    want=$(curl -fsSL "$CODEX_RELEASE" | "$VENV/bin/python" -c '
+    curl -fsSL -o "$tmp/$1.tar.gz" "$2"
+    want=$("$VENV/bin/python" -c '
 import json, sys
 name = sys.argv[1]
-for asset in json.load(sys.stdin).get("assets", []):
+for asset in json.load(open(sys.argv[2])).get("assets", []):
     if asset.get("name") == name and str(asset.get("digest", "")).startswith("sha256:"):
-        print(asset["digest"][7:])' "$CODEX_ASSET.tar.gz") || want=
-    [ -n "$want" ] || die "GitHub gave no SHA-256 for $CODEX_ASSET.tar.gz: not installed."
-    check_sha256 "$tmp/codex.tar.gz" "$want" "$CODEX_SHA256"
-    tar -xzf "$tmp/codex.tar.gz" -C "$tmp"
-    install -D -m 0755 -o root -g root "$tmp/$CODEX_ASSET" "$CODEX_DIR/codex"
+        print(asset["digest"][7:])' "$1.tar.gz" "$tmp/release.json") || want=
+    [ -n "$want" ] || die "GitHub gave no SHA-256 for $1.tar.gz: not installed."
+    check_sha256 "$tmp/$1.tar.gz" "$want" "$3"
+    tar -xzf "$tmp/$1.tar.gz" -C "$tmp" "$1" || die "$1.tar.gz holds no file $1: not installed."
+    if [ -L "$tmp/$1" ] || [ ! -f "$tmp/$1" ]; then
+        die "$1 in $1.tar.gz is not a plain file: not installed."
+    fi
+}
+get_codex() {
+    mkdir "$WORK/codex"
+    # GitHub keeps a digest for each file of a release.
+    curl -fsSL -o "$WORK/codex/release.json" "$CODEX_RELEASE" || die "GitHub did not say what Codex $CODEX_VERSION's files are: not installed."
+    # Both files are checked before either is installed.
+    get_codex_file "$CODEX_ASSET" "$CODEX_URL" "$CODEX_SHA256"
+    get_codex_file "$CODEX_HOST_ASSET" "$CODEX_HOST_URL" "$CODEX_HOST_SHA256"
+    install -D -m 0755 -o root -g root "$WORK/codex/$CODEX_ASSET" "$CODEX_DIR/codex"
+    install -D -m 0755 -o root -g root "$WORK/codex/$CODEX_HOST_ASSET" "$CODEX_DIR/codex-code-mode-host"
     ln -sfn "$CODEX_VERSION" "$CODEX_CURRENT"
 }
 # USER HOME PROGRAM: the program in the user's ~/.local/bin, for `sudo -u USER -i` (the login).
@@ -346,7 +362,7 @@ step "Python $PYTHON_VERSION (uv's build, checked by uv) in $PYTHONS (its links 
     python_ok make_venv
 step "the server from $REPO/server, with its packages from PyPI (pydantic, mcp 2.3.0, fastapi, uvicorn, websockets), into $VENV (and $SOURCE_STAMP)" \
     server_ok install_server
-step "Codex $CODEX_VERSION from $CODEX_URL, checked against GitHub's digest and versions.env, to $CODEX_DIR/codex, with the link $CODEX_CURRENT" \
+step "Codex $CODEX_VERSION from $CODEX_URL, and its tool host from $CODEX_HOST_URL, each checked against GitHub's digest and versions.env, to $CODEX_DIR/codex and $CODEX_DIR/codex-code-mode-host, with the link $CODEX_CURRENT" \
     codex_ok get_codex
 step "Claude Code $CLAUDE_VERSION from $CLAUDE_URL, checked against its manifest and versions.env, to $CLAUDE_DIR/claude, with the link $CLAUDE_CURRENT" \
     claude_ok get_claude

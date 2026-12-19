@@ -66,9 +66,13 @@ class Programs:
 
 
 class Machine:
-    def __init__(self, tailscale=TAILSCALE + "\n", available_kb=5_900_000, ps=None):
-        self.tailscale, self.available_kb = tailscale, available_kb
+    def __init__(self, tailscale=TAILSCALE + "\n", available_kb=5_900_000, ps=None,
+                 codex_host=Path("/opt/ftccad/codex/0.177.1/codex-code-mode-host")):
+        self.tailscale, self.available_kb, self.host = tailscale, available_kb, codex_host
         self.ps = ps or " 120000 python3\n 4900000 llama-server\n 300000 gnome-shell\n 2000 bash\n"
+
+    def codex_host(self):
+        return self.host
 
     async def run(self, argv):
         if argv[:3] == ["tailscale", "ip", "-4"]:
@@ -247,6 +251,64 @@ async def test_claude_with_an_api_key_fails(setup):
 async def test_a_login_answer_that_cant_be_read_fails(setup):
     checks = await check(setup, Programs(claude_auth_status=(0, "Welcome!")))
     assert "Claude login" in failed(checks)
+
+
+# ---- R72: Codex's tool host, a separate file of its release ----
+
+async def test_codex_without_its_tool_host_fails_plainly(setup):
+    checks = await check(setup, machine=Machine(codex_host=None))
+    assert failed(checks) == {"Codex tool host": (
+        "Codex's tool host is missing (codex-code-mode-host, beside /opt/ftccad/codex/current/codex); "
+        "without it Codex can't call our tools. Run install.sh again.")}
+    assert report(checks)[1] == 1
+
+
+async def test_codex_with_its_tool_host_passes(setup):
+    result = named(await check(setup), "Codex tool host")
+    assert result.status == "ok" and "/opt/ftccad/codex/0.177.1" in result.text
+
+
+async def test_the_tool_host_is_checked_even_if_codex_does_not_start(setup):
+    checks = await check(setup, Programs(codex=PermissionError("sudo said no")), Machine(codex_host=None))
+    assert "Codex tool host" in failed(checks)
+
+
+def install_codex(root: Path, files=("codex", "codex-code-mode-host"), mode=0o755) -> Path:
+    """/opt/ftccad/codex as install.sh makes it: the version's folder and the link `current` to it."""
+    version = root / "codex" / "0.177.1"
+    version.mkdir(parents=True)
+    for name in files:
+        (version / name).write_text("#!/bin/sh\n")
+        (version / name).chmod(mode)
+    (root / "codex" / "current").symlink_to("0.177.1")
+    return root / "codex" / "current" / "codex"
+
+
+def test_the_machine_looks_for_the_host_beside_the_codex_that_run_cli_starts(tmp_path, monkeypatch):
+    monkeypatch.setattr(doctor, "CODEX_PROGRAM", str(install_codex(tmp_path)))
+    assert doctor.Machine().codex_host() == (tmp_path / "codex" / "0.177.1" / "codex-code-mode-host").resolve()
+
+
+@pytest.mark.parametrize("files, mode", [(("codex",), 0o755), (("codex", "codex-code-mode-host"), 0o644)])
+def test_a_host_that_is_not_there_or_cant_run_is_not_found(tmp_path, monkeypatch, files, mode):
+    program = install_codex(tmp_path, files, mode)
+    program.resolve().chmod(0o755)
+    monkeypatch.setattr(doctor, "CODEX_PROGRAM", str(program))
+    assert doctor.Machine().codex_host() is None
+
+
+def test_a_host_beside_the_link_but_not_beside_codex_is_not_found(tmp_path, monkeypatch):
+    """Codex follows the link to its own file; a host in the link's folder is not the one it starts."""
+    program = install_codex(tmp_path, ("codex",))
+    (tmp_path / "codex" / "codex-code-mode-host").write_text("#!/bin/sh\n")
+    (tmp_path / "codex" / "codex-code-mode-host").chmod(0o755)
+    monkeypatch.setattr(doctor, "CODEX_PROGRAM", str(program))
+    assert doctor.Machine().codex_host() is None
+
+
+def test_doctor_looks_at_the_codex_that_run_cli_starts():
+    run_cli = (Path(__file__).resolve().parents[2] / "deploy" / "jetson" / "run-cli").read_text()
+    assert f"\nCLI_BIN_codex={doctor.CODEX_PROGRAM}\n" in run_cli
 
 
 async def test_a_program_that_does_not_start_fails_plainly(setup):

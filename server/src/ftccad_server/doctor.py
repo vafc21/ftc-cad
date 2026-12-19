@@ -19,6 +19,7 @@ import contextlib
 import ipaddress
 import json
 import math
+import os
 import random
 import re
 import secrets
@@ -51,6 +52,10 @@ Status = Literal["ok", "warn", "fail"]
 
 PROGRAMS = {"claude": "Claude Code", "codex": "Codex"}
 MIN_VERSIONS = {"claude": (2, 1, 346), "codex": (0, 177, 1)}   # Codex: the plan's floor; Claude: the tested one
+CODEX_PROGRAM = "/opt/ftccad/codex/current/codex"   # the Codex that run-cli starts (its CLI_BIN_codex)
+# Codex 0.177 calls tools through this program, a separate file of its release, which it starts from beside
+# its own file (R72). Without it Codex runs but can't call our tools.
+CODEX_HOST = "codex-code-mode-host"
 LOGIN = {"claude": "sudo -u ftccad-claude -i claude",
          "codex": "sudo -u ftccad-codex -i codex login --device-auth"}
 LOGIN_FILES = {"claude": "~/.claude/.credentials.json", "codex": "~/.codex/auth.json"}
@@ -122,6 +127,12 @@ class Machine:
         except OSError:
             return ""
 
+    def codex_host(self) -> Path | None:
+        """Codex's tool host where Codex looks for it, beside its own file (links followed); None if it is
+        not there or can't be run."""
+        host = Path(os.path.realpath(CODEX_PROGRAM)).parent / CODEX_HOST
+        return host if host.is_file() and os.access(host, os.X_OK) else None
+
 
 class _NotStarted(Exception):
     pass
@@ -165,6 +176,8 @@ async def run_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], la
             checks.append(_fail(f"{program} version",
                                 f"{program} could not be started as ftccad-{cli} ({why}). Run install.sh again."))
             login = _fail(f"{program.split()[0]} login", f"Not known: {program} could not be started.")
+        if cli == "codex":
+            checks.append(_codex_host(machine))
         checks.append(login)
         if login.status == "ok":
             logged_in.append(cli)
@@ -328,6 +341,15 @@ async def _version(launch: Launcher, cli: str) -> Check:
         return _fail(name, f"{program} is {shown}; it must be {'.'.join(map(str, least))} or newer. "
                            "Run install.sh again.")
     return _ok(name, f"{shown}, run as ftccad-{cli}.")
+
+
+def _codex_host(machine: Machine) -> Check:
+    name = "Codex tool host"
+    host = machine.codex_host()
+    if host is None:
+        return _fail(name, f"Codex's tool host is missing ({CODEX_HOST}, beside {CODEX_PROGRAM}); "
+                           "without it Codex can't call our tools. Run install.sh again.")
+    return _ok(name, f"{CODEX_HOST} is beside Codex, in {host.parent}.")
 
 
 async def _features(launch: Launcher) -> Check:

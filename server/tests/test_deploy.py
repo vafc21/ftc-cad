@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 from pathlib import Path
 
@@ -147,7 +148,7 @@ def test_the_pinned_python_is_one_the_server_takes():
 
 
 def test_the_downloads_have_pinned_checksums():
-    for name in ("UV_SHA256", "CODEX_SHA256", "CLAUDE_SHA256"):
+    for name in ("UV_SHA256", "CODEX_SHA256", "CODEX_HOST_SHA256", "CLAUDE_SHA256"):
         assert re.fullmatch(r"[0-9a-f]{64}", setting("versions.env", name)), name
 
 
@@ -213,6 +214,8 @@ def test_plan_lists_every_change_and_changes_nothing(jetson):
                    "/opt/ftccad/empty/claude", "/var/lib/ftccad/data", "/var/lib/ftccad/backups", "/run/ftccad",
                    "uv 0.13.16", "Python 3.12.16", "Codex 0.177.1", "Claude Code 2.1.346",
                    "rust-v0.177.1/codex-aarch64-unknown-linux-musl.tar.gz", "/etc/sudoers.d/ftccad",
+                   "rust-v0.177.1/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
+                   "/opt/ftccad/codex/0.177.1/codex-code-mode-host",
                    "downloads.claude.ai/claude-code-releases/2.1.346/linux-arm64/claude",
                    "/opt/ftccad/claude/2.1.346/claude", "/var/lib/ftccad-claude/.local/bin/claude", "/var/lib/ftccad-codex/.codex",
                    "ftccad ALL = (ftccad-claude, ftccad-codex) NOPASSWD: /opt/ftccad/bin/run-cli, /opt/ftccad/bin/stop-cli",
@@ -401,3 +404,165 @@ def test_a_rerun_always_reloads_systemd_and_restarts_a_running_server():
     assert script.rfind("if", 0, reload) == script.rfind("if [ $PLAN = 0 ]", 0, reload)
     restart = script[script.index("running ftccad-server.service"):]
     assert "CHANGES" not in restart.split("fi\n")[0]
+
+
+# ---- R72: Codex and its tool host, downloaded and checked (install.sh's own functions, on a fake release) ----
+
+CODEX_FILES = {"codex": "codex-aarch64-unknown-linux-musl", "host": "codex-code-mode-host-aarch64-unknown-linux-musl"}
+INSTALLED_AS = {"codex": "codex", "host": "codex-code-mode-host"}
+
+
+def install_functions() -> str:
+    """Every function of install.sh, and none of its steps."""
+    script = text("install.sh")
+    found = re.findall(r"(?ms)^\w+\(\) \{ [^\n]*\}$|^\w+\(\) \{(?: #[^\n]*)?\n.*?^\}$", script)
+    assert any(f.startswith("get_codex()") for f in found) and any(f.startswith("codex_ok()") for f in found)
+    return "\n".join(found)
+
+
+def sha256(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def release(tmp_path, jetson):
+    """Codex's GitHub release as files, a curl that serves them, and an `install` that only copies."""
+    folder = tmp_path / "release"
+    folder.mkdir()
+    pins = {}
+    for key, asset in CODEX_FILES.items():
+        binary = tmp_path / "build" / asset
+        binary.parent.mkdir(exist_ok=True)
+        binary.write_text(f"#!/bin/sh\necho {key}\n")
+        with tarfile.open(folder / f"{asset}.tar.gz", "w:gz") as tar:
+            tar.add(binary, arcname=asset)
+        pins[key] = sha256(folder / f"{asset}.tar.gz")
+    stubs = jetson["stubs"]
+    (stubs / "curl").write_text(f"""#!/bin/bash
+out=; url=
+while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift 2;; -*) shift;; *) url=$1; shift;; esac; done
+echo "curl $url" >> "{jetson['log']}"
+file="{folder}/$(basename "$url")"
+[ -f "$file" ] || exit 22
+if [ -n "$out" ]; then cp "$file" "$out"; else cat "$file"; fi
+""")
+    (stubs / "install").write_text(f"""#!/bin/bash
+echo "install $*" >> "{jetson['log']}"
+for arg; do src=$dst; dst=$arg; done
+mkdir -p "$(dirname "$dst")" && cp "$src" "$dst" && chmod 755 "$dst"
+""")
+    for name in CHANGING:   # the real ones, in the test's own folders; only curl and install stand in
+        if name not in ("curl", "install"):
+            (stubs / name).unlink()
+    if shutil.which("sha256sum", path="/usr/bin:/bin") is None:   # macOS has it in /sbin only, or not at all
+        (stubs / "sha256sum").write_text('#!/bin/bash\nexec shasum -a 256 "$@"\n')
+    else:
+        (stubs / "sha256sum").unlink()
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    venv = tmp_path / "venv" / "bin"
+    venv.mkdir(parents=True)
+    (venv / "python").symlink_to(sys.executable)
+    opt = tmp_path / "opt"
+    published = {key: pins[key] for key in CODEX_FILES}
+    return {"folder": folder, "pins": pins, "published": published, "opt": opt, "tmp": tmp_path}
+
+
+def publish(release):
+    version = setting("versions.env", "CODEX_VERSION")
+    assets = [{"name": f"{asset}.tar.gz", "digest": f"sha256:{release['published'][key]}"}
+              for key, asset in CODEX_FILES.items() if release["published"][key] is not None]
+    import json
+    (release["folder"] / f"rust-v{version}").write_text(json.dumps({"assets": assets}))
+
+
+def get_codex(release, jetson):
+    publish(release)
+    work = release["tmp"] / "work"
+    work.mkdir(exist_ok=True)
+    codex_lines = "\n".join(re.findall(r"(?m)^CODEX_\w+=.*$", text("install.sh")))
+    harness = f"""set -euo pipefail
+. "{DEPLOY / 'versions.env'}"
+CODEX_SHA256={release['pins']['codex']}
+CODEX_HOST_SHA256={release['pins']['host']}
+OPT="{release['opt']}"; VENV="{release['tmp'] / 'venv'}"; WORK="{work}"; PLAN=0
+{codex_lines}
+{install_functions()}
+if codex_ok; then echo "ok before"; fi
+get_codex
+if codex_ok; then echo "ok after"; fi
+"""
+    result = subprocess.run(["bash", "-c", harness], capture_output=True, text=True,
+                            env={"PATH": jetson["path"], "HOME": "/nonexistent", "LANG": "C"}, cwd="/")
+    calls = jetson["log"].read_text().splitlines() if jetson["log"].exists() else []
+    return result, calls
+
+
+def test_codex_and_its_tool_host_come_from_the_release_checked_and_owned_by_root(release, jetson):
+    result, calls = get_codex(release, jetson)
+    assert result.returncode == 0, result.stdout + result.stderr
+    version = setting("versions.env", "CODEX_VERSION")
+    folder = release["opt"] / "codex" / version
+    for key, asset in CODEX_FILES.items():
+        assert f"curl https://github.com/openai/codex/releases/download/rust-v{version}/{asset}.tar.gz" in calls
+        assert (folder / INSTALLED_AS[key]).read_text() == f"#!/bin/sh\necho {key}\n"
+        assert [c for c in calls if c.startswith("install ") and c.endswith(f"/{asset} {folder / INSTALLED_AS[key]}")
+                and " -m 0755 -o root -g root " in c], calls
+    assert os.readlink(release["opt"] / "codex" / "current") == version
+    assert result.stdout.count("SHA-256 checked") == 2
+    assert "ok before" not in result.stdout and "ok after" in result.stdout
+
+
+def test_an_install_without_the_tool_host_gets_it_on_the_next_run(release, jetson):
+    version = setting("versions.env", "CODEX_VERSION")
+    folder = release["opt"] / "codex" / version
+    folder.mkdir(parents=True)
+    (folder / "codex").write_text("#!/bin/sh\n")
+    (folder / "codex").chmod(0o755)
+    (release["opt"] / "codex" / "current").symlink_to(version)
+    result, _ = get_codex(release, jetson)
+    assert result.returncode == 0, result.stderr
+    assert "ok before" not in result.stdout and "ok after" in result.stdout
+    assert (folder / "codex-code-mode-host").read_text() == "#!/bin/sh\necho host\n"
+
+
+@pytest.mark.parametrize("key", list(CODEX_FILES))
+@pytest.mark.parametrize("wrong", ["published", "pinned", "not published"])
+def test_a_file_that_does_not_match_its_checksums_is_refused_and_nothing_is_installed(release, jetson, key, wrong):
+    if wrong == "published":
+        release["published"][key] = "0" * 64
+    elif wrong == "pinned":
+        release["pins"][key] = "1" * 64
+    else:
+        release["published"][key] = None
+    result, calls = get_codex(release, jetson)
+    asset = CODEX_FILES[key]
+    assert result.returncode == 1
+    expected = {"published": "0" * 64 + " as published: not installed.",
+                "pinned": "1" * 64 + " as pinned in versions.env: not installed.",
+                "not published": f"GitHub gave no SHA-256 for {asset}.tar.gz: not installed."}[wrong]
+    assert expected in result.stderr and asset in result.stderr
+    assert not [c for c in calls if c.startswith("install ")]
+    assert not (release["opt"] / "codex").exists()
+
+
+@pytest.mark.parametrize("key", list(CODEX_FILES))
+@pytest.mark.parametrize("inside", ["nothing of that name", "a link"])
+def test_a_release_file_without_the_program_in_it_is_refused(release, jetson, key, inside):
+    asset = CODEX_FILES[key]
+    tarball = release["folder"] / f"{asset}.tar.gz"
+    with tarfile.open(tarball, "w:gz") as tar:
+        if inside == "a link":
+            member = tarfile.TarInfo(asset)
+            member.type, member.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        else:
+            member = tarfile.TarInfo("README")
+        tar.addfile(member)
+    release["pins"][key] = release["published"][key] = sha256(tarball)
+    result, calls = get_codex(release, jetson)
+    assert result.returncode == 1
+    assert {"nothing of that name": f"{asset}.tar.gz holds no file {asset}: not installed.",
+            "a link": f"{asset} in {asset}.tar.gz is not a plain file: not installed."}[inside] in result.stderr
+    assert not [c for c in calls if c.startswith("install ")]
+    assert not (release["opt"] / "codex").exists()

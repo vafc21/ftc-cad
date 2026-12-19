@@ -9,7 +9,7 @@ The server runs the AI programs (Claude Code and Codex) for the FTC CAD app. It 
 |---|---|
 | User `ftccad`: runs the server. No password, no login shell. | home `/var/lib/ftccad`; database in `data/`, nightly copies in `backups/` |
 | Users `ftccad-claude` and `ftccad-codex`: each runs one AI program and keeps its login. No password. | `/var/lib/ftccad-claude`, `/var/lib/ftccad-codex` |
-| Python 3.12 (its own, by `uv`), the server's venv, `uv`, Codex, Claude Code (updates off) | `/opt/ftccad` (owned by root, so the programs can't change themselves) |
+| Python 3.12 (its own, by `uv`), the server's venv, `uv`, Codex and its tool host `codex-code-mode-host`, Claude Code (updates off) | `/opt/ftccad` (owned by root, so the programs can't change themselves) |
 | Settings | `/etc/ftccad/ftccad.env`, `/etc/ftccad/claude-mcp.json` |
 | The rule that lets `ftccad` start and stop the two programs, and nothing else | `/etc/sudoers.d/ftccad` |
 | Services: the server, the nightly copy | `ftccad-server.service`, `ftccad-backup.timer` |
@@ -17,7 +17,11 @@ The server runs the AI programs (Claude Code and Codex) for the FTC CAD app. It 
 
 It does not touch docker, the desktop, Tailscale's settings or the system's Python. The versions it
 downloads, and their SHA-256, are pinned in `versions.env`; each download must match both the
-checksum published with it and the pinned one. Claude Code comes from its versioned download
+checksum published with it and the pinned one. Codex is two files of its GitHub release: `codex`, and
+`codex-code-mode-host`, the program through which Codex calls tools (Codex 0.177 starts it from the
+folder its own file is in, so it goes beside it in `/opt/ftccad/codex/VERSION/`; without it Codex runs
+but can't call our tools). Each has its own pin (`CODEX_SHA256`, `CODEX_HOST_SHA256`) and GitHub's
+digest, and both are checked before either is installed. Claude Code comes from its versioned download
 (`downloads.claude.ai/claude-code-releases/VERSION/linux-arm64/claude`), not from Anthropic's
 `install.sh`, which always takes the newest version. The install needs the internet (GitHub, PyPI,
 downloads.claude.ai) and about 800 MB of disk.
@@ -90,7 +94,10 @@ it stops before changing anything and names it.
 - Update when no job runs: the install restarts a running server, which ends every job that is
   running. Bring the new code over (as in step 1), then `./install.sh --plan` and `sudo ./install.sh`.
   It installs the new server and restarts it if it was running. New versions of the programs: change
-  the version and its SHA-256 in `versions.env`, then the same.
+  the version and its SHA-256 in `versions.env`, then the same. A new Codex needs both SHA-256s:
+  `CODEX_SHA256` for `codex-aarch64-unknown-linux-musl.tar.gz` and `CODEX_HOST_SHA256` for
+  `codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz`, both from the release `rust-vVERSION`
+  (`gh api repos/openai/codex/releases/tags/rust-vVERSION` lists each file's digest).
   After Codex changes, run `ftccad-server doctor`: it fails if a new Codex feature is on that we
   don't know (see below).
 
@@ -116,7 +123,8 @@ it fails with a message saying to start the server once.
 Without `--live` (uses no plan): the address is the Jetson's Tailscale address; the database's layout;
 Claude's MCP settings (our tools, tool calls of up to 2000 seconds); free memory (warns below 1.5 GB
 and names what uses the most); the last backup; the versions of Claude Code (2.1.346 or newer) and
-Codex (0.177.1 or newer); Codex's features with our `--disable` list (the shell must be off, and every
+Codex (0.177.1 or newer); that Codex's tool host `codex-code-mode-host` is beside the `codex` that
+run-cli starts (if not: run install.sh again); Codex's features with our `--disable` list (the shell must be off, and every
 feature that is on must be one we know); both logins (with a plan, never an API key); how much of each
 plan is used. With `--live`, for each program: our tools work, a 6-minute tool call is survived, it
 names the colours of the four plain-colour pictures from `take_pictures` in order (so it sees pictures
