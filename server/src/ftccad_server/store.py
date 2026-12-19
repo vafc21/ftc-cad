@@ -1,4 +1,5 @@
-"""Projects, versions, jobs, laptop keys and FTC CAD's share of each plan, in one SQLite file.
+"""Projects, versions, jobs, people and their laptop keys, and FTC CAD's share of each plan, in one
+SQLite file.
 
 SQLite can't store half an emoji, and one would lose everything that is saved with it. So all text
 from outside goes through `clean_text` here, whoever calls.
@@ -25,7 +26,7 @@ BACKUPS_KEPT = 14
 # The layout of the tables, kept in the file as `PRAGMA user_version`. From v0.1.0 on every change
 # of the layout gets a new number and an upgrade step in UPGRADES, or an update would break the
 # saved projects. A file made before layouts were numbered says 0.
-LAYOUT = 2
+LAYOUT = 3
 
 CLIS = ("claude", "codex")   # the plans FTC CAD uses
 
@@ -114,6 +115,74 @@ CREATE TABLE IF NOT EXISTS share_books (
 """
 
 
+# Layout 3 adds people, each laptop's person, the codes that invite people and add laptops, the wrong
+# codes per client address, and the team's change list, which is never changed or deleted.
+LAYOUT_3 = """
+CREATE TABLE IF NOT EXISTS people (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL,
+    position TEXT NOT NULL CHECK (position IN ('none','builder','lead','mentor')),
+    ai INTEGER NOT NULL DEFAULT 0 CHECK (ai IN (0,1)),
+    is_owner INTEGER NOT NULL DEFAULT 0 CHECK (is_owner IN (0,1)),
+    created_at TEXT NOT NULL,
+    removed_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS people_active_name ON people(name_key) WHERE removed_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS people_one_owner ON people(is_owner) WHERE is_owner = 1 AND removed_at IS NULL;
+CREATE TABLE IF NOT EXISTS codes (
+    hash TEXT PRIMARY KEY,
+    person_id TEXT NOT NULL REFERENCES people(id),
+    for_new_person INTEGER NOT NULL CHECK (for_new_person IN (0,1)),
+    made_by_laptop TEXT REFERENCES laptops(id),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    cancelled_at TEXT,
+    used_at TEXT,
+    used_key_hash TEXT,
+    laptop_id TEXT REFERENCES laptops(id)
+);
+CREATE TABLE IF NOT EXISTS wrong_codes (
+    address TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS wrong_codes_by_address ON wrong_codes(address, at);
+CREATE TABLE IF NOT EXISTS team_changes (
+    n INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    by_person TEXT REFERENCES people(id),
+    on_jetson INTEGER NOT NULL CHECK (on_jetson IN (0,1)),
+    kind TEXT NOT NULL CHECK (kind IN ('update','invite','code','join','position','rename','ai','remove_person',
+                                       'remove_laptop','cancel','owner')),
+    person_id TEXT REFERENCES people(id),
+    detail TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TRIGGER IF NOT EXISTS team_changes_no_update BEFORE UPDATE ON team_changes
+BEGIN SELECT RAISE(ABORT, 'a team change is never changed'); END;
+CREATE TRIGGER IF NOT EXISTS team_changes_no_delete BEFORE DELETE ON team_changes
+BEGIN SELECT RAISE(ABORT, 'a team change is never deleted'); END;
+"""
+
+# Columns layout 3 adds to laptops. ALTER TABLE has no IF NOT EXISTS, so each is added only when missing.
+LAYOUT_3_LAPTOP_COLUMNS = (("person_id", "TEXT REFERENCES people(id)"), ("seen_at", "TEXT"))
+
+UPGRADE_3_NOTE = ('Every laptop from before is now Vlad\'s (the owner, a mentor, AI on). '
+                  'To change the name: sudo ftccad-server rename "Vlad" "..."')
+
+
+def _owner(db: sqlite3.Connection) -> str:
+    """The Jetson's owner. Before there is one: "Vlad", a mentor with the AI on, as the update to
+    layout 3 makes them (today only Vlad has keys), with the team change that says so."""
+    row = db.execute("SELECT id FROM people WHERE is_owner = 1 AND removed_at IS NULL").fetchone()
+    if row:
+        return row[0]
+    person, now = str(uuid.uuid4()), _now()
+    db.execute("INSERT INTO people (id, name, name_key, position, ai, is_owner, created_at) "
+               "VALUES (?, 'Vlad', 'vlad', 'mentor', 1, 1, ?)", (person, now))
+    db.execute("INSERT INTO team_changes (at, on_jetson, kind, person_id) VALUES (?, 1, 'update', ?)", (now, person))
+    return person
+
+
 def _layout_0_to_1(db: sqlite3.Connection) -> None:
     for statement in _statements(SCHEMA):   # adds what a file from before numbered layouts lacks, keeps the rest
         db.execute(statement)
@@ -124,9 +193,25 @@ def _layout_1_to_2(db: sqlite3.Connection) -> None:
         db.execute(statement)
 
 
+def _layout_2_to_3(db: sqlite3.Connection) -> bool:
+    """True when there were laptops: every one of them is now the owner's, Vlad's, removed ones too
+    (History names their person)."""
+    for statement in _statements(LAYOUT_3):
+        db.execute(statement)
+    have = {row[1] for row in db.execute("PRAGMA table_info(laptops)")}
+    for column, kind in LAYOUT_3_LAPTOP_COLUMNS:
+        if column not in have:
+            db.execute(f"ALTER TABLE laptops ADD COLUMN {column} {kind}")
+    if db.execute("SELECT 1 FROM laptops WHERE person_id IS NULL LIMIT 1").fetchone() is None:
+        return False   # no laptops: nobody is made
+    db.execute("UPDATE laptops SET person_id = ? WHERE person_id IS NULL", (_owner(db),))
+    return True
+
+
 # Each step takes a file from the layout number to the next one. It runs inside a transaction that also
-# sets the new number, so it must not commit (no executescript), and it is never run twice.
-UPGRADES = {0: _layout_0_to_1, 1: _layout_1_to_2}
+# sets the new number, so it must not commit (no executescript), and it is never run twice. What it
+# returns, `_upgrade` gives back under the layout it started from.
+UPGRADES = {0: _layout_0_to_1, 1: _layout_1_to_2, 2: _layout_2_to_3}
 
 
 class LayoutNotKnown(Exception):
@@ -196,9 +281,11 @@ def read_layout(path: Path) -> int | None:
         db.close()
 
 
-def _upgrade(path: Path, db: sqlite3.Connection) -> None:
+def _upgrade(path: Path, db: sqlite3.Connection) -> dict[int, object]:
     """Brings an older layout up to LAYOUT, one step at a time, each step and its number in one
-    transaction. A copy of the file is kept first, beside it, named after the first step's layout."""
+    transaction. A copy of the file is kept first, beside it, named after the first step's layout.
+    Gives back what each step that ran here returned, by the layout it started from."""
+    done: dict[int, object] = {}
     layout = _layout(db)
     if layout < LAYOUT and db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
         _checked_copy(path, _free_name(path.parent, f"ftccad-before-layout-{layout + 1}-{_stamp()}"))
@@ -209,10 +296,11 @@ def _upgrade(path: Path, db: sqlite3.Connection) -> None:
             _refuse_unknown(path, layout)
             if layout >= LAYOUT:
                 db.execute("COMMIT")
-                return
-            UPGRADES[layout](db)
+                return done
+            result = UPGRADES[layout](db)
             db.execute(f"PRAGMA user_version = {layout + 1}")
             db.execute("COMMIT")
+            done[layout] = result
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")
@@ -281,6 +369,8 @@ class Store:
 
     def __init__(self, path: Path, busy_timeout_s: float = BUSY_TIMEOUT_S):
         self.path = Path(path)
+        # To be shown to whoever started the server: set when this Store took a file with laptops to layout 3.
+        self.upgrade_note: str | None = None
         self.busy_timeout_s = busy_timeout_s   # for every call after this one
         folder = self.path.parent
         folder.mkdir(parents=True, exist_ok=True)
@@ -296,7 +386,8 @@ class Store:
         try:
             _refuse_unknown(self.path, _layout(db))   # before anything is written to it
             db.execute("PRAGMA journal_mode=WAL").fetchone()  # kept in the file from now on
-            _upgrade(self.path, db)
+            if _upgrade(self.path, db).get(2):
+                self.upgrade_note = UPGRADE_3_NOTE
         finally:
             db.close()
 
@@ -329,15 +420,17 @@ class Store:
     # laptops
 
     def add_laptop(self, name: str) -> str:
+        """A laptop of the owner (made "Vlad" if there is none yet), until invites replace this."""
         name = clean_text(name).strip()
         if not name:
             raise ValueError("The laptop needs a name.")
         key = secrets.token_urlsafe(32)
         with self._tx() as db:
+            person = _owner(db)
             try:
                 db.execute(
-                    "INSERT INTO laptops (id, name, key_hash, created_at) VALUES (?,?,?,?)",
-                    (str(uuid.uuid4()), name, _hash(key), _now()),
+                    "INSERT INTO laptops (id, name, key_hash, created_at, person_id) VALUES (?,?,?,?,?)",
+                    (str(uuid.uuid4()), name, _hash(key), _now(), person),
                 )
             except sqlite3.IntegrityError:
                 raise NameInUse(f"A laptop named {name!r} already exists.") from None
