@@ -225,6 +225,8 @@ source_hash() {
 }
 server_ok() { [ -f "$SOURCE_STAMP" ] && [ "$(cat "$SOURCE_STAMP")" = "$(source_hash)" ]; }
 install_server() {
+    # First: the sync below removes the installed server, so until it is back no stamp may say it is there.
+    rm -f "$SOURCE_STAMP"
     local tmp=$WORK/server # built from a copy: a build leaves files that root would own in the checkout
     mkdir "$tmp"
     cp -R "$REPO/server/src" "$REPO/server/pyproject.toml" "$tmp/"

@@ -621,24 +621,26 @@ def server_install(tmp_path, jetson):
         (stubs / "sha256sum").write_text('#!/bin/bash\nexec shasum -a 256 "$@"\n')
         (stubs / "sha256sum").chmod(0o755)
     uv = tmp_path / "uv"
-    uv.write_text(f'#!/bin/bash\necho "uv $*" >> "{jetson["log"]}"\n[ "$1 $2" != "pip check" ] || exit "${{CHECK:-0}}"\n')
+    uv.write_text(f'#!/bin/bash\necho "uv $*" >> "{jetson["log"]}"\n[ "$1 $2" != "pip check" ] || exit "${{CHECK:-0}}"\n'
+                  '[ "$1 $2" != "pip install" ] || exit "${BUILD:-0}"\n')
     uv.chmod(0o755)
     (tmp_path / "venv").mkdir()
     places = "\n".join(re.findall(r"(?m)^(?:LOCK|BUILD_LOCK|SOURCE_STAMP)=.*$", text("install.sh")))
-    harness = f"""set -euo pipefail
-REPO="{repo}"; VENV="{tmp_path / 'venv'}"; UV="{uv}"; WORK="{tmp_path / 'work'}"; PYTHONS="{tmp_path / 'python'}"
+    prefix = f"""set -euo pipefail
+REPO="{repo}"; VENV="{tmp_path / 'venv'}"; UV="{uv}"; WORK="{tmp_path}/work-$$"; PYTHONS="{tmp_path / 'python'}"
 {places}
 {install_functions()}
 mkdir "$WORK"
-server_ok && echo "ok before"
+"""
+    first_install = """server_ok && echo "ok before"
 install_server
 server_ok && echo "ok after"
 echo "x" >> "$LOCK"
 server_ok || echo "a changed lock is installed again"
 """
 
-    def run(**env):
-        result = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, cwd="/",
+    def run(steps=first_install, **env):
+        result = subprocess.run(["bash", "-c", prefix + steps], capture_output=True, text=True, cwd="/",
                                 env={"PATH": jetson["path"], "HOME": "/nonexistent", "LANG": "C", **env})
         calls = [c for c in jetson["log"].read_text().splitlines() if c.startswith("uv ")] if jetson["log"].exists() else []
         return result, calls
@@ -665,3 +667,23 @@ def test_packages_that_do_not_fit_together_stop_the_install_and_it_is_tried_agai
     assert result.returncode == 1
     assert "the server's packages do not fit together" in result.stderr
     assert not (server_install["venv"] / "ftccad-source.sha256").exists()
+
+
+def test_a_failed_build_leaves_no_stamp_so_the_old_source_is_installed_again(server_install):
+    """Review of Task 12: the sync removes the installed server first; its old stamp must go with it."""
+    steps = 'server_ok || { echo "installing"; install_server; }\nserver_ok && echo "ok after"\n'
+    result, _ = server_install["run"](steps)
+    assert result.returncode == 0 and "installing" in result.stdout and "ok after" in result.stdout, result.stderr
+    stamp = server_install["venv"] / "ftccad-source.sha256"
+    assert stamp.exists()
+    source = server_install["repo"] / "server" / "src" / "ftccad_server" / "__init__.py"
+    before = source.read_text()
+    source.write_text(before + "# a newer server\n")
+    result, _ = server_install["run"](steps, BUILD="1")   # the newer server does not build
+    assert result.returncode != 0 and "installing" in result.stdout
+    assert not stamp.exists()
+    source.write_text(before)   # back to the commit that was installed
+    result, calls = server_install["run"](steps)
+    assert result.returncode == 0, result.stderr
+    assert "installing" in result.stdout and "ok after" in result.stdout
+    assert calls[-3].startswith("uv pip sync ") and calls[-2].startswith("uv pip install ") and calls[-1].startswith("uv pip check ")
