@@ -95,13 +95,36 @@ test("two part names swapped, with nothing moved, are not holes in other places"
   expect(lines.map(({ what, how }) => `${what}: ${how}`)).toEqual(["Parts: 2 of 3 with another name", "Size: no change"]);
 });
 
-test("a renamed part with very many holes is paired quickly", () => {
-  const holes = grid.slice(0, 1600).map((center) => ({ center }));
-  const before = design(holes);
-  const after = design(holes.map((hole) => ({ ...hole, part: "b" })), ["b"]);
-  const start = performance.now();
-  expect(whatChanged(before, after).lines.map(({ what, how }) => `${what}: ${how}`)).toEqual(["a: now named b", "Size: no change"]);
-  expect(performance.now() - start).toBeLessThan(50);
+test("a renamed part with very many holes is paired with work that grows no faster than its holes", () => {
+  // Not a time, which depends on the machine and what else it does: how often the pairing reads a coordinate
+  // of a hole's place or axis, for 4 times the holes. Paired as now, by slices of their place, that is about 4
+  // times as often; compared each with each, it would be 16 times.
+  let looks = 0;
+  const counted = (numbers: number[]) =>
+    new Proxy(numbers, {
+      get: (target, key, receiver) => {
+        if (typeof key === "string" && /^\d+$/.test(key)) looks++;
+        return Reflect.get(target, key, receiver);
+      },
+    }) as [number, number, number];
+  const watched = (report: Report): Report => ({
+    ...report,
+    holes: report.holes.map((hole) => ({ ...hole, center: counted(hole.center), axis: counted(hole.axis) })),
+  });
+  const looksFor = (count: number) => {
+    // Apart from each other, so that each slice holds one: the pairing's own growth is what is counted.
+    const holes = Array.from({ length: count }, (_, i) => ({ center: [i * 2, i % 3, 0] as [number, number, number] }));
+    const before = watched(design(holes));
+    const after = watched(design(holes.map((hole) => ({ ...hole, part: "b" })), ["b"]));
+    looks = 0;
+    expect(whatChanged(before, after).lines.map(({ what, how }) => `${what}: ${how}`)).toEqual([
+      "a: now named b",
+      "Size: no change",
+    ]);
+    return looks;
+  };
+  const growth = looksFor(4000) / looksFor(1000);
+  expect(growth).toBeLessThan(8); // between 4 and 16, on the scale of growth
 });
 
 test("a plate that grows to one side keeps its holes, although their middle moves", () => {

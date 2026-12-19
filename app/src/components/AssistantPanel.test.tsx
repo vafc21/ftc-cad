@@ -961,6 +961,12 @@ const helper = (number: number, change: Partial<Extract<ServerMessage, { type: "
   ...change,
 });
 const helpersLine = () => document.querySelector<HTMLDetailsElement>(".chat details.helpers");
+/** How many lines the text of an element takes on screen, whatever the font: one box per line of it. */
+function linesOf(element: Element): number {
+  const range = document.createRange();
+  range.selectNodeContents(element);
+  return new Set([...range.getClientRects()].map(({ top }) => Math.round(top))).size;
+}
 
 test("helpers show as one folded line above the answer, and open with the keyboard", async () => {
   await opened();
@@ -987,7 +993,7 @@ test("helpers show as one folded line above the answer, and open with the keyboa
   const oneLine = chat.getByText("Measure the motor holes and say how far apart", { exact: true });
   await expect.element(oneLine).toBeVisible();
   expect(oneLine.element().textContent).toBe("Measure the motor holes and say how far apart");
-  expect(oneLine.element().getBoundingClientRect().height).toBeLessThan(30);
+  expect(linesOf(oneLine.element())).toBe(1);
   await expect.element(chat.getByText("Read the design", { exact: true })).toBeVisible();
   await expect.element(chat.getByText("Took pictures of it", { exact: true })).toBeVisible();
   await expect.element(chat.getByText("They are 40 mm apart.\nBoth 5 mm.", { exact: true })).toBeVisible();
