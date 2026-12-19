@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call: # release.yml runs it on a version tag
   push:
     branches: ["**"]
     # The server and the web part of the app have their own workflows (server.yml, app.yml).
@@ -41,10 +42,10 @@ jobs:
       run:
         working-directory: engine
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -58,10 +59,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -72,7 +73,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -85,18 +86,25 @@ jobs:
         working-directory: app/src-tauri
         run: cargo test --locked
 
+  # Also builds the installer, here and not in a job of its own: Windows minutes cost double.
+  # release.yml publishes the installer of its run.
   windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/cache@v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~\AppData\Local\pip\Cache
-          key: pip-windows-${{ hashFiles('engine/pyproject.toml', 'app/scripts/bundle-engine.ps1') }}
-      - uses: actions/cache@v6
+          key: pip-windows-${{ hashFiles('engine/requirements-windows.lock', 'app/scripts/bundle-engine.ps1') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~\.cargo\registry\index
@@ -104,11 +112,28 @@ jobs:
             app\src-tauri\target\debug\.fingerprint
             app\src-tauri\target\debug\build
             app\src-tauri\target\debug\deps
+            app\src-tauri\target\release\.fingerprint
+            app\src-tauri\target\release\build
+            app\src-tauri\target\release\deps
           key: cargo-windows-${{ hashFiles('app/src-tauri/Cargo.lock') }}
       - name: Bundle the engine
         shell: powershell # the one that comes with Windows
         run: app\scripts\bundle-engine.ps1
+      # Before the tests, so that the installer gets the engine as bundled, untouched by them.
+      - name: Build the installer (NSIS, for this user only, no administrator rights)
+        working-directory: app
+        run: |
+          npm ci
+          npm run tauri -- build --bundles nsis
+      - name: Keep the installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer
+          path: app/src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
       - name: Engine tests, with the bundled Python
+        if: ${{ !cancelled() }}
         working-directory: engine
         env:
           PYTHONPATH: ${{ runner.temp }}\pytest
