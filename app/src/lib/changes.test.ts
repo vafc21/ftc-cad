@@ -95,10 +95,11 @@ test("two part names swapped, with nothing moved, are not holes in other places"
   expect(lines.map(({ what, how }) => `${what}: ${how}`)).toEqual(["Parts: 2 of 3 with another name", "Size: no change"]);
 });
 
-test("a renamed part with very many holes is paired with work that grows no faster than its holes", () => {
-  // Not a time, which depends on the machine and what else it does: how often the pairing reads a coordinate
-  // of a hole's place or axis, for 4 times the holes. Paired as now, by slices of their place, that is about 4
-  // times as often; compared each with each, it would be 16 times.
+/**
+ * How often renaming a part with these holes reads a coordinate of a hole's place or axis. Not a time, which
+ * depends on the machine and what else it does.
+ */
+function looksToRename(holes: Partial<Report["holes"][number]>[]): number {
   let looks = 0;
   const counted = (numbers: number[]) =>
     new Proxy(numbers, {
@@ -111,19 +112,30 @@ test("a renamed part with very many holes is paired with work that grows no fast
     ...report,
     holes: report.holes.map((hole) => ({ ...hole, center: counted(hole.center), axis: counted(hole.axis) })),
   });
-  const looksFor = (count: number) => {
-    // Apart from each other, so that each slice holds one: the pairing's own growth is what is counted.
-    const holes = Array.from({ length: count }, (_, i) => ({ center: [i * 2, i % 3, 0] as [number, number, number] }));
-    const before = watched(design(holes));
-    const after = watched(design(holes.map((hole) => ({ ...hole, part: "b" })), ["b"]));
-    looks = 0;
-    expect(whatChanged(before, after).lines.map(({ what, how }) => `${what}: ${how}`)).toEqual([
-      "a: now named b",
-      "Size: no change",
-    ]);
-    return looks;
-  };
-  const growth = looksFor(4000) / looksFor(1000);
+  const before = watched(design(holes));
+  const after = watched(design(holes.map((hole) => ({ ...hole, part: "b" })), ["b"]));
+  looks = 0;
+  expect(whatChanged(before, after).lines.map(({ what, how }) => `${what}: ${how}`)).toEqual([
+    "a: now named b",
+    "Size: no change",
+  ]);
+  return looks;
+}
+
+test("a renamed part with very many holes in a grid is paired quickly", () => {
+  // 1600 holes in rows of 100, 1 mm apart, as a grid plate (goBILDA channel) has them. Paired as now, by
+  // slices of their place, that is 660,928 reads (2026-12-18); compared each with each, 15,563,200. Some
+  // room for a change that does a little more, but not for one that compares far more holes.
+  const TODAY = 660_928;
+  expect(looksToRename(grid.slice(0, 1600).map((center) => ({ center })))).toBeLessThanOrEqual(2 * TODAY);
+});
+
+test("a renamed part with very many holes is paired with work that grows no faster than its holes", () => {
+  // For 4 times the holes: paired as now, about 4 times the reads; compared each with each, 16 times. The holes
+  // are apart from each other, so that each slice holds one: the pairing's own growth is what is counted.
+  const spread = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ center: [i * 2, i % 3, 0] as [number, number, number] }));
+  const growth = looksToRename(spread(4000)) / looksToRename(spread(1000));
   expect(growth).toBeLessThan(8); // between 4 and 16, on the scale of growth
 });
 
