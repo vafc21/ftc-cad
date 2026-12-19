@@ -19,8 +19,9 @@ Installers are on this repo's Releases page, one per version tag. Each release h
 3. The installer is not signed, so Windows SmartScreen warns once ("Windows protected your PC").
    Choose **More info**, then **Run anyway**.
 
-Every CI run also builds an installer (the Windows job keeps it 14 days as the artifact
-`installer`), for trying a change before it is released.
+Installers come from releases. To try a change before it is released, open the CI workflow on
+the Actions page, choose **Run workflow** with **installer** ticked; the run keeps the installer
+14 days as the artifact `installer`. Ordinary pushes don't build one (Windows minutes cost double).
 
 ## Releasing a version
 
