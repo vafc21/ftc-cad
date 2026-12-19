@@ -62,7 +62,10 @@ CODEX_ALLOWED_FEATURES = (
 # ---- helpers (subagents) inside a run ----
 # Built here and by run-cli (lockdown.py) only; the server can't ask for any part of it.
 
-HELPERS_ON: dict[str, bool] = {"claude": False, "codex": False}   # Task 12 switches them, after the first tests
+# After the first tests on the Jetson (deploy/jetson/README.md, "Measured on the Jetson", 2026-12-18): on for
+# Claude Code, whose helpers showed with their tool calls and stayed on the picked model. Off for Codex: its helpers'
+# tool calls can't be watched yet, and no setting holds a Codex helper to the picked model (spec 11.3).
+HELPERS_ON: dict[str, bool] = {"claude": True, "codex": False}
 MAX_HELPERS = 3
 SMALLEST_MODELS = {"claude": "haiku", "codex": "gpt-6-luna"}      # for doctor's runs and the `trial` request
 CAD_TOOLS = ("read_design", "write_design", "run_design", "take_pictures")
@@ -283,7 +286,8 @@ class Adapter(Protocol):
                 helpers: bool | None = None) -> list[str]: ...
     def env(self, job_token: str) -> dict[str, str]: ...
     def helper_env(self, model: str) -> dict[str, str]:
-        """Set by run-cli (lockdown.py) only, for a run with helpers."""
+        """For a run with helpers: set by run-cli (lockdown.py) on the Jetson, and by local_launcher for a
+        program started as this user (launch.py); never asked for by the server."""
     def parse(self, line: str) -> list[Event]: ...
     def usage_command(self) -> list[str]:
         """For the question how much of the plan is used, see usage.py."""

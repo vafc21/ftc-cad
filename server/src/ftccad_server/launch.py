@@ -15,6 +15,8 @@ from asyncio.subprocess import PIPE, SubprocessStreamProtocol
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Protocol
 
+from .adapters import CLAUDE_HELPER_TOOL_NAMES, ClaudeAdapter
+
 log = logging.getLogger(__name__)
 
 POLITE_S = 2.0   # how long a program may tidy up after SIGTERM
@@ -97,8 +99,31 @@ class _LocalProcess:
         return True
 
 
+def _values(argv: list[str], flag: str) -> list[str]:
+    return [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == flag]
+
+
+def helper_hold(cli: str, argv: list[str]) -> dict[str, str]:
+    """What run-cli adds for a run with helpers (lockdown.extra_env), for a program started as this user: the
+    settings that hold Claude Code's helpers to the run's model and to MAX_HELPERS at once. It is read off the
+    command line itself, so a stand-in program with the real line after it gets it too. Codex has no such setting
+    (adapters.py), as with run-cli. Raises PermissionError for a Claude Code line with the helper tool or helper
+    kinds but no model: its helpers would run with nothing that holds them."""
+    if cli != "claude":
+        return {}
+    tools = {tool for value in _values(argv, "--tools") for tool in value.replace(",", " ").split()}
+    if "--agents" not in argv and not tools & set(CLAUDE_HELPER_TOOL_NAMES):
+        return {}
+    models = _values(argv, "--model")
+    if len(models) != 1 or not models[0] or models[0].startswith("-"):
+        raise PermissionError("a Claude Code command line with helpers needs one --model to hold them to")
+    return ClaudeAdapter().helper_env(models[0])
+
+
 async def local_launcher(job_id: str, cli: str, argv: list[str], env: dict[str, str]) -> Process:
-    """Runs the program as this user, in an empty folder of its own that is removed afterwards."""
+    """Runs the program as this user, in an empty folder of its own that is removed afterwards. A run with
+    helpers gets the settings that hold them, as run-cli gives them on the Jetson (helper_hold)."""
+    env = {**env, **helper_hold(cli, argv)}
     loop = asyncio.get_running_loop()
     folder = tempfile.mkdtemp(prefix="ftccad-")
     try:

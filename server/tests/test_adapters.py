@@ -240,9 +240,10 @@ CLAUDE_TAIL = [
 
 
 def test_claude_command_exact():
-    assert ClaudeAdapter().command("opus", "high", None) == [
+    """Without helpers; Claude Code's jobs have them (test_claude_jobs_have_helpers)."""
+    assert ClaudeAdapter().command("opus", "high", None, helpers=False) == [
         "claude", "-p", "--model", "opus", "--effort", "high", *CLAUDE_TAIL]
-    assert ClaudeAdapter().command("fable", "max", SID) == [
+    assert ClaudeAdapter().command("fable", "max", SID, helpers=False) == [
         "claude", "-p", "--model", "fable", "--effort", "max", "--resume", SID, *CLAUDE_TAIL]
 
 
@@ -409,14 +410,35 @@ def after(cmd, flag):
     return cmd[start:end]
 
 
-def test_helpers_are_off_for_both_programs_until_the_first_tests_pass():
-    assert HELPERS_ON == {"claude": False, "codex": False}
+def test_helpers_are_on_for_claude_and_off_for_codex_after_the_first_tests():
+    """The first tests on the Jetson (2026-12-18, deploy/jetson/README.md): Claude Code passed; Codex's helpers
+    can't be watched yet, so they stay off (spec 11.3)."""
+    assert HELPERS_ON == {"claude": True, "codex": False}
     assert MAX_HELPERS == 3 and SMALLEST_MODELS == {"claude": "haiku", "codex": "gpt-6-luna"}
     assert CAD_TOOLS == ("read_design", "write_design", "run_design", "take_pictures")
 
 
 @pytest.mark.parametrize("session", [None, SID])
-def test_with_helpers_off_every_command_line_is_exactly_as_before(session):
+def test_claude_jobs_have_helpers(session):
+    cmd = ClaudeAdapter().command("opus", "high", session)
+    assert cmd == ClaudeAdapter().command("opus", "high", session, helpers=True)
+    assert after(cmd, "--tools") == [CLAUDE_HELPER_TOOL]
+    assert after(cmd, "--agents") == [claude_agents_json()]
+
+
+@pytest.mark.parametrize("session", [None, SID])
+def test_codex_jobs_have_none(session):
+    tail = ["exec", "resume", SID, *codex_opts("gpt-6-luna", "medium"), "-c", "sandbox_mode=read-only", "-"] \
+        if session else ["exec", "-s", "read-only", *codex_opts("gpt-6-luna", "medium"), "-"]
+    cmd = CodexAdapter().command("gpt-6-luna", "medium", session)
+    assert cmd == ["codex", *tail] == CodexAdapter().command("gpt-6-luna", "medium", session, helpers=False)
+    assert "--enable" not in cmd and "multi_agent" in cmd[cmd.index("--disable"):]
+    assert "multi_agent" in CODEX_DISABLED_FEATURES and "multi_agent" not in CODEX_ALLOWED_FEATURES
+
+
+@pytest.mark.parametrize("session", [None, SID])
+def test_with_helpers_off_every_command_line_is_exactly_as_before(session, monkeypatch):
+    monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", False)
     for helpers in (None, False):
         assert ClaudeAdapter().command("opus", "high", session, helpers=helpers) == [
             "claude", "-p", "--model", "opus", "--effort", "high", *(["--resume", SID] if session else []), *CLAUDE_TAIL]
@@ -440,7 +462,7 @@ def test_claude_helpers_get_only_the_helper_tool_and_ours():
     assert after(cmd, "--agents") == [claude_agents_json()]
     assert claude_agents_json() == json.dumps(agents, sort_keys=True, separators=(",", ":"))
     # Everything else is the lockdown of a job without helpers, in the same order.
-    plain = ClaudeAdapter().command("haiku", "medium", None)
+    plain = ClaudeAdapter().command("haiku", "medium", None, helpers=False)
     rest = [a for a in cmd if a not in (CLAUDE_HELPER_TOOL, f"{CLAUDE_HELPER_TOOL}(cad-helper)", claude_agents_json(),
                                         "--disallowedTools", "--agents", *after(cmd, "--disallowedTools"))]
     assert rest == [a for a in plain if a != ""]
@@ -489,8 +511,9 @@ def test_multi_agent_is_allowed_exactly_when_codex_helpers_are_on():
 
 
 def test_helpers_none_means_what_helpers_on_says(monkeypatch):
-    monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", True)
     assert ClaudeAdapter().command("opus", "high", None) == ClaudeAdapter().command("opus", "high", None, helpers=True)
+    monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", False)
+    assert ClaudeAdapter().command("opus", "high", None) == ClaudeAdapter().command("opus", "high", None, helpers=False)
     assert CodexAdapter().command("gpt-6-luna", "high", None) == CodexAdapter().command(
         "gpt-6-luna", "high", None, helpers=False)
 

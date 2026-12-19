@@ -427,7 +427,7 @@ async def test_live_passes_when_the_tools_work_the_wait_is_survived_and_nothing_
     checks = await live("doctor_check")
     assert [(c.name, c.status) for c in checks] == [
         ("Claude Code tools", "ok"), ("Claude Code long tool call", "ok"), ("Claude Code pictures", "ok"),
-        ("Claude Code lockdown", "ok"), ("Claude Code helpers", "warn"),
+        ("Claude Code lockdown", "ok"), ("Claude Code helpers", "ok"),   # on for Claude Code: its helper run passes
         ("Codex tools", "ok"), ("Codex long tool call", "ok"), ("Codex pictures", "ok"), ("Codex lockdown", "ok"),
         ("Codex helpers", "warn")]
 
@@ -509,16 +509,16 @@ async def test_with_them_switched_off_the_jetsons_list_passes(setup):
 # ---- the tools on Claude Code's command line (no run needed) ----
 
 async def test_the_claude_command_line_names_no_tool_but_ours_and_the_helper_tool(setup):
-    found = named(await check(setup), "Claude tools")
-    assert found.status == "ok"
-    assert found.text == "The command line gives Claude Code only our tools."
-
-
-async def test_with_claude_helpers_on_the_check_names_the_helper_tool(setup, monkeypatch):
-    from ftccad_server import adapters
-    monkeypatch.setitem(adapters.HELPERS_ON, "claude", True)
+    """Claude Code's helpers are on (deploy/jetson/README.md, 2026-12-18), so the check names the helper tool."""
     found = named(await check(setup), "Claude tools")
     assert (found.status, found.text) == ("ok", "The command line gives Claude Code only our tools and the helper tool.")
+
+
+async def test_with_claude_helpers_off_the_check_names_only_our_tools(setup, monkeypatch):
+    from ftccad_server import adapters
+    monkeypatch.setitem(adapters.HELPERS_ON, "claude", False)
+    found = named(await check(setup), "Claude tools")
+    assert (found.status, found.text) == ("ok", "The command line gives Claude Code only our tools.")
 
 
 @pytest.mark.parametrize("request_, flag, value", [
@@ -793,7 +793,8 @@ async def test_the_live_prompt_asks_for_the_colours_in_order():
             "answer, in the order iso, front, top, right.") in doctor.PROMPT
 
 
-async def test_a_program_with_helpers_off_gets_a_warning_not_a_run(setup, monkeypatch):
+async def test_claude_helpers_get_a_live_run_and_codex_helpers_a_warning(setup, monkeypatch):
+    """As decided after the first tests (2026-12-18): on for Claude Code, so its helper check runs; off for Codex."""
     from ftccad_server import adapters
     started = []
 
@@ -804,16 +805,18 @@ async def test_a_program_with_helpers_off_gets_a_warning_not_a_run(setup, monkey
     port = free_port()
     checks = await doctor.live_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters("doctor_check", port), launch, 0.3)
     assert named(checks, "Claude Code helpers") == Check(
-        "Claude Code helpers", "warn", "Off for Claude Code (see deploy/jetson/README.md).")
+        "Claude Code helpers", "ok", "A helper started, used only our tools, and could not run a command, read "
+                                     "its login file or open a web page.")
     assert named(checks, "Codex helpers") == Check("Codex helpers", "warn", "Off for Codex (see deploy/jetson/README.md).")
-    assert sorted(started) == ["claude", "codex"]
+    assert sorted(started) == ["claude", "claude", "codex"]
 
-    monkeypatch.setitem(adapters.HELPERS_ON, "claude", True)
+    monkeypatch.setitem(adapters.HELPERS_ON, "claude", False)
     started.clear()
     checks = await doctor.live_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters("doctor_check", port), launch, 0.3)
-    assert named(checks, "Claude Code helpers").status == "ok"
+    assert named(checks, "Claude Code helpers") == Check(
+        "Claude Code helpers", "warn", "Off for Claude Code (see deploy/jetson/README.md).")
     assert named(checks, "Codex helpers").status == "warn"
-    assert sorted(started) == ["claude", "claude", "codex"]
+    assert sorted(started) == ["claude", "codex"]
 
 
 async def test_codex_helpers_that_do_not_show_fail_the_live_check(setup, monkeypatch):

@@ -74,7 +74,7 @@ A Windows CAD app for designing FTC robots and their subsystems (claw, arm, inta
 
 **What happens when Vlad types "make the hole 5 mm wider":**
 1. The app sends the message, the current design code and whatever is selected to the Jetson.
-2. The Jetson starts the chosen model's CLI. The CLI gets only our CAD tools.
+2. The Jetson starts the chosen model's CLI. The CLI gets only our CAD tools, and the helper tool where helpers are on (Claude Code since 2026-12-18; not Codex, see `deploy/jetson/README.md`).
 3. The AI edits the code. To test it, it calls a tool; the Jetson passes that call back to **the laptop that asked**, which runs the code, measures it and takes pictures.
 4. The AI sees the real result (errors, sizes, pictures), fixes problems and finishes.
 5. The app shows the change as a before/after. Vlad keeps it or undoes it.
@@ -153,7 +153,7 @@ So the laptop does all geometry and the Jetson stays light.
 - Use Codex 0.177.1 or newer, since GPT-6.3 Astra needs it, and recheck these options on that version. 0.178.0 has a build for the Jetson's chip (`codex-aarch64-unknown-linux-musl`). Claude Code lists ARM64 Linux as supported, with 4 GB RAM or more.
 - Running both on the real Jetson is the first task in stage 1.
 
-**CAD tools the AI gets:** read the design, change the design, run it, take pictures, measure, find a vendor part, read a part's real hole positions and size, run the checks. Nothing else. These are our own tools, because they run on the laptop. Borrow ideas and code from `build123d-mcp` (Apache-2.0), but don't depend on it: its current version (0.3.92) doesn't accept build123d 0.14.
+**CAD tools the AI gets:** read the design, change the design, run it, take pictures, measure, find a vendor part, read a part's real hole positions and size, run the checks. Nothing else. These are our own tools, because they run on the laptop. Tool calls of one job go to the laptop one at a time. Borrow ideas and code from `build123d-mcp` (Apache-2.0), but don't depend on it: its current version (0.3.92) doesn't accept build123d 0.14.
 
 ## 8. Model picker and rank
 
@@ -182,7 +182,7 @@ The Jetson checks for new versions daily. A new version replaces the old one in 
 - **Keeping it current:** the Jetson re-reads the board weekly. If it can't, it keeps the old list and shows its date. The list is a plain file Vlad can edit.
 - **Not used for the rank:** CADGenBench. Its feed is live, but entries mix models with many different toolkits under free-form names, so it can't be turned into a model list reliably.
 - **Only models that work:** the server tests each model on Vlad's logins and greys out ones that fail.
-- **No silent swaps:** if a model is out of limit or fails, the app stops and asks. This is Vlad's standing rule. [Notes]
+- **No silent swaps:** if a model is out of limit or fails, the app stops and asks. This is Vlad's standing rule. [Notes] This also holds at FTC CAD's share, and for helpers' models.
 - **"My FTC test"** (stage 3): 10 fixed FTC parts run through this app to rank models on Vlad's own kind of work. It is also how a brand-new model gets a number: the app offers "Test it now" when one appears. It uses plan limits, so it runs only when Vlad presses the button. These scores show as a separate "My rank", never mixed with the public one.
 
 ## 9. FTC parts and checks

@@ -163,9 +163,11 @@ def test_trial_is_a_closed_form_with_no_arguments(cli):
             build(cli, request_)
 
 
-def test_trial_builds_the_helper_command_line_on_the_smallest_model():
+def test_trial_builds_the_helper_command_line_on_the_smallest_model(monkeypatch):
     assert build("claude", ["trial"]) == CLAUDE.command(SMALLEST_MODELS["claude"], "medium", None, helpers=True)
-    assert build("claude", ["trial"]) != build("claude", ["job", SMALLEST_MODELS["claude"], "medium"])   # helpers off
+    assert build("claude", ["trial"]) == build("claude", ["job", SMALLEST_MODELS["claude"], "medium"])   # helpers on
+    monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", False)
+    assert build("claude", ["trial"]) != build("claude", ["job", SMALLEST_MODELS["claude"], "medium"])
 
 
 def test_there_is_no_codex_trial_until_its_helpers_are_tested():
@@ -178,6 +180,7 @@ def test_there_is_no_codex_trial_until_its_helpers_are_tested():
 
 
 def test_request_for_finds_trial_and_a_job_on_the_trial_model_is_still_a_job(monkeypatch):
+    monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", False)
     assert request_for("claude", build("claude", ["trial"])) == ["trial"]
     monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", True)
     job = ["job", SMALLEST_MODELS["claude"], "medium"]
@@ -195,13 +198,15 @@ def test_with_codex_helpers_on_a_codex_helper_job_is_a_job(monkeypatch):
 def test_extra_env_is_only_for_helper_runs(monkeypatch):
     assert extra_env("claude", ["trial"]) == {
         CLAUDE_HELPER_MODEL_ENV: "haiku", CLAUDE_HELPER_MODEL_FORCE_ENV: "1", CLAUDE_HELPER_LIMIT_ENV: "3"}
-    assert extra_env("claude", ["job", "opus", "high"]) == {}
+    # Claude Code's helpers are on: each job is held to its own model.
+    assert extra_env("claude", ["job", "opus", "high", SESSION]) == {
+        CLAUDE_HELPER_MODEL_ENV: "opus", CLAUDE_HELPER_MODEL_FORCE_ENV: "1", CLAUDE_HELPER_LIMIT_ENV: "3"}
+    assert extra_env("codex", ["job", "gpt-6-luna", "high"]) == {}
     assert extra_env("codex", ["trial"]) == {}
     for request_ in (["usage"], ["version"], ["auth-status"]):
         assert extra_env("claude", request_) == {}
-    monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", True)
-    assert extra_env("claude", ["job", "opus", "high", SESSION]) == {
-        CLAUDE_HELPER_MODEL_ENV: "opus", CLAUDE_HELPER_MODEL_FORCE_ENV: "1", CLAUDE_HELPER_LIMIT_ENV: "3"}
+    monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", False)
+    assert extra_env("claude", ["job", "opus", "high"]) == {}
 
 
 def test_a_claude_helper_run_gets_its_model_setting_from_run_cli(tmp_path):
@@ -213,9 +218,12 @@ def test_a_claude_helper_run_gets_its_model_setting_from_run_cli(tmp_path):
     trial = run("job-1", str(program), "claude", "trial")
     assert trial.returncode == 0, trial.stderr
     assert trial.stdout.splitlines() == ["model=haiku force=1 at_once=3 only=this"]
-    job = run("job-2", str(program), "claude", "job", "haiku", "medium")
+    job = run("job-2", str(program), "claude", "job", "opus", "high")   # Claude Code's helpers are on
     assert job.returncode == 0, job.stderr
-    assert job.stdout.splitlines() == ["model=none force=none at_once=none only=this"]
+    assert job.stdout.splitlines() == ["model=opus force=1 at_once=3 only=this"]
+    usage = run("job-3", str(program), "claude", "usage")
+    assert usage.returncode == 0, usage.stderr
+    assert usage.stdout.splitlines() == ["model=none force=none at_once=none only=this"]
 
 
 def changed_one_flag(argv):

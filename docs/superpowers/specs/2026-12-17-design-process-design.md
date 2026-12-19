@@ -2,10 +2,10 @@
 
 Date: 2026-12-17. Status: approved by Vlad on 2026-12-17, all four decisions in section 7 as recommended. Nothing is built yet; it comes after the stage 1 UI and gets its own plan. It adds to [the main design](../../../ftc-cad-design.md) and the [saving and sharing design](2026-12-17-saving-and-sharing-design.md), and wins where they differ.
 
-Adapted from a report about another project of Vlad's (Best Bots V3), as background and not copied. Its measurements were made on 2026-12-17 in throwaway tests. A "run" is one start of Claude Code or Codex, like one chat message today. Check times: Mac times doubled; Windows not tried yet.
+Adapted from a report about another project of Vlad's (Best Bots V3), as background and not copied. Its measurements were made on 2026-12-17 in throwaway tests. A "run" is one start of Claude Code or Codex, like one chat message today. Helpers are not counted as runs. Check times: Mac times doubled; Windows not tried yet.
 
 **In short**
-- The server walks through the steps; no AI manages other AIs.
+- The server walks through the steps; inside one step the AI may start helpers. A helper is never a step and never the Second look.
 - Whatever a program can measure is an engine check on the laptop: no runs, a few seconds.
 - Two AI roles: the **Designer** (plans, builds, fixes) and the **Second look** (new chat, read-only).
 

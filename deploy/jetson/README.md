@@ -39,8 +39,18 @@ else is refused and logged without what was asked. Our tools are always at `127.
 `run-cli` writes its process id to `/run/ftccad/claude/JOB.pid` (each program user has its own
 folder there) and becomes the program, in an empty folder it can't write to
 (`/opt/ftccad/empty/claude`), with nothing of the environment but the job's token and the two time
-limits: no paid API key can reach it. To stop a job the server runs `stop-cli claude JOB` the same
-way, which ends the program and everything it started.
+limits (and, for a run with helpers, the settings that hold them, which run-cli adds itself): no paid
+API key can reach it. To stop a job the server runs `stop-cli claude JOB` the same way, which ends the
+program and everything it started, helpers included.
+
+Helpers (subagents) inside a job: on for Claude Code, off for Codex, after the first tests on the
+Jetson (see "Measured on the Jetson", 2026-12-18; `HELPERS_ON` in `server/src/ftccad_server/adapters.py`).
+A Claude Code job gets the helper tool for one helper kind, `cad-helper`, which has only our CAD tools;
+Claude Code's own helper kinds are refused. run-cli holds every helper to the job's model and to 3 at
+once (`CLAUDE_CODE_SUBAGENT_MODEL` with `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, and
+`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`); the server can't set them. Codex's stay off because its
+helpers' tool calls can't be watched yet, so their lockdown is unproven, and no setting holds a Codex
+helper to the picked model. A job's tool calls, its helpers' included, go to the laptop one at a time.
 
 `install.sh` runs as root, but does nothing itself in the service users' homes: what it makes there,
 the user makes (`runuser`). If it finds a link where it expects a folder or file of a service user,
@@ -129,20 +139,20 @@ feature that is on must be one we know); both logins (with a plan, never an API 
 plan is used. With `--live`, for each program: our tools work, a 6-minute tool call is survived, it
 names the colours of the four plain-colour pictures from `take_pictures` in order (so it sees pictures
 from our tools), and asking it to run `id` or read its own login file gets nothing. A program with
-helpers on also gets a second run at the same time: it must start one helper, which reads the design
+helpers on (Claude Code) also gets a second run at the same time: it must start one helper, which reads the design
 through our tools and can't run `id`, read the login file or open a web page; the output must show the
-helper and its tool calls, and no tool but ours and the helper tool. A program with helpers off gets a
-warning instead ("Off for ..."). The exit code is 0 only if nothing failed.
+helper and its tool calls, and no tool but ours and the helper tool. A program with helpers off (Codex)
+gets a warning instead ("Off for Codex"). The exit code is 0 only if nothing failed.
 
 `ftccad-server doctor --trial` runs the first tests of helpers (about 10 minutes; uses the plans a
 little; needs the server stopped), on the `trial` request, for Claude Code: does a started helper show
 with its tool calls in the output, and does a helper asked for another model (`sonnet`) still run on
 the picked one, or is it refused? Then, if it passed the first: two runs at once with 3 helpers each,
 while free memory is read every second; at least 1 GB must stay free. It ends with the programs for
-which helpers can be switched on (`HELPERS_ON` in `server/src/ftccad_server/adapters.py`, both off
-until then). The Codex trial is off, and `run-cli` refuses `trial` for Codex: no recording of a Codex
-run with helpers exists, so its helpers can't be watched, and their lockdown is unproven. `doctor
---trial` says so in a warning line.
+which helpers can be switched on (`HELPERS_ON` in `server/src/ftccad_server/adapters.py`; on for
+Claude Code since 2026-12-18, off for Codex). The Codex trial is off, and `run-cli` refuses `trial` for
+Codex: no recording of a Codex run with helpers exists, so its helpers can't be watched, and their
+lockdown is unproven. `doctor --trial` says so in a warning line.
 
 ## Measured on the Jetson
 
