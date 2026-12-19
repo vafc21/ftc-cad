@@ -319,6 +319,32 @@ input[aria-invalid="true"] {
   margin-top: 12px;
 }
 
+.settings .updates {
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--rule);
+}
+
+.settings .updates p:not(:empty) {
+  margin-top: 8px;
+}
+
+/* A button that reads as a link: underlined, not only coloured. */
+.link {
+  min-height: 24px;
+  padding: 0 2px;
+  border-color: transparent;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  background: none;
+}
+
+.link:hover:enabled {
+  border-color: transparent;
+  text-decoration-thickness: 2px;
+}
+
 .middle {
   grid-area: middle;
   position: relative;

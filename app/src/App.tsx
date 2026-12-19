@@ -5,7 +5,9 @@ import { Design, type ExportState, type View } from "./components/Design";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CHANGE_READY, ProjectMenu } from "./components/ProjectMenu";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { UpdateLine } from "./components/UpdateLine";
 import plate from "./lib/plate.py?raw";
+import { Updates, openReleasePage } from "./lib/updates";
 import { type SessionState, isBusy, shownSource } from "./state/session";
 import { Workspace, openSession } from "./state/workspace";
 
@@ -24,6 +26,8 @@ const SERVER = {
 export function App() {
   const [workspace] = useState(() => new Workspace());
   const state = useSyncExternalStore(workspace.subscribe, workspace.getState);
+  const [updates] = useState(() => new Updates());
+  const { newer } = useSyncExternalStore(updates.subscribe, updates.getState);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [exported, setExported] = useState<ExportState | null>(null);
   const [view, setView] = useState<View | null>(null);
@@ -32,6 +36,11 @@ export function App() {
     workspace.start();
     return () => workspace.stop();
   }, [workspace]);
+
+  useEffect(() => {
+    updates.start();
+    return () => updates.stop();
+  }, [updates]);
 
   const session = openSession(state);
   const source = session && shownSource(session);
@@ -64,6 +73,10 @@ export function App() {
           onRefresh={() => void workspace.refreshProjects()}
           onCreated={focusMessage}
         />
+        {/* Always there, so that screen readers read out the line when it comes. */}
+        <p className="quiet" role="status">
+          {newer && <UpdateLine version={newer} onDownload={download} />}
+        </p>
         <p className="quiet">Server: {SERVER[state.connection]}</p>
         <button type="button" disabled={state.url === undefined} onClick={() => setIsSettingsOpen(true)}>
           Settings
@@ -102,10 +115,17 @@ export function App() {
           settings={state}
           onSave={(...entered) => workspace.saveServer(...entered)}
           onClose={() => setIsSettingsOpen(false)}
+          onCheckUpdates={() => updates.check()}
+          onDownload={download}
         />
       )}
     </div>
   );
+}
+
+/** The release page, in the browser. */
+function download(version: string): void {
+  openReleasePage(version).catch(() => {}); // nothing to tell: the browser shows what happened
 }
 
 /** What waits in a project that is not on screen. */

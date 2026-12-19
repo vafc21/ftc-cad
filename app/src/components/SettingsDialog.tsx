@@ -1,18 +1,33 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
+import type { UpdateCheck } from "../lib/updates";
 import type { NotSaved, WorkspaceState } from "../state/workspace";
+import { UpdateLine } from "./UpdateLine";
 
 interface Props {
   settings: Pick<WorkspaceState, "url" | "hasKey" | "keepsKey" | "connection">;
   /** Returns what is wrong, or what has to be confirmed. Checks the key with the server first. */
   onSave: (address: string, key: string, isSure: boolean) => Promise<NotSaved | null>;
   onClose: () => void;
+  /** Rejects when GitHub can't be reached. */
+  onCheckUpdates: () => Promise<UpdateCheck>;
+  /** Opens the release page of that version. */
+  onDownload: (version: string) => void;
 }
 
+type Checked = UpdateCheck | { kind: "checking" } | { kind: "unreachable" };
+
 /** Asks for the server's address and the key. src-tauri/src/settings.rs checks them. */
-export function SettingsDialog({ settings: { url, hasKey, keepsKey, connection }, onSave, onClose }: Props) {
+export function SettingsDialog({
+  settings: { url, hasKey, keepsKey, connection },
+  onSave,
+  onClose,
+  onCheckUpdates,
+  onDownload,
+}: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [answer, setAnswer] = useState<NotSaved | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [checked, setChecked] = useState<Checked | null>(null);
 
   useEffect(() => {
     if (!dialog.current!.open) dialog.current!.showModal();
@@ -28,6 +43,11 @@ export function SettingsDialog({ settings: { url, hasKey, keepsKey, connection }
     setIsSaving(false);
     setAnswer(problem);
     if (problem === null) dialog.current?.close();
+  }
+
+  async function checkUpdates() {
+    setChecked({ kind: "checking" });
+    setChecked(await onCheckUpdates().catch((): Checked => ({ kind: "unreachable" })));
   }
 
   const { problem, field, question } = answer ?? {};
@@ -93,6 +113,18 @@ export function SettingsDialog({ settings: { url, hasKey, keepsKey, connection }
           </button>
         </div>
       </form>
+      <div className="updates">
+        <button type="button" onClick={() => void checkUpdates()}>
+          Check for updates
+        </button>
+        {/* Always there, so that screen readers read out what comes into it. */}
+        <p role="status">
+          {checked?.kind === "checking" && "Checking for updates…"}
+          {checked?.kind === "newer" && <UpdateLine version={checked.version} onDownload={onDownload} />}
+          {checked?.kind === "newest" && `FTC CAD ${checked.version} is the newest version.`}
+          {checked?.kind === "unreachable" && "Can't check for updates right now. Check your internet."}
+        </p>
+      </div>
     </dialog>
   );
 }

@@ -7,6 +7,7 @@ import { App } from "./App";
 import type { Report } from "./lib/engine";
 import plate from "./lib/plate.py?raw";
 import type { Settings } from "./lib/settings";
+import { AUTO_CHECK_MS, type UpdateCheck } from "./lib/updates";
 import { DRAW_CALLS, answer, countCalls, frames, plateGlb } from "./testing";
 import { ARM, CLAW, FakeServer, JOB, JOB_2, REPORT, json, proposalFor, savedSettings } from "./testingServer";
 
@@ -15,6 +16,9 @@ let settings: Settings;
 const runDesign = vi.fn();
 const save = vi.fn();
 const exportStep = vi.fn();
+/** Stand-ins for the Rust commands check_for_updates and open_release_page. */
+const checkUpdates = vi.fn<() => Promise<UpdateCheck>>();
+const openReleasePage = vi.fn();
 let choices: unknown[];
 let titles: string[];
 
@@ -36,6 +40,8 @@ beforeEach(async () => {
   const glb = await plateGlb();
   save.mockReset().mockResolvedValue(null);
   exportStep.mockReset().mockResolvedValue(null);
+  checkUpdates.mockReset().mockResolvedValue({ kind: "newest", version: "0.1.0" });
+  openReleasePage.mockReset().mockResolvedValue(null);
   runDesign.mockReset().mockImplementation(({ source }) => {
     const report: Report = { ...REPORT, total_size: [WIDTHS[source] ?? 60, 40, 6] };
     return answer(JSON.stringify(report), glb);
@@ -48,6 +54,8 @@ beforeEach(async () => {
     if (command === "plugin:dialog|save") return save(args);
     if (command === "export_step") return exportStep(args);
     if (command === "plugin:window|set_title") return void titles.push(args.value);
+    if (command === "check_for_updates") return checkUpdates();
+    if (command === "open_release_page") return openReleasePage(args);
     throw new Error(`unexpected command ${command}`);
   });
   mockWindows("main");
@@ -66,6 +74,9 @@ const getLatest = page.getByRole("button", { name: "Get latest" });
 const exportButton = page.getByRole("button", { name: "Export STEP" });
 const projectButton = page.getByRole("heading", { level: 1 }).getByRole("button");
 const menu = page.getByRole("dialog", { name: "Projects" });
+const updateLine = page.getByRole("banner").getByText(/is available/);
+/** The automatic check, a few seconds after opening, with time to answer. */
+const AFTER_CHECK = { timeout: AUTO_CHECK_MS + 3000 };
 
 const running = { type: "job.state", job_id: JOB, project_id: CLAW, state: "running" } as const;
 const done = { ...running, state: "done" } as const;
@@ -459,6 +470,10 @@ test.for(["light", "dark"] as const)("all texts can be read in the %s theme", as
   await userEvent.keyboard("{Escape}");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await expect.element(page.getByText(/keep the saved one/)).toBeVisible();
+  checkUpdates.mockResolvedValue({ kind: "newer", version: "0.1.1" });
+  await page.getByRole("button", { name: "Check for updates" }).click();
+  await expect.element(page.getByRole("dialog").getByText(/is available/)).toBeVisible();
+  await expect.element(updateLine).toBeVisible();
   check(20);
   await userEvent.keyboard("{Escape}");
   runDesign.mockImplementation(() => Promise.reject({ kind: "build", message: "The hole is too big.", line: 6 }));
@@ -491,6 +506,54 @@ test("the keyboard reaches everything, with a visible focus", async () => {
   expect(names).toEqual([...top, "Chat", "Keep", "Undo", "Message", "Model and speed: Claude Opus 5.5 Normal"]);
 });
 
+test("once after opening, the app checks for a newer version, and shows it in the top bar", async () => {
+  checkUpdates.mockResolvedValue({ kind: "newer", version: "0.1.1" });
+  await opened();
+  expect(checkUpdates).not.toHaveBeenCalled(); // opening doesn't wait for it
+  expect(updateLine.query()).toBeNull();
+  await expect.element(updateLine, AFTER_CHECK).toHaveTextContent("FTC CAD 0.1.1 is available · Download");
+  expect(checkUpdates).toHaveBeenCalledOnce();
+  const line = page.getByRole("banner").getByRole("status");
+  await expect.element(line).toHaveTextContent("FTC CAD 0.1.1 is available · Download");
+  expect(page.getByRole("dialog").query()).toBeNull(); // not a pop-up
+
+  // From the keyboard: Download comes before Settings.
+  page.getByRole("button", { name: "Settings", exact: true }).element().focus();
+  await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+  await expect.element(line.getByRole("button", { name: "Download" })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(openReleasePage).toHaveBeenCalledExactlyOnceWith({ version: "0.1.1" });
+  await new Promise((resolve) => setTimeout(resolve, AUTO_CHECK_MS + 500));
+  expect(checkUpdates).toHaveBeenCalledOnce();
+  await expect.element(updateLine).toBeVisible(); // until the app closes
+});
+
+test.for([
+  ["on the newest version", () => checkUpdates.mockResolvedValue({ kind: "newest", version: "0.1.0" })],
+  ["when GitHub can't be reached", () => checkUpdates.mockRejectedValue("error sending request")],
+] as const)("%s, the automatic check shows nothing", async ([, answer]) => {
+  answer();
+  await opened();
+  await vi.waitFor(() => expect(checkUpdates).toHaveBeenCalledOnce(), AFTER_CHECK);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(updateLine.query()).toBeNull();
+  expect(page.getByText(/Can't check for updates|newest version/).query()).toBeNull();
+  expect(page.getByRole("alert").query()).toBeNull();
+});
+
+test("Check for updates in the settings also brings the line to the top bar", async () => {
+  checkUpdates.mockResolvedValue({ kind: "newer", version: "0.2.0" });
+  await opened();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("button", { name: "Check for updates" }).click();
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await expect.element(dialog.getByRole("status")).toHaveTextContent("FTC CAD 0.2.0 is available · Download");
+  await dialog.getByRole("button", { name: "Download" }).click();
+  expect(openReleasePage).toHaveBeenCalledExactlyOnceWith({ version: "0.2.0" });
+  await userEvent.keyboard("{Escape}");
+  await expect.element(updateLine).toHaveTextContent("FTC CAD 0.2.0 is available · Download");
+});
+
 // A 1366 x 768 laptop, and the same one with Windows set to 150 %.
 test.for([
   [1366, 768],
@@ -500,7 +563,9 @@ test.for([
   const long = "Long words ".repeat(90) + "x".repeat(300);
   server.projects[0].name = long;
   settings.effort = "max";
+  checkUpdates.mockResolvedValue({ kind: "newer", version: "10.10.10" });
   await proposed();
+  await expect.element(updateLine, AFTER_CHECK).toBeVisible();
   const view = () => page.getByRole("application").element().getBoundingClientRect();
   expect(view().width).toBeGreaterThan(width * 0.6);
   expect(view().height).toBeGreaterThan(height * 0.75);
@@ -514,7 +579,7 @@ test.for([
     const { left, right, top, bottom } = element.getBoundingClientRect();
     return left >= 0 && right <= width && top >= 0 && bottom <= height;
   };
-  const buttons = ["Settings", "Export STEP", "Keep", "Undo", "Send"].map((name) =>
+  const buttons = ["Download", "Settings", "Export STEP", "Keep", "Undo", "Send"].map((name) =>
     page.getByRole("button", { name, exact: true }).element(),
   );
   for (const element of [...buttons, page.getByRole("textbox", { name: "Message" }).element()]) {
