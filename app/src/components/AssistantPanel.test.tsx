@@ -961,11 +961,38 @@ const helper = (number: number, change: Partial<Extract<ServerMessage, { type: "
   ...change,
 });
 const helpersLine = () => document.querySelector<HTMLDetailsElement>(".chat details.helpers");
-/** How many lines the text of an element takes on screen, whatever the font: one box per line of it. */
-function linesOf(element: Element): number {
+/**
+ * How many lines the text of an element takes on screen, whatever the font: its boxes grouped by their height
+ * on screen, within half a line of each other (two boxes can share a line, as with a split text node), and
+ * what was seen, for a failure to explain itself.
+ */
+function linesOf(element: Element): { lines: number; seen: string } {
   const range = document.createRange();
   range.selectNodeContents(element);
-  return new Set([...range.getClientRects()].map(({ top }) => Math.round(top))).size;
+  const boxes = [...range.getClientRects()].filter(({ width, height }) => width > 0 && height > 0);
+  const style = getComputedStyle(element);
+  const half = (parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2) / 2;
+  const tops: number[] = [];
+  for (const { top } of [...boxes].sort((a, b) => a.top - b.top)) {
+    if (!tops.some((line) => Math.abs(line - top) < half)) tops.push(top);
+  }
+  const at = (n: number) => Math.round(n * 10) / 10;
+  const seen = `boxes (top, height): ${boxes.map(({ top, height }) => `${at(top)}, ${at(height)}`).join("; ")}; width ${at(
+    element.getBoundingClientRect().width,
+  )}; line height ${style.lineHeight}; font ${style.fontFamily}`;
+  return { lines: tops.length, seen };
+}
+
+/** The text of an element on one line, as long as it may be as wide as it needs: none of its own line breaks show. */
+function expectNoBreaksOfItsOwn(element: HTMLElement) {
+  const width = element.style.width;
+  element.style.width = "max-content"; // a narrow panel and a wide font may still wrap it, as any text
+  try {
+    const { lines, seen } = linesOf(element);
+    expect(lines, seen).toBe(1);
+  } finally {
+    element.style.width = width;
+  }
 }
 
 test("helpers show as one folded line above the answer, and open with the keyboard", async () => {
@@ -989,11 +1016,14 @@ test("helpers show as one folded line above the answer, and open with the keyboa
   await expect.element(line).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(helpersLine()!.open).toBe(true));
-  // The task is on one line, whatever line breaks it had.
+  // The task is one line, whatever line breaks it had: where the panel is narrow it wraps, as any text.
   const oneLine = chat.getByText("Measure the motor holes and say how far apart", { exact: true });
   await expect.element(oneLine).toBeVisible();
   expect(oneLine.element().textContent).toBe("Measure the motor holes and say how far apart");
-  expect(linesOf(oneLine.element())).toBe(1);
+  expectNoBreaksOfItsOwn(oneLine.element() as HTMLElement);
+  // The folded line itself never wraps.
+  const folded = linesOf(line.element());
+  expect(folded.lines, folded.seen).toBe(1);
   await expect.element(chat.getByText("Read the design", { exact: true })).toBeVisible();
   await expect.element(chat.getByText("Took pictures of it", { exact: true })).toBeVisible();
   await expect.element(chat.getByText("They are 40 mm apart.\nBoth 5 mm.", { exact: true })).toBeVisible();

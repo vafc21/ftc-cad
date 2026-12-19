@@ -574,6 +574,7 @@ input[aria-invalid="true"] {
 .worked summary {
   width: fit-content;
   color: var(--quiet);
+  white-space: nowrap; /* one folded line, such as "Used 2 helpers" or "Worked 3 min, 4 steps" */
   list-style: none;
 }
 
