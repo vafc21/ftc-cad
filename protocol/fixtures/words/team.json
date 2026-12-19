@@ -1,0 +1,31 @@
+{
+  "about": "The words of the team at FTC CAD: what the change list says and how a code is typed. The server (people.py) tests against all of it; the app tests its copy of the code rules against `codes`. `detail` holds what a case needs besides `by` and `person`: `position` is a position as stored (none, builder, lead, mentor), written on screen with its screen word.",
+  "codes": [
+    { "typed": "kd7f-qx3m-pw9t", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "KD7F QX3M PW9T", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "kd7fqx3mpw9t", "normalized": "KD7FQX3MPW9T" },
+    { "typed": " KD7F-QX3M-PW9T ", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "oil0-qx3m-pw9t", "normalized": "0110QX3MPW9T" },
+    { "typed": "", "normalized": null },
+    { "typed": "KD7F-QX3M-PW9", "normalized": null },
+    { "typed": "KD7F-QX3M-PW9TX", "normalized": null },
+    { "typed": "KD7F-QX3M-PW9U", "normalized": null },
+    { "typed": "KD7F/QX3M/PW9T", "normalized": null }
+  ],
+  "changes": [
+    { "kind": "update", "by": "", "person": "Vlad", "detail": {}, "text": "The update made Vlad the owner, a Mentor, with the AI on, with every laptop from before" },
+    { "kind": "invite", "by": "Rachael", "person": "Sam", "detail": { "position": "builder" }, "text": "Rachael invited Sam as a Builder" },
+    { "kind": "invite", "by": "Rachael", "person": "Zoe", "detail": { "position": "lead" }, "text": "Rachael invited Zoe as a Mechanical lead" },
+    { "kind": "code", "by": "Sam", "person": "Sam", "detail": {}, "text": "Sam made a code for another laptop of Sam" },
+    { "kind": "join", "by": "Sam", "person": "Sam", "detail": { "laptop": "Sam's laptop 2" }, "text": "Sam joined on Sam's laptop 2" },
+    { "kind": "position", "by": "Vlad (on the Jetson)", "person": "Sam", "detail": { "position": "mentor" }, "text": "Vlad (on the Jetson) made Sam a Mentor" },
+    { "kind": "position", "by": "Rachael", "person": "Sam", "detail": { "position": "none" }, "text": "Rachael made Sam a No position yet" },
+    { "kind": "rename", "by": "Vlad", "person": "Vlad Z", "detail": { "old": "Vlad" }, "text": "Vlad renamed Vlad to Vlad Z" },
+    { "kind": "ai", "by": "Rachael", "person": "Sam", "detail": { "on": true }, "text": "Rachael switched the AI on for Sam" },
+    { "kind": "ai", "by": "Rachael", "person": "Sam", "detail": { "on": false }, "text": "Rachael switched the AI off for Sam" },
+    { "kind": "remove_person", "by": "Rachael", "person": "Sam (removed)", "detail": {}, "text": "Rachael removed Sam (removed) from the team" },
+    { "kind": "remove_laptop", "by": "Rachael", "person": "Sam", "detail": { "laptop": "Sam's laptop" }, "text": "Rachael removed the laptop Sam's laptop of Sam" },
+    { "kind": "cancel", "by": "Rachael", "person": "Zoe", "detail": {}, "text": "Rachael cancelled the code for Zoe" },
+    { "kind": "owner", "by": "Vlad (on the Jetson)", "person": "Rachael", "detail": {}, "text": "Vlad (on the Jetson) made Rachael the owner" }
+  ]
+}
