@@ -39,3 +39,10 @@ tag run again.
 The Windows engine's packages are pinned with their SHA-256 in `engine/requirements-windows.lock`,
 and the Jetson server's in `server/requirements-jetson.lock`, so that a release can be built again
 with the same parts. To change one, make the lock again with the command in its first lines.
+
+## License
+
+FTC CAD's own code is under the [MIT License](LICENSE). The Windows installer also carries
+third-party software under its own licenses, among them Python, build123d, OCP and Open CASCADE
+(LGPL 2.1 with an exception), three.js and Tauri; their license files ship inside the installed
+app. The AI programs (Claude Code, Codex) are not part of this repository or the installer.
