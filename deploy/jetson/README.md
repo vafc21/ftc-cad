@@ -23,7 +23,11 @@ folder its own file is in, so it goes beside it in `/opt/ftccad/codex/VERSION/`;
 but can't call our tools). Each has its own pin (`CODEX_SHA256`, `CODEX_HOST_SHA256`) and GitHub's
 digest, and both are checked before either is installed. Claude Code comes from its versioned download
 (`downloads.claude.ai/claude-code-releases/VERSION/linux-arm64/claude`), not from Anthropic's
-`install.sh`, which always takes the newest version. The install needs the internet (GitHub, PyPI,
+`install.sh`, which always takes the newest version. The server's packages from PyPI are exactly the
+ones in `server/requirements-jetson.lock`, each with its version and SHA-256 (setuptools, which only
+builds the server, is in `server/requirements-jetson-build.lock`); a file that doesn't match is not
+installed. To change a version, make the lock again with the command in its first lines and run the
+server's tests, which install from it. The install needs the internet (GitHub, PyPI,
 downloads.claude.ai) and about 800 MB of disk.
 
 How a job runs: the server (user `ftccad`) is not trusted with the two logins. It starts

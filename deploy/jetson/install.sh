@@ -31,6 +31,10 @@ UV=$OPT/uv/$UV_VERSION/uv
 PYTHONS=$OPT/python
 VENV=$OPT/venv
 SOURCE_STAMP=$VENV/ftccad-source.sha256
+# The server's packages from PyPI, each with its version and SHA-256 (ruling R70), and setuptools, which
+# only builds the server itself. How to make them again is in each file's first lines.
+LOCK=$REPO/server/requirements-jetson.lock
+BUILD_LOCK=$REPO/server/requirements-jetson-build.lock
 CODEX_DIR=$OPT/codex/$CODEX_VERSION
 CODEX_CURRENT=$OPT/codex/current
 CLAUDE_DIR=$OPT/claude/$CLAUDE_VERSION
@@ -216,7 +220,7 @@ make_venv() {
 }
 
 source_hash() {
-    (cd "$REPO/server" && find src pyproject.toml -type f ! -path '*/__pycache__/*' ! -path '*.egg-info/*' ! -name '*.pyc' | LC_ALL=C sort |
+    (cd "$REPO/server" && find src pyproject.toml requirements-jetson.lock requirements-jetson-build.lock -type f ! -path '*/__pycache__/*' ! -path '*.egg-info/*' ! -name '*.pyc' | LC_ALL=C sort |
         xargs sha256sum | sha256sum | cut -d' ' -f1)
 }
 server_ok() { [ -f "$SOURCE_STAMP" ] && [ "$(cat "$SOURCE_STAMP")" = "$(source_hash)" ]; }
@@ -224,7 +228,12 @@ install_server() {
     local tmp=$WORK/server # built from a copy: a build leaves files that root would own in the checkout
     mkdir "$tmp"
     cp -R "$REPO/server/src" "$REPO/server/pyproject.toml" "$tmp/"
-    uv_env "$UV" pip install --python "$VENV/bin/python" --reinstall-package ftccad-server "$tmp"
+    # The venv gets exactly the packages in the lock, each checked against its SHA-256; any other goes.
+    uv_env "$UV" pip sync --python "$VENV/bin/python" --require-hashes --only-binary :all: "$LOCK"
+    # Then the server itself, without packages of its own, built with the locked and checked setuptools.
+    uv_env "$UV" pip install --python "$VENV/bin/python" --no-deps --build-constraints "$BUILD_LOCK" \
+        --require-build-hashes --reinstall-package ftccad-server "$tmp"
+    uv_env "$UV" pip check --python "$VENV/bin/python" || die "the server's packages do not fit together: is $LOCK up to date?"
     source_hash >"$SOURCE_STAMP"
     chmod -R a+rX "$VENV"
 }
@@ -360,7 +369,7 @@ fi
 step "uv $UV_VERSION from $UV_URL, checked against its .sha256 file and versions.env, to $UV" uv_ok get_uv
 step "Python $PYTHON_VERSION (uv's build, checked by uv) in $PYTHONS (its links in $PYTHONS/bin, none in /root), and the server's own venv $VENV" \
     python_ok make_venv
-step "the server from $REPO/server, with its packages from PyPI (pydantic, mcp 2.3.0, fastapi, uvicorn, websockets), into $VENV (and $SOURCE_STAMP)" \
+step "the server from $REPO/server, with its packages from PyPI exactly as in $LOCK (versions and SHA-256 checked), into $VENV (and $SOURCE_STAMP)" \
     server_ok install_server
 step "Codex $CODEX_VERSION from $CODEX_URL, and its tool host from $CODEX_HOST_URL, each checked against GitHub's digest and versions.env, to $CODEX_DIR/codex and $CODEX_DIR/codex-code-mode-host, with the link $CODEX_CURRENT" \
     codex_ok get_codex

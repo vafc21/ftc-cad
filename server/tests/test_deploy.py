@@ -566,3 +566,102 @@ def test_a_release_file_without_the_program_in_it_is_refused(release, jetson, ke
             "a link": f"{asset} in {asset}.tar.gz is not a plain file: not installed."}[inside] in result.stderr
     assert not [c for c in calls if c.startswith("install ")]
     assert not (release["opt"] / "codex").exists()
+
+
+# ---- R70: the server's packages from PyPI, locked with their SHA-256 ----
+
+SERVER = DEPLOY.parents[1] / "server"
+LOCKS = {"packages": SERVER / "requirements-jetson.lock", "build": SERVER / "requirements-jetson-build.lock"}
+
+
+def locked(path: Path) -> dict[str, tuple[str, list[str]]]:
+    """name: (version, hashes) of each package of a lock written by `uv pip compile --generate-hashes`."""
+    packages = {}
+    for block in re.split(r"\n(?=[A-Za-z0-9])", path.read_text()):
+        found = re.match(r"([A-Za-z0-9._-]+)==(\S+) \\\n", block)
+        if found:
+            packages[found.group(1).lower()] = (found.group(2), re.findall(r"--hash=sha256:([0-9a-f]{64})", block))
+    return packages
+
+
+def test_every_package_the_server_needs_is_locked_with_its_sha256():
+    from packaging.requirements import Requirement
+    lock = locked(LOCKS["packages"])
+    text_lock = LOCKS["packages"].read_text()
+    assert "--python-platform aarch64-manylinux_2_35 --python-version 3.12.16" in text_lock   # the Jetson's
+    assert setting("versions.env", "PYTHON_VERSION") == "3.12.16"
+    assert "--only-binary :all:" in text_lock and "--generate-hashes" in text_lock
+    requirement_lines = [line for line in text_lock.splitlines() if line and not line.startswith((" ", "#", "--"))]
+    assert len(requirement_lines) == len(lock) > 20
+    for name, (version, hashes) in lock.items():
+        assert hashes, name
+    project = tomllib.loads((SERVER / "pyproject.toml").read_text())
+    for dependency in project["project"]["dependencies"]:
+        requirement = Requirement(dependency)
+        assert requirement.name.lower() in lock, dependency
+        assert requirement.specifier.contains(lock[requirement.name.lower()][0]), (dependency, lock[requirement.name.lower()])
+    build = locked(LOCKS["build"])
+    assert list(build) == ["setuptools"] and build["setuptools"][1]
+    for needed in project["build-system"]["requires"]:
+        assert Requirement(needed).specifier.contains(build["setuptools"][0]), needed
+
+
+@pytest.fixture
+def server_install(tmp_path, jetson):
+    """install.sh's install_server, with a uv that only notes how it was called."""
+    repo = tmp_path / "repo"
+    shutil.copytree(SERVER / "src", repo / "server" / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
+    for name in ("pyproject.toml", LOCKS["packages"].name, LOCKS["build"].name):
+        shutil.copy(SERVER / name, repo / "server" / name)
+    stubs = jetson["stubs"]
+    for name in CHANGING:   # the real ones; only uv stands in
+        (stubs / name).unlink()
+    (stubs / "sha256sum").unlink()
+    if shutil.which("sha256sum", path="/usr/bin:/bin") is None:
+        (stubs / "sha256sum").write_text('#!/bin/bash\nexec shasum -a 256 "$@"\n')
+        (stubs / "sha256sum").chmod(0o755)
+    uv = tmp_path / "uv"
+    uv.write_text(f'#!/bin/bash\necho "uv $*" >> "{jetson["log"]}"\n[ "$1 $2" != "pip check" ] || exit "${{CHECK:-0}}"\n')
+    uv.chmod(0o755)
+    (tmp_path / "venv").mkdir()
+    places = "\n".join(re.findall(r"(?m)^(?:LOCK|BUILD_LOCK|SOURCE_STAMP)=.*$", text("install.sh")))
+    harness = f"""set -euo pipefail
+REPO="{repo}"; VENV="{tmp_path / 'venv'}"; UV="{uv}"; WORK="{tmp_path / 'work'}"; PYTHONS="{tmp_path / 'python'}"
+{places}
+{install_functions()}
+mkdir "$WORK"
+server_ok && echo "ok before"
+install_server
+server_ok && echo "ok after"
+echo "x" >> "$LOCK"
+server_ok || echo "a changed lock is installed again"
+"""
+
+    def run(**env):
+        result = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, cwd="/",
+                                env={"PATH": jetson["path"], "HOME": "/nonexistent", "LANG": "C", **env})
+        calls = [c for c in jetson["log"].read_text().splitlines() if c.startswith("uv ")] if jetson["log"].exists() else []
+        return result, calls
+    return {"run": run, "repo": repo, "venv": tmp_path / "venv"}
+
+
+def test_the_server_gets_exactly_the_locked_packages_checked_and_nothing_unlocked(server_install):
+    result, calls = server_install["run"]()
+    assert result.returncode == 0, result.stdout + result.stderr
+    server = server_install["repo"] / "server"
+    python = server_install["venv"] / "bin" / "python"
+    assert calls[0] == f"uv pip sync --python {python} --require-hashes --only-binary :all: {server}/requirements-jetson.lock"
+    install = calls[1].split()
+    assert install[:3] == ["uv", "pip", "install"] and "--no-deps" in install and "--require-build-hashes" in install
+    assert install[install.index("--build-constraints") + 1] == f"{server}/requirements-jetson-build.lock"
+    assert install[install.index("--reinstall-package") + 1] == "ftccad-server"
+    assert calls[2] == f"uv pip check --python {python}" and len(calls) == 3
+    assert "ok before" not in result.stdout and "ok after" in result.stdout
+    assert "a changed lock is installed again" in result.stdout
+
+
+def test_packages_that_do_not_fit_together_stop_the_install_and_it_is_tried_again(server_install):
+    result, calls = server_install["run"](CHECK="1")
+    assert result.returncode == 1
+    assert "the server's packages do not fit together" in result.stderr
+    assert not (server_install["venv"] / "ftccad-source.sha256").exists()
