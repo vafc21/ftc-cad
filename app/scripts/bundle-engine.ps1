@@ -1,5 +1,7 @@
 # Builds the CAD engine that ships with the app: its own Python with the
 # ftccad-engine wheel installed, in app/src-tauri/resources/engine (not in git).
+# Its packages are exactly those in engine/requirements-windows.lock, each checked
+# against its SHA-256, so a release can be built again with the same parts.
 #   WorkerCommand.python     = resources/engine/python.exe
 #   WorkerCommand.engine_dir = resources/engine
 $ErrorActionPreference = 'Stop'
@@ -11,6 +13,7 @@ $sha256 = '51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da'
 
 $app = Split-Path -Parent $PSScriptRoot
 $wheelSource = Join-Path (Split-Path -Parent $app) 'engine'
+$lock = Join-Path $wheelSource 'requirements-windows.lock'
 $out = Join-Path $app 'src-tauri\resources\engine'
 
 function Invoke-Checked([string]$program, [string[]]$arguments) {
@@ -29,8 +32,16 @@ try {
     Remove-Item -LiteralPath 'python.tar.gz'
 
     $python = Join-Path $out 'python.exe'
-    Invoke-Checked $python @('-I', '-m', 'pip', 'install', '--disable-pip-version-check',
-        '--no-warn-script-location', '--no-compile', $wheelSource)
+    $pip = @('-I', '-m', 'pip', 'install', '--disable-pip-version-check', '--no-warn-script-location',
+        '--no-compile', '--no-deps')
+    # Every package of the lock, and nothing else: each must match a hash in it.
+    Invoke-Checked $python ($pip + @('--require-hashes', '--only-binary', ':all:', '-r', $lock))
+    # The engine itself, built with the setuptools just installed: nothing more is downloaded.
+    Invoke-Checked $python ($pip + @('--no-index', '--no-build-isolation', $wheelSource))
+    # setuptools was only needed for that, and its .pth file would run at every start.
+    Invoke-Checked $python @('-I', '-m', 'pip', 'uninstall', '--disable-pip-version-check', '--yes', 'setuptools')
+    # The lock was complete: every package has what it needs.
+    Invoke-Checked $python @('-I', '-m', 'pip', 'check', '--disable-pip-version-check')
     # The locked-down worker cannot write here, so all bytecode is made now. "unchecked"
     # keeps it valid when an installer changes the file times.
     Invoke-Checked $python @('-I', '-m', 'compileall', '-q', '-f', '-j', '0',
