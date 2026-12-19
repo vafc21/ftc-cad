@@ -1,6 +1,6 @@
 # FTC CAD: people, positions and approving designs into the robot
 
-Date: 2026-12-19. Status: written for Vlad, not approved yet. Nothing is built. A builder and a UI/UX reviewer read it, and their findings are worked in. Section 13 holds the questions only Vlad can answer.
+Date: 2026-12-19. Status: approved by Vlad on 2026-12-19, with all seven questions in section 13 answered as the [Call]s there. Nothing is built. A builder and a UI/UX reviewer read it, and their findings are worked in. Section 13 holds the questions only Vlad can answer.
 
 It adds to [the main design](../../../ftc-cad-design.md), the [saving and sharing design](2026-12-17-saving-and-sharing-design.md) and the [usage share, helpers and version tree design](2026-12-18-limits-helpers-tree-attachments-design.md), and wins where they differ. **It replaces section 10 of the saving and sharing design** ("People and keys"). Section 10 below lists every place it changes them.
 
@@ -582,9 +582,9 @@ Each part gets its own plan once Vlad has approved this document.
 
 Tables and routes (people, the laptops' person, invites and codes, requests, approvals, the team's change list, the rate-limit counts) and the layout upgrade step, which must add a person to every laptop without breaking the versions and jobs that point at laptops; how an open app learns about a position change or a removed laptop within 30 seconds; how the combined STEP is made and sent after an approval and continues after a break; how "what changed" and the checks are stored with a request; the Tauri side of joining (it replaces `save_server`'s key); exact screen layout (with mock-ups shown to Vlad first, as before); and the README's new steps for adding people.
 
-## 13. Open for Vlad
+## 13. Answered by Vlad
 
-Most important first. Until Vlad answers, each [Call] stands.
+Answered by Vlad on 2026-12-19: every [Call] below stands as written. [Vlad]
 
 1. **Who may switch the AI on for someone else?** It runs on your Claude and ChatGPT plans, and the main design found their rules may not allow other people's requests through them. [Call: only you, on the Jetson, after a warning. Mentors can switch it off in the app.]
 2. **For a new subsystem, may a second mentor stand in for the mechanical lead?** [Call: yes. Two different people, one a mentor, the other a mechanical lead or a second mentor.]
