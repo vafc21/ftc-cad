@@ -106,6 +106,8 @@ def change_text(kind: str, by: str, person: str, detail: dict) -> str:
     if kind == "join":
         return f"{person} joined on {detail['laptop']}"
     if kind == "position":
+        if detail["position"] in ("none", SCREEN_WORDS["none"]):
+            return f"{by} took away {person}'s position"
         return f"{by} made {person} a {_screen(detail['position'])}"
     if kind == "rename":
         return f"{by} renamed {detail['old']} to {person}"

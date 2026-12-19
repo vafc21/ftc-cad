@@ -19,7 +19,7 @@
     { "kind": "code", "by": "Sam", "person": "Sam", "detail": {}, "text": "Sam made a code for another laptop of Sam" },
     { "kind": "join", "by": "Sam", "person": "Sam", "detail": { "laptop": "Sam's laptop 2" }, "text": "Sam joined on Sam's laptop 2" },
     { "kind": "position", "by": "Vlad (on the Jetson)", "person": "Sam", "detail": { "position": "mentor" }, "text": "Vlad (on the Jetson) made Sam a Mentor" },
-    { "kind": "position", "by": "Rachael", "person": "Sam", "detail": { "position": "none" }, "text": "Rachael made Sam a No position yet" },
+    { "kind": "position", "by": "Rachael", "person": "Sam", "detail": { "position": "none" }, "text": "Rachael took away Sam's position" },
     { "kind": "rename", "by": "Vlad", "person": "Vlad Z", "detail": { "old": "Vlad" }, "text": "Vlad renamed Vlad to Vlad Z" },
     { "kind": "ai", "by": "Rachael", "person": "Sam", "detail": { "on": true }, "text": "Rachael switched the AI on for Sam" },
     { "kind": "ai", "by": "Rachael", "person": "Sam", "detail": { "on": false }, "text": "Rachael switched the AI off for Sam" },
