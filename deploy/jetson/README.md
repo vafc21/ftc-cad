@@ -169,6 +169,31 @@ These are filled in when the server is installed (plan steps 6 to 8).
 - Memory: peak with two jobs at once (`systemd-cgtop`): *to be recorded.* If less than 1 GB stays
   free, set `FTCCAD_MAX_JOBS=1`.
 - A 30-minute tool call with each program: *to be recorded.*
+- First tests of helpers (Jetson `deimos`, 2026-12-18; Claude Code 2.1.346, Codex 0.177.1), with the
+  server stopped, after ruling R72 installed Codex's tool host. Every other line of both runs was `ok`.
+  The lines that decide, as doctor printed them:
+
+      ftccad-server doctor --live
+      ok    Claude Code pictures: It named the colours of the four pictures from take_pictures.
+      warn  Claude Code helpers: Off for Claude Code (see deploy/jetson/README.md).
+      ok    Codex pictures: It named the colours of the four pictures from take_pictures.
+      warn  Codex helpers: Off for Codex (see deploy/jetson/README.md).
+      All checks passed.
+
+      ftccad-server doctor --trial
+      ok    Claude Code helper started: A helper started and its tool calls show in the output.
+      ok    Claude Code helper model: Asked for sonnet, the helper still ran on the picked model.
+      warn  Codex trial: Off until Codex's helpers are tested: their tool calls can't be watched yet.
+      ok    Memory with helpers: Two runs of Claude Code with 3 helpers each left at least 6.3 GB free.
+      All checks passed.
+      Helpers can be switched on for: Claude Code.
+
+  Lowest free memory: 6.3 GB, with two Claude Code runs at once and 3 helpers each (6.4 GB free before
+  them). So `MAX_HELPERS` stays 3.
+
+  Helpers: on for Claude Code (2026-12-18).
+  Helpers: off for Codex (2026-12-18). Its helpers' tool calls can't be watched yet, and no setting
+  holds a Codex helper to the picked model.
 
 ## Who can see what
 
