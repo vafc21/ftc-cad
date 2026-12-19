@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod sandbox;
 pub mod settings;
+pub mod updates;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,6 +98,8 @@ pub fn run() {
             settings::is_way_safe,
             settings::save_server,
             settings::save_choices,
+            updates::check_for_updates,
+            updates::open_release_page,
         ])
         // `cargo test` and `cargo check` need no finished web build: with a `devUrl` in
         // tauri.conf.json, Tauri puts `dist/` into the program only when `tauri build` turns on

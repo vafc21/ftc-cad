@@ -45,6 +45,8 @@ fn the_window_can_send_requests_to_the_server_and_nowhere_else() {
     let settings = Settings::new("settings.json".into(), KeyStore::new("FTC CAD test"));
     let others = [
         "http://example.com:8787/",
+        // The update check is sent by Rust, never by the window (src/updates.rs).
+        "https://api.github.com/repos/vafc21/ftc-cad/releases/latest",
         "http://100.101.102.104:8787/",
         "http://100.101.102.103:8788/",
         "https://100.101.102.103:8787/",

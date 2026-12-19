@@ -19,7 +19,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tauri-plugin-http = { version = "2", default-features = false }
+# TLS only for the update check, which Rust sends itself (src/updates.rs). The window's own
+# requests stay limited to the server's address, see capabilities/main.json.
+tauri-plugin-http = { version = "2", default-features = false, features = ["rustls-tls"] }
+# Only from Rust, for the release page: the window has no permission for it.
+tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 # Exactly this one: the app calls its commands itself, see src/lib/serverClient.ts.
 tauri-plugin-websocket = { version = "=2.5.1", default-features = false }
