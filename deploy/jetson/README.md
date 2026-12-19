@@ -90,6 +90,25 @@ it stops before changing anything and names it.
 
    `ftccad-server remove-laptop "Sam's laptop"` makes that key stop working.
 
+### An update that switches helpers on
+
+Helpers are proven locked down only by `doctor --live`'s helper line, and that line runs only for a
+program whose helpers are on (`HELPERS_ON` in `server/src/ftccad_server/adapters.py`). So no job may
+run with them before that line has passed on the Jetson. For any update that switches helpers on for a
+program (Claude Code: the update of 2026-12-18), do this instead of the plain update:
+
+1. Stop the server first, so that no job starts with the new code:
+   `sudo systemctl stop ftccad-server`. (install.sh restarts a server that is running, but leaves a
+   stopped one stopped. If it was installed while running, stop it right away.)
+2. `./install.sh --plan`, then `sudo ./install.sh`.
+3. `ftccad-server doctor --live` (about 7 minutes).
+4. Only if it prints `ok    Claude Code helpers: ...` (for Codex: `ok    Codex helpers: ...`), start the
+   server again: `sudo systemctl start ftccad-server`.
+5. If that line is not `ok`, leave the server stopped. Set that program back to `False` in `HELPERS_ON`
+   (for example `HELPERS_ON["claude"] = False`), bring the code over again, run `sudo ./install.sh`,
+   and only then start the server.
+6. Record the passing line under "Measured on the Jetson", next to the first tests.
+
 ## Every day
 
 - Is it running? `systemctl status ftccad-server`. Its log: `journalctl -u ftccad-server -e`.
@@ -102,7 +121,8 @@ it stops before changing anything and names it.
   `FTCCAD_MCP_PORT` must stay 8788, because run-cli always uses that port).
   After a change: `sudo systemctl restart ftccad-server`.
 - Update when no job runs: the install restarts a running server, which ends every job that is
-  running. Bring the new code over (as in step 1), then `./install.sh --plan` and `sudo ./install.sh`.
+  running. An update that switches helpers on has steps of its own (see "An update that switches
+  helpers on" above). Bring the new code over (as in step 1), then `./install.sh --plan` and `sudo ./install.sh`.
   It installs the new server and restarts it if it was running. New versions of the programs: change
   the version and its SHA-256 in `versions.env`, then the same. A new Codex needs both SHA-256s:
   `CODEX_SHA256` for `codex-aarch64-unknown-linux-musl.tar.gz` and `CODEX_HOST_SHA256` for
@@ -145,7 +165,10 @@ helper and its tool calls, and no tool but ours and the helper tool. A program w
 gets a warning instead ("Off for Codex"). The exit code is 0 only if nothing failed.
 
 `ftccad-server doctor --trial` runs the first tests of helpers (about 10 minutes; uses the plans a
-little; needs the server stopped), on the `trial` request, for Claude Code: does a started helper show
+little; needs the server stopped), for Claude Code, on the smallest model with helpers. While Claude
+Code's helpers are off that is the `trial` request; once they are on, that command line is the same as
+a job's, so run-cli gets a `job` request on the smallest model (with the same settings that hold the
+helpers): does a started helper show
 with its tool calls in the output, and does a helper asked for another model (`sonnet`) still run on
 the picked one, or is it refused? Then, if it passed the first: two runs at once with 3 helpers each,
 while free memory is read every second; at least 1 GB must stay free. It ends with the programs for
@@ -180,7 +203,7 @@ These are filled in when the server is installed (plan steps 6 to 8).
   free, set `FTCCAD_MAX_JOBS=1`.
 - A 30-minute tool call with each program: *to be recorded.*
 - First tests of helpers (Jetson `deimos`, 2026-12-18; Claude Code 2.1.346, Codex 0.177.1), with the
-  server stopped, after ruling R72 installed Codex's tool host. Every other line of both runs was `ok`.
+  server stopped, after the R72 fix (install.sh installs Codex's tool host). Every other line of both runs was `ok`.
   The lines that decide, as doctor printed them:
 
       ftccad-server doctor --live
@@ -202,6 +225,8 @@ These are filled in when the server is installed (plan steps 6 to 8).
   them). So `MAX_HELPERS` stays 3.
 
   Helpers: on for Claude Code (2026-12-18).
+  Claude Code's `doctor --live` helper line on the Jetson, with helpers on: *to be recorded* (see "An
+  update that switches helpers on"; the server stays stopped until it is `ok`).
   Helpers: off for Codex (2026-12-18). Its helpers' tool calls can't be watched yet, and no setting
   holds a Codex helper to the picked model.
 

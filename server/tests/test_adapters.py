@@ -391,7 +391,7 @@ def test_stdin_slash_message_is_not_first_and_guide_comes_first():
     assert "GUIDE TEXT" not in stdin_text("/clear", "GUIDE TEXT", first=False).decode()
 
 
-# ---- helpers (subagents): built here, switched off until the first tests pass ---------------------------
+# ---- helpers (subagents): built here; on for Claude Code, off for Codex (first tests, 2026-12-18) ----------
 
 from ftccad_server import adapters as adapters_module  # noqa: E402
 from ftccad_server.adapters import (  # noqa: E402
