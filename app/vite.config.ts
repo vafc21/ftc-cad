@@ -32,10 +32,12 @@ export default defineConfig({
             instances: [{ browser: "chromium" }],
             provider: playwright({
               // The installed Chrome, so that no browser is downloaded. It draws without the
-              // graphics card, so that pictures are the same on every computer.
+              // graphics card, so that pictures are the same on every computer. The page around the
+              // 3D view is put together by the processor, not by SwiftShader: there the blur behind a
+              // dialog is so slow that 3D tests running at the same time wait past their time limit.
               launchOptions: {
                 channel: "chrome",
-                args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+                args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--disable-gpu-compositing"],
               },
             }),
             commands: {
