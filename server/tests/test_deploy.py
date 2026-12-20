@@ -280,8 +280,8 @@ def call(wrapper, jetson, *args):
 
 
 def test_the_command_runs_the_server_with_the_settings_and_tailscales_address(wrapper, jetson):
-    result = call(wrapper, jetson, "add-laptop", "desk")
-    assert result.stdout.splitlines() == ["args: add-laptop desk", f"host: {TAILSCALE}", "jobs: 2", "/"]
+    result = call(wrapper, jetson, "invite", "Sam Lee")
+    assert result.stdout.splitlines() == ["args: invite Sam Lee", f"host: {TAILSCALE}", "jobs: 2", "/"]
 
 
 def test_an_address_in_the_settings_is_kept(wrapper, jetson):
@@ -390,6 +390,13 @@ def test_uv_reads_no_config_and_writes_only_under_opt():
     for setting in ("UV_NO_CONFIG=1", 'UV_PYTHON_BIN_DIR="$PYTHONS/bin"', 'UV_PYTHON_INSTALL_DIR="$PYTHONS"',
                     "UV_NO_CACHE=1"):
         assert setting in uv_env
+
+
+def test_the_install_ends_by_making_the_first_mentor():
+    says = [line for line in text("install.sh").splitlines() if line.startswith("say ")]
+    assert says[-1] == ('say "  5. Make the first mentor (you):          '
+                        'ftccad-server invite \\"NAME\\" --role mentor    (prints a code)"')
+    assert "add-laptop" not in text("install.sh")
 
 
 def test_temporary_folders_go_away_on_any_exit():

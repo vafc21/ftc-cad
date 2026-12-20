@@ -1,4 +1,5 @@
-"""The `ftccad-server` command: run the server, add and remove laptops, check the server, back it up."""
+"""The `ftccad-server` command: run the server, the owner's team commands (invite, people, role, ai, rename,
+remove-person, remove-laptop, owner), check the server, back it up."""
 from __future__ import annotations
 
 import argparse
@@ -14,13 +15,18 @@ import traceback
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
+from pathlib import Path
+
+from . import people
 from .adapters import Adapter, ClaudeAdapter, CodexAdapter
 from .config import DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env
 from .launch import Launcher, sudo_launcher
 from .protocol import clean_text
 from .share import ShareBook, _starts_again, shown
-from .store import CLIS, LayoutNotKnown, NameInUse, Store, backup_database
+from .store import CLIS, JETSON, LayoutNotKnown, NameInUse, Store, TeamRefused, backup_database
 from .words import moment, row_name, window_words
+
+log = logging.getLogger(__name__)
 
 
 class LogFormat(logging.Formatter):
@@ -51,7 +57,10 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
         stop = asyncio.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             asyncio.get_running_loop().add_signal_handler(sig, stop.set)
-        await serve(create_app(settings, adapters, launch), settings, stop)
+        app = create_app(settings, adapters, launch)
+        if note := app.state.store.upgrade_note:   # this start took the database to a new layout
+            log.info(note)
+        await serve(app, settings, stop)
 
     asyncio.run(run())
 
@@ -210,12 +219,209 @@ def _limit(store: Store, words: list[str]) -> int:
     return 0
 
 
+# ---- the team: the owner's commands ----
+
+ADD_LAPTOP_MOVED = 'Laptops now join with a code: sudo ftccad-server invite "NAME" --role builder'
+NO_ADDRESS = "the Jetson's Tailscale address (tailscale ip -4)"
+CHANGE_IT = """\
+Change it:  sudo ftccad-server role "NAME" lead
+            sudo ftccad-server ai "NAME" on
+            sudo ftccad-server rename "NAME" "NEW NAME"
+            sudo ftccad-server remove-person "NAME"
+            sudo ftccad-server remove-laptop "LAPTOP"
+See who changed what:  sudo ftccad-server people --changes
+"""
+_POSITION_WIDTH, _AI_WIDTH = 17, 8
+
+
+def _open(db_path: Path) -> Store:
+    """The store; the note of an update it just made is shown first, once."""
+    store = Store(db_path)
+    if store.upgrade_note:
+        print(store.upgrade_note)
+        print()
+    return store
+
+
+def _named(store: Store | None, typed: str) -> dict:
+    """Someone on the team, by name, ignoring capitals."""
+    person = store.person_named(typed) if store else None
+    if person is None:
+        raise ValueError(f"Nobody called {clean_text(typed).strip()} is on the team.")
+    return person
+
+
+def _a(position: str) -> str:
+    return f"a {people.CLI_WORDS[position]}"
+
+
+def _owner_name(store: Store, now: datetime) -> str | None:
+    return next((person["name"] for person in store.team(now) if person["is_owner"]), None)
+
+
+def _when(iso: str, now: datetime) -> datetime:
+    return datetime.fromisoformat(iso).astimezone(now.tzinfo)
+
+
+def people_table(store: Store, now: datetime) -> str:
+    """What `ftccad-server people` shows. Times are in now's time zone."""
+    team = store.team(now)
+    if not team:
+        return ('Nobody is on the team yet. Make the first mentor, who becomes the owner: '
+                'sudo ftccad-server invite "NAME" --role mentor\n')
+    owner = next((person["name"] for person in team if person["is_owner"]), None)
+    lines = [f"Owner: {owner}" if owner else 'Owner: nobody. Make one: sudo ftccad-server owner "NAME"', ""]
+    width = max(len(person["name"]) for person in team) + 3
+    for person in team:
+        if person["laptops"]:
+            laptops = ", ".join(laptop["name"] for laptop in person["laptops"])
+        elif person["code"]:
+            laptops = f"invite waiting, until {moment(_when(person['code']['expires_at'], now), now)}"
+        else:
+            laptops = "invite ran out" if person["ran_out"] else "no laptop yet"
+        ai = "AI on" if person["ai"] else "AI off"
+        lines.append(f"  {person['name']:<{width}}{people.CLI_WORDS[person['position']]:<{_POSITION_WIDTH}}"
+                     f"{ai:<{_AI_WIDTH}}{laptops}")
+    return "\n".join(lines) + "\n\n" + CHANGE_IT
+
+
+def _changes(store: Store, now: datetime) -> str:
+    listed = store.changes()
+    if not listed:
+        return "No changes yet.\n"
+    return "".join(f"{moment(_when(change['at'], now), now)}  {change['text']}\n" for change in listed)
+
+
+def _invite(store: Store, typed: str, role: str | None, address: str) -> int:
+    """A new person and their code, or a code for the next laptop of someone on the team."""
+    now = _local_now()
+    typed = people.clean_name(typed)   # "Type a name.", or too long
+    position = people.position_from_cli(clean_text(role)) if role is not None else None
+    person = store.person_named(typed)
+    if person is not None:
+        name = person["name"]
+        if position is not None and position != person["position"]:
+            raise ValueError(f"{name} is already {_a(person['position'])}. "
+                             f'To change it: sudo ftccad-server role "{name}" {position}')
+        new = store.new_laptop_code(person["id"], JETSON, now)
+        print(f"{name} is already on the team ({people.CLI_WORDS[person['position']]}).")
+        print(f"Code for {name}'s next laptop: {new.code}, until {people.day_time(_when(new.expires_at, now), now)}.")
+        return 0
+    if position is None:
+        raise ValueError(f"{typed} is not on the team yet. Give a position: "
+                         f'sudo ftccad-server invite "{typed}" --role builder')
+    new = store.invite(typed, position, JETSON, now)
+    print(f"Invite for {new.name}, {people.CLI_WORDS[new.position]}. AI: off.")
+    print(f"Code: {new.code}")
+    print(f"It works once, until {people.day_time(_when(new.expires_at, now), now)}.")
+    print(f"In the app: Join with a code. Server address: {address}")
+    if (store.person_named(new.name) or {}).get("is_owner"):
+        print(f"{new.name} is the owner: the AI runs on their Claude and ChatGPT plans. "
+              f'Switch it on with: sudo ftccad-server ai "{new.name}" on')
+    return 0
+
+
+def _ai(store: Store | None, typed: str, on: bool) -> int:
+    person = _named(store, typed)
+    name = person["name"]
+    if person["ai"] == on:
+        print(f"The AI is already {'on' if on else 'off'} for {name}.")
+        return 0
+    if on and not person["is_owner"]:   # the owner's own plans: no question
+        owner = _owner_name(store, _local_now())
+        plans = f"{owner}'s" if owner else "the owner's"
+        print(f"The AI runs on {plans} Claude and ChatGPT plans. Their rules may not allow other people's requests "
+              f"(main design, section 3). Switch it on for {name}? [y/N] ", end="", flush=True)
+        answer = sys.stdin.readline()
+        if not answer:   # no line at all (Ctrl+D): the answer's own line is missing
+            print()
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Nothing was changed.")
+            return 0
+    store.set_ai(person["id"], on, JETSON)
+    print(f"The AI is now {'on' if on else 'off'} for {name}.")
+    return 0
+
+
+def _remove_person(store: Store | None, typed: str) -> int:
+    person = _named(store, typed)
+    now = _local_now()
+    mine = next(p for p in store.team(now) if p["id"] == person["id"])
+    store.remove_person(person["id"], JETSON)
+    count = len(mine["laptops"])
+    then = (f" Their {count} laptops no longer work." if count > 1 else " Their laptop no longer works." if count
+            else " Their invite no longer works." if mine["code"] else "")
+    print(f"Removed {person['name']} from the team.{then}")
+    return 0
+
+
+def _team_command(args: argparse.Namespace, db_path: Path, env: Mapping[str, str]) -> int:
+    """invite, people, role, ai, rename, remove-person, remove-laptop and owner, on the database directly:
+    they work with the server stopped. Errors change nothing."""
+    if args.command in ("invite", "people"):
+        store = _open(db_path)
+    else:   # no database yet means nobody on the team; do not create the folder just to say so
+        store = _open(db_path) if db_path.exists() else None
+    if args.command == "invite":
+        return _invite(store, args.name, args.role, env.get("FTCCAD_PUBLIC_HOST") or NO_ADDRESS)
+    if args.command == "people":
+        now = _local_now()
+        print(_changes(store, now) if args.changes else people_table(store, now), end="")
+        return 0
+    if args.command == "remove-laptop":
+        name = clean_text(args.name).strip()   # Linux allows arguments that can't be printed
+        if store is not None and store.remove_laptop(name):
+            print(f"Removed {name}. Its key no longer works.")
+            return 0
+        print(f"No laptop named {name} is active.", file=sys.stderr)
+        return 1
+    if args.command == "ai":
+        return _ai(store, args.name, args.switch == "on")
+    if args.command == "remove-person":
+        return _remove_person(store, args.name)
+    person = _named(store, args.name)
+    if args.command == "role":
+        position = people.position_from_cli(clean_text(args.position))
+        store.set_position(person["id"], position, JETSON)
+        print(f"{person['name']} has no position now." if position == "none"
+              else f"{person['name']} is now {_a(position)}.")
+    elif args.command == "rename":
+        new_name = people.clean_name(args.new_name)
+        store.rename(person["id"], new_name, JETSON)
+        print(f"{person['name']} is now called {new_name}" + ("" if new_name.endswith(".") else "."))
+    else:   # owner
+        store.set_owner(person["id"])
+        print(f"{person['name']} is now the owner.")
+    return 0
+
+
+TEAM_COMMANDS = ("invite", "people", "role", "ai", "rename", "remove-person", "remove-laptop", "owner")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ftccad-server")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve", help="run the server until it is stopped")
-    sub.add_parser("add-laptop", help="let a laptop connect; prints its key once").add_argument("name")
-    sub.add_parser("remove-laptop", help="stop a laptop's key from working").add_argument("name")
+    invite = sub.add_parser("invite", help="make a code for a new person, or for the next laptop of someone on "
+                                           "the team; prints it once")
+    invite.add_argument("name")
+    invite.add_argument("--role", metavar="POSITION", help="mentor, lead, builder (needed for a new person)")
+    sub.add_parser("people", help="who is on the team").add_argument(
+        "--changes", action="store_true", help="who changed what, newest first")
+    role = sub.add_parser("role", help="change someone's position")
+    role.add_argument("name")
+    role.add_argument("position", metavar="POSITION", help="mentor, lead, builder or none")
+    ai = sub.add_parser("ai", help="switch the AI on or off for someone")
+    ai.add_argument("name")
+    ai.add_argument("switch", choices=("on", "off"))
+    rename = sub.add_parser("rename", help="change someone's name")
+    rename.add_argument("name")
+    rename.add_argument("new_name", metavar="NEW_NAME")
+    sub.add_parser("remove-person", help="take someone off the team; all their laptops stop working").add_argument(
+        "name")
+    sub.add_parser("remove-laptop", help="stop a laptop's key from working").add_argument("name", metavar="LAPTOP")
+    sub.add_parser("owner", help="make someone the owner (the AI runs on their plans)").add_argument("name")
+    sub.add_parser("add-laptop", help="replaced by invite").add_argument("name", nargs="?")
     doctor = sub.add_parser("doctor", help="check that the installed server is ready; exit code 0 if it is")
     runs = doctor.add_mutually_exclusive_group()
     runs.add_argument("--live", action="store_true",
@@ -249,6 +455,9 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             if args.trial:
                 return doctor.main(env, live=False, trial=True)
             return doctor.main(env, live=args.live)
+        if args.command == "add-laptop":   # opens nothing
+            print(ADD_LAPTOP_MOVED, file=sys.stderr)
+            return 1
         db_path = data_dir_from_env(env) / DB_NAME
         if args.command == "backup":
             if not db_path.exists():   # do not make one just to copy it
@@ -257,18 +466,9 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             print(f"Saved {backup_database(db_path, backup_dir_from_env(env), datetime.now(UTC))}.")
             return 0
         if args.command == "limit":
-            return _limit(Store(db_path), args.words)
-        name = clean_text(args.name).strip()   # Linux allows arguments that can't be printed
-        if args.command == "add-laptop":
-            key = Store(db_path).add_laptop(name)
-            print(f"Key for {name}: {key}")
-            print("This key won't be shown again.")
-        elif db_path.exists() and Store(db_path).remove_laptop(name):
-            print(f"Removed {name}. Its key no longer works.")
-        else:  # no database yet means no laptops; do not create the folder just to say so
-            print(f"No laptop named {name} is active.", file=sys.stderr)
-            return 1
-    except (ConfigError, NameInUse, LayoutNotKnown, ValueError) as error:
+            return _limit(_open(db_path), args.words)
+        return _team_command(args, db_path, env)
+    except (ConfigError, NameInUse, LayoutNotKnown, TeamRefused, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
     except (OSError, sqlite3.Error) as error:

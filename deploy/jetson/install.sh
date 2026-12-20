@@ -440,4 +440,4 @@ say "  1. Log in Claude Code with Vlad's plan:  sudo -u ftccad-claude -i claude 
 say "  2. Log in Codex with ChatGPT:            sudo -u ftccad-codex -i codex login --device-auth"
 say "  3. Check everything (about 7 minutes):   ftccad-server doctor --live"
 say "  4. Start the server:                     sudo systemctl start ftccad-server"
-say "  5. Let a laptop in:                      ftccad-server add-laptop NAME    (prints its key once)"
+say "  5. Make the first mentor (you):          ftccad-server invite \"NAME\" --role mentor    (prints a code)"

@@ -125,8 +125,9 @@ def change_text(kind: str, by: str, person: str, detail: dict) -> str:
 
 
 def day_time(at: datetime, now: datetime) -> str:
+    """Within 7 days of now, before or after (a code runs out tomorrow): "Saturday 10:42"."""
     local = at.astimezone(now.tzinfo)
     clock = f"{local:%H:%M}"
-    if timedelta(0) <= now - at < timedelta(days=7):
+    if abs(now - at) < timedelta(days=7):
         return f"{_DAYS[local.weekday()]} {clock}"
     return f"{local.day} {_MONTHS[local.month - 1]} {clock}"

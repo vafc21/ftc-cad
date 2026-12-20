@@ -108,3 +108,5 @@ def test_day_time_writes_the_day_out():
     assert day_time(datetime(2026, 12, 19, 9, 42, tzinfo=UTC), now) == "Saturday 10:42"
     assert day_time(datetime(2026, 12, 14, 9, 5, tzinfo=UTC), now) == "Monday 10:05"
     assert day_time(datetime(2026, 12, 12, 9, 42, tzinfo=UTC), now) == "12 Dec 10:42"
+    assert day_time(datetime(2026, 12, 20, 9, 42, tzinfo=UTC), now) == "Sunday 10:42"   # when a code runs out
+    assert day_time(datetime(2026, 12, 27, 9, 42, tzinfo=UTC), now) == "27 Dec 10:42"

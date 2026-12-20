@@ -20,31 +20,19 @@ def run(args, env, capsys):
     return code, out.out, out.err
 
 
-def test_add_laptop_prints_the_key_once_and_it_works(env, capsys):
-    code, out, err = run(["add-laptop", "desk"], env, capsys)
-    assert code == 0 and err == ""
-    lines = [line for line in out.splitlines() if line.strip()]
-    assert len(lines) == 2
-    assert "won't be shown again" in lines[1]
-    key = lines[0].split()[-1]
-    assert out.count(key) == 1
-    assert Store(Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db").laptop_for_key(key) is not None
-
-
-def test_adding_an_active_name_again_is_refused(env, capsys):
-    run(["add-laptop", "desk"], env, capsys)
-    code, out, err = run(["add-laptop", "desk"], env, capsys)
+def test_inviting_an_active_name_with_another_position_is_refused(env, capsys):
+    run(["invite", "Sam Lee", "--role", "builder"], env, capsys)
+    code, out, err = run(["invite", "sam lee", "--role", "mentor"], env, capsys)
     assert code == 1 and out == ""
     assert "already" in err and "Traceback" not in err
 
 
 def test_remove_laptop_stops_its_key_and_frees_the_name(env, capsys):
-    _, out, _ = run(["add-laptop", "desk"], env, capsys)
-    key = out.splitlines()[0].split()[-1]
+    key = Store(Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db").add_laptop("desk")
     code, out, _ = run(["remove-laptop", "desk"], env, capsys)
     assert code == 0 and "Removed" in out
     assert Store(Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db").laptop_for_key(key) is None
-    assert run(["add-laptop", "desk"], env, capsys)[0] == 0
+    assert Store(Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db").add_laptop("desk")
 
 
 def test_removing_an_unknown_laptop_says_so(env, capsys):
@@ -53,14 +41,14 @@ def test_removing_an_unknown_laptop_says_so(env, capsys):
 
 
 def test_missing_data_dir_is_a_plain_message(capsys):
-    code, out, err = run(["add-laptop", "desk"], {}, capsys)
+    code, out, err = run(["invite", "Sam", "--role", "builder"], {}, capsys)
     assert code == 1 and "FTCCAD_DATA_DIR" in err and "Traceback" not in err
 
 
 def test_unusable_data_dir_is_a_plain_message(tmp_path, capsys):
     blocker = tmp_path / "file"
     blocker.write_text("x")
-    code, out, err = run(["add-laptop", "desk"], {"FTCCAD_DATA_DIR": str(blocker / "sub")}, capsys)
+    code, out, err = run(["invite", "Sam", "--role", "builder"], {"FTCCAD_DATA_DIR": str(blocker / "sub")}, capsys)
     assert code == 1 and err.strip() and "Traceback" not in err
 
 
@@ -78,28 +66,34 @@ def test_removing_from_a_missing_data_folder_does_not_create_it(tmp_path, capsys
 
 
 def test_laptop_names_with_spaces_match_in_the_command_line(env, capsys):
-    run(["add-laptop", "desk "], env, capsys)
-    assert run(["add-laptop", " desk"], env, capsys)[0] == 1
+    from ftccad_server.store import NameInUse
+    store = Store(Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db")
+    store.add_laptop("desk ")
+    with pytest.raises(NameInUse):
+        store.add_laptop(" desk")
     assert run(["remove-laptop", " desk  "], env, capsys)[0] == 0
+    run(["invite", " Sam Lee ", "--role", "builder"], env, capsys)
+    assert run(["invite", "Sam Lee"], env, capsys)[1].startswith("Sam Lee is already on the team (builder).\n")
 
 
 def test_a_locked_database_is_not_called_a_folder_problem(env, tmp_path, capsys, monkeypatch):
-    run(["add-laptop", "desk"], env, capsys)
+    run(["invite", "Sam", "--role", "builder"], env, capsys)
     import sqlite3
     import ftccad_server.admin as admin
 
     def locked(self, *args, **kwargs):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(admin.Store, "add_laptop", locked)
-    code, out, err = run(["add-laptop", "other"], env, capsys)
+    monkeypatch.setattr(admin.Store, "invite", locked)
+    code, out, err = run(["invite", "Ana", "--role", "builder"], env, capsys)
     assert code == 1 and "locked" in err and "folder" not in err and "Traceback" not in err
 
 
-def test_a_laptop_name_with_broken_characters_still_gives_its_key(env, capsys):
+def test_a_name_with_broken_characters_still_gives_its_code(env, capsys):
     """What Linux makes of an argument that is not valid UTF-8."""
-    code, out, err = run(["add-laptop", "desk\udcff"], env, capsys)
-    assert (code, err) == (0, "") and out.startswith("Key for desk\ufffd: ")
+    code, out, err = run(["invite", "Sam\udcff", "--role", "builder"], env, capsys)
+    assert (code, err) == (0, "") and out.startswith("Invite for Sam\ufffd, builder. AI: off.\nCode: ")
+    Store(Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db").add_laptop("desk\udcff")
     assert run(["remove-laptop", "desk\udcff"], env, capsys)[:2] == (0, "Removed desk\ufffd. Its key no longer works.\n")
 
 
@@ -152,7 +146,7 @@ def test_serve_starts_the_programs_through_sudo(env, monkeypatch):
 
 
 def test_backup_makes_a_copy_in_the_backup_folder(env, tmp_path, capsys):
-    run(["add-laptop", "desk"], env, capsys)
+    run(["invite", "Sam", "--role", "builder"], env, capsys)
     env = {**env, "FTCCAD_BACKUP_DIR": str(tmp_path / "copies")}
     code, out, err = run(["backup"], env, capsys)
     copies = list((tmp_path / "copies").glob("ftccad-*.db"))
@@ -169,16 +163,16 @@ def test_backup_without_a_database_makes_nothing(env, tmp_path, capsys):
 
 def test_a_database_from_a_newer_server_is_a_plain_message(env, capsys):
     import sqlite3
-    run(["add-laptop", "desk"], env, capsys)
+    run(["invite", "Sam", "--role", "builder"], env, capsys)
     with sqlite3.connect(Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db") as db:
         db.execute("PRAGMA user_version = 42")
-    code, out, err = run(["add-laptop", "other"], env, capsys)
+    code, out, err = run(["invite", "Ana", "--role", "builder"], env, capsys)
     assert code == 1 and "newer" in err and "Traceback" not in err
 
 
 def test_backup_of_a_file_from_an_older_server_is_refused_and_leaves_it(env, tmp_path, capsys):
     import sqlite3
-    run(["add-laptop", "desk"], env, capsys)
+    run(["invite", "Sam", "--role", "builder"], env, capsys)
     db = Path(env["FTCCAD_DATA_DIR"]) / "ftccad.db"
     with sqlite3.connect(db) as conn:
         conn.execute("PRAGMA user_version = 0")
@@ -478,3 +472,303 @@ def test_server_running_sees_a_listener():
         assert not server_running(port)
         sock.listen()
         assert server_running(port)
+
+
+# ---- the owner's commands: people, invites and positions ----
+
+import hashlib
+import io
+import shutil
+import sqlite3
+
+from ftccad_server import people
+from ftccad_server.store import UPGRADE_3_NOTE
+from ftccad_server.words import moment
+
+FRI = datetime(2026, 12, 18, 10, 42, tzinfo=UTC)   # London is on UTC in December
+HOST = "100.104.22.23"
+CODE = re.compile(r"[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}")
+ASK = ("The AI runs on Vlad's Claude and ChatGPT plans. Their rules may not allow other people's requests "
+       "(main design, section 3). Switch it on for Sam Lee? [y/N] ")
+CHANGE_IT = """\
+Change it:  sudo ftccad-server role "NAME" lead
+            sudo ftccad-server ai "NAME" on
+            sudo ftccad-server rename "NAME" "NEW NAME"
+            sudo ftccad-server remove-person "NAME"
+            sudo ftccad-server remove-laptop "LAPTOP"
+See who changed what:  sudo ftccad-server people --changes
+"""
+
+
+@pytest.fixture
+def at(monkeypatch):
+    """Sets the Jetson's clock for the commands: at(FRI)."""
+    def set_clock(when):
+        monkeypatch.setattr(admin_module, "_local_now", lambda: when.astimezone())
+    set_clock(FRI)
+    return set_clock
+
+
+def code_in(out):
+    found = CODE.findall(out)
+    assert len(found) == 1, out
+    return found[0]
+
+
+def join(store, code, laptop, n, now=FRI):
+    key_hash = hashlib.sha256(f"key {n}".encode()).hexdigest()
+    store.join(code, laptop, key_hash, None, "100.64.0.1", now)
+    return f"key {n}"
+
+
+def with_vlad(env):
+    """A Jetson whose owner is Vlad (a mentor, AI off), with one laptop."""
+    store = db(env)
+    store.add_laptop("Vlad's laptop")
+    return store
+
+
+def test_invite_prints_the_code_once_and_the_address(env, capsys, at):
+    store = with_vlad(env)
+    code, out, err = run(["invite", "Ms. Rivera", "--role", "mentor"], {**env, "FTCCAD_PUBLIC_HOST": HOST}, capsys)
+    assert (code, err) == (0, "")
+    typed = code_in(out)
+    assert out == (f"Invite for Ms. Rivera, mentor. AI: off.\n"
+                   f"Code: {typed}\n"
+                   f"It works once, until Saturday 10:42.\n"
+                   f"In the app: Join with a code. Server address: {HOST}\n")
+    with store._tx(write=False) as sql:
+        hashes = [row[0] for row in sql.execute("SELECT hash FROM codes")]
+    assert hashes == [people.code_hash(people.normalize_code(typed))]
+    raw = b"".join(path.read_bytes() for path in Path(env["FTCCAD_DATA_DIR"]).glob("ftccad.db*"))
+    assert typed.encode() not in raw and typed.replace("-", "").encode() not in raw
+    assert store.check_code(typed, "100.64.0.1", FRI) == ("Ms. Rivera", "mentor")
+    _, out, _ = run(["invite", "Ana Cruz", "--role", "mechanical lead"], env, capsys)
+    assert out.splitlines()[0] == "Invite for Ana Cruz, mechanical lead. AI: off."
+    assert out.splitlines()[3] == ("In the app: Join with a code. "
+                                   "Server address: the Jetson's Tailscale address (tailscale ip -4)")
+
+
+def test_invite_for_someone_on_the_team_makes_a_code_for_their_next_laptop(env, capsys, at):
+    store = with_vlad(env)
+    _, out, _ = run(["invite", "Sam Lee", "--role", "builder"], env, capsys)
+    join(store, code_in(out), "Sam's laptop", 1)
+    at(FRI + timedelta(minutes=3))
+    code, out, err = run(["invite", "sam lee"], env, capsys)
+    assert (code, err) == (0, "")
+    typed = code_in(out)
+    assert out == ("Sam Lee is already on the team (builder).\n"
+                   f"Code for Sam Lee's next laptop: {typed}, until Saturday 10:45.\n")
+    code, again, _ = run(["invite", "Sam Lee", "--role", "Builder"], env, capsys)   # the same position is fine
+    assert code == 0 and again.startswith("Sam Lee is already on the team (builder).\n")
+    assert store.check_code(code_in(again), "100.64.0.1", FRI) == ("Sam Lee", "builder")
+    with pytest.raises(Exception, match="cancelled"):   # a new code replaces the older one
+        store.check_code(typed, "100.64.0.1", FRI)
+
+
+def test_invite_refuses_a_different_role_and_a_new_person_without_one(env, capsys, at):
+    store = with_vlad(env)
+    run(["invite", "Sam Lee", "--role", "builder"], env, capsys)
+    before = (store.team(FRI), store.changes())
+    assert run(["invite", "Sam Lee", "--role", "mechanical-lead"], env, capsys) == (
+        1, "", 'Sam Lee is already a builder. To change it: sudo ftccad-server role "Sam Lee" lead\n')
+    assert run(["invite", "Ana"], env, capsys) == (
+        1, "", 'Ana is not on the team yet. Give a position: sudo ftccad-server invite "Ana" --role builder\n')
+    assert run(["invite", "Ana", "--role", "none"], env, capsys) == (
+        1, "", "Invite someone as a Builder, a Mechanical lead or a Mentor.\n")
+    assert run(["invite", "  "], env, capsys) == (1, "", "Type a name.\n")
+    assert run(["invite", "x" * 41, "--role", "builder"], env, capsys) == (1, "", "Use at most 40 characters for a name.\n")
+    code, out, err = run(["invite", "Ana", "--role", "captain"], env, capsys)
+    assert (code, out) == (1, "") and err.startswith("There is no position called captain.")
+    assert (store.team(FRI), store.changes()) == before
+
+
+def test_the_first_mentor_invited_on_an_empty_jetson_is_the_owner(env, capsys, at):
+    assert run(["people"], env, capsys) == (0, 'Nobody is on the team yet. Make the first mentor, who becomes the '
+                                               'owner: sudo ftccad-server invite "NAME" --role mentor\n', "")
+    _, out, _ = run(["invite", "Sam Lee", "--role", "builder"], env, capsys)
+    assert len(out.splitlines()) == 4   # a builder is not the owner
+    code, out, err = run(["invite", "Ms. Rivera", "--role", "mentor"], env, capsys)
+    assert (code, err) == (0, "")
+    assert out.splitlines()[4:] == ['Ms. Rivera is the owner: the AI runs on their Claude and ChatGPT plans. '
+                                     'Switch it on with: sudo ftccad-server ai "Ms. Rivera" on']
+    assert run(["people"], env, capsys)[1].startswith("Owner: Ms. Rivera\n\n")
+    assert db(env).person_named("Ms. Rivera")["ai"] is False
+    _, out, _ = run(["invite", "Ana Cruz", "--role", "mentor"], env, capsys)
+    assert len(out.splitlines()) == 4   # the second mentor is not
+
+
+def team_of_four(env, capsys):
+    store = with_vlad(env)
+    run(["ai", "Vlad", "on"], env, capsys)
+    store.add_laptop("Vlad's desktop")
+    for name, position, laptop, n in (("Ms. Rivera", "mentor", "Rivera laptop", 1),
+                                      ("Sam Lee", "builder", "Sam's laptop", 2),
+                                      ("Ana Cruz", "lead", None, 3)):
+        _, out, _ = run(["invite", name, "--role", position], env, capsys)
+        if laptop:
+            join(store, code_in(out), laptop, n)
+    return store
+
+
+def test_people_shows_the_table_exactly(env, capsys, at):
+    team_of_four(env, capsys)
+    assert run(["people"], env, capsys) == (0, """\
+Owner: Vlad
+
+  Vlad         mentor           AI on   Vlad's laptop, Vlad's desktop
+  Ms. Rivera   mentor           AI off  Rivera laptop
+  Sam Lee      builder          AI off  Sam's laptop
+  Ana Cruz     mechanical lead  AI off  invite waiting, until Sat 10:42
+
+""" + CHANGE_IT, "")
+    at(FRI + timedelta(days=1, minutes=1))   # Ana's invite ran out
+    _, out, _ = run(["people"], env, capsys)
+    assert "  Ana Cruz     mechanical lead  AI off  invite ran out\n" in out
+    run(["invite", "Bo", "--role", "builder"], env, capsys)
+    db(env).cancel_code(db(env).person_named("Bo")["id"], None, FRI + timedelta(days=1, minutes=1))
+    _, out, _ = run(["people"], env, capsys)
+    assert "  Bo           builder          AI off  no laptop yet\n" in out
+
+
+def test_people_changes_lists_who_changed_what_newest_first(env, capsys, at):
+    store = db(env)
+    at(datetime.now(UTC))
+    run(["invite", "Ms. Rivera", "--role", "mentor"], env, capsys)
+    _, out, _ = run(["invite", "Sam Lee", "--role", "builder"], env, capsys)
+    join(store, code_in(out), "Sam's laptop", 1, datetime.now(UTC))
+    run(["role", "Sam Lee", "lead"], env, capsys)
+    run(["rename", "Sam Lee", "Sam L."], env, capsys)
+    code, out, err = run(["people", "--changes"], env, capsys)
+    assert (code, err) == (0, "")
+    now = datetime.now().astimezone()
+    assert out.splitlines() == [f"{moment(datetime.fromisoformat(c['at']), now)}  {c['text']}" for c in store.changes()]
+    assert [line.split("  ", 1)[1] for line in out.splitlines()] == [
+        "Ms. Rivera (on the Jetson) renamed Sam Lee to Sam L.",
+        "Ms. Rivera (on the Jetson) made Sam L. a Mechanical lead",
+        "Sam L. joined on Sam's laptop",
+        "Ms. Rivera (on the Jetson) invited Sam L. as a Builder",
+        "The Jetson made Ms. Rivera the owner",
+        "The Jetson invited Ms. Rivera as a Mentor",
+    ]
+
+
+def test_role_takes_every_spelling_of_a_position(env, capsys, at):
+    store = with_vlad(env)
+    run(["invite", "Sam Lee", "--role", "builder"], env, capsys)
+    for typed, position, said in (("lead", "lead", "a mechanical lead"), ("mentor", "mentor", "a mentor"),
+                                  ("mechanical-lead", "lead", "a mechanical lead"), ("Builder", "builder", "a builder"),
+                                  ("mechanical lead", "lead", "a mechanical lead"),
+                                  (" Mechanical   Lead ", "lead", "a mechanical lead")):
+        assert run(["role", "sam lee", typed], env, capsys) == (0, f"Sam Lee is now {said}.\n", "")
+        assert store.person_named("Sam Lee")["position"] == position
+    assert run(["role", "Sam Lee", "none"], env, capsys) == (0, "Sam Lee has no position now.\n", "")
+    assert store.person_named("Sam Lee")["position"] == "none"
+    code, out, err = run(["role", "Sam Lee", "captain"], env, capsys)
+    assert (code, out) == (1, "") and err.startswith("There is no position called captain.")
+    assert run(["role", "Ghost", "lead"], env, capsys) == (1, "", "Nobody called Ghost is on the team.\n")
+
+
+def test_ai_on_asks_first_and_no_changes_nothing(env, capsys, monkeypatch, at):
+    store = with_vlad(env)
+    run(["invite", "Sam Lee", "--role", "builder"], env, capsys)
+    for answer, said in (("n\n", "Nothing was changed.\n"), ("", "\nNothing was changed.\n"),
+                         ("\n", "Nothing was changed.\n"), ("yess\n", "Nothing was changed.\n")):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(answer))
+        assert run(["ai", "Sam Lee", "on"], env, capsys) == (0, ASK + said, "")
+        assert store.person_named("Sam Lee")["ai"] is False
+    for answer in ("y\n", " YES \n"):
+        run(["ai", "Sam Lee", "off"], env, capsys)
+        monkeypatch.setattr(sys, "stdin", io.StringIO(answer))
+        assert run(["ai", "Sam Lee", "on"], env, capsys) == (0, ASK + "The AI is now on for Sam Lee.\n", "")
+        assert store.person_named("Sam Lee")["ai"] is True
+    assert run(["ai", "Sam Lee", "off"], env, capsys) == (0, "The AI is now off for Sam Lee.\n", "")
+    assert store.person_named("Sam Lee")["ai"] is False
+    assert run(["ai", "Ghost", "off"], env, capsys) == (1, "", "Nobody called Ghost is on the team.\n")
+
+
+def test_ai_on_for_the_owner_asks_nothing(env, capsys, monkeypatch, at):
+    store = with_vlad(env)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert run(["ai", "vlad", "on"], env, capsys) == (0, "The AI is now on for Vlad.\n", "")
+    assert store.person_named("Vlad")["ai"] is True
+
+
+def test_rename_remove_person_and_owner(env, capsys, at):
+    store = with_vlad(env)
+    _, out, _ = run(["invite", "Ms. Rivera", "--role", "mentor"], env, capsys)
+    join(store, code_in(out), "Rivera laptop", 1)
+    _, out, _ = run(["invite", "Sam Lee", "--role", "builder"], env, capsys)
+    first = join(store, code_in(out), "Sam's laptop", 2)
+    _, out, _ = run(["invite", "Sam Lee"], env, capsys)
+    second = join(store, code_in(out), "Sam's desktop", 3)
+    assert run(["rename", "sam lee", " Sam L. "], env, capsys) == (0, "Sam Lee is now called Sam L.\n", "")
+    assert run(["rename", "Sam L.", "ms. rivera"], env, capsys) == (
+        1, "", "There is already a ms. rivera on the team. Add a last name or an initial.\n")
+    assert run(["remove-person", "Sam L."], env, capsys) == (
+        0, "Removed Sam L. from the team. Their 2 laptops no longer work.\n", "")
+    assert store.caller_for_key(first) is None and store.caller_for_key(second) is None
+    assert store.person_named("Sam L.") is None
+    assert run(["owner", "Ms. Rivera"], env, capsys) == (0, "Ms. Rivera is now the owner.\n", "")
+    assert [p["name"] for p in store.team(FRI) if p["is_owner"]] == ["Ms. Rivera"]
+    for args in (["rename", "Ghost", "Bo"], ["remove-person", "Ghost"], ["owner", "Ghost"]):
+        assert run(args, env, capsys) == (1, "", "Nobody called Ghost is on the team.\n")
+
+
+def test_the_jetson_can_change_the_owner_and_the_last_mentor(env, capsys, at):
+    store = with_vlad(env)
+    assert run(["role", "Vlad", "builder"], env, capsys) == (0, "Vlad is now a builder.\n", "")
+    assert run(["rename", "Vlad", "Vlad K."], env, capsys) == (0, "Vlad is now called Vlad K.\n", "")
+    assert run(["ai", "Vlad K.", "off"], env, capsys)[0] == 0
+    assert run(["remove-person", "Vlad K."], env, capsys) == (
+        0, "Removed Vlad K. from the team. Their laptop no longer works.\n", "")
+    assert store.team(FRI) == []
+    _, out, _ = run(["invite", "Ana Cruz", "--role", "mentor"], env, capsys)
+    assert out.splitlines()[-1].startswith("Ana Cruz is the owner: ")
+
+
+def test_add_laptop_prints_the_sentence_about_codes_and_makes_no_key(env, capsys):
+    said = 'Laptops now join with a code: sudo ftccad-server invite "NAME" --role builder\n'
+    assert run(["add-laptop", "desk"], env, capsys) == (1, "", said)
+    assert run(["add-laptop"], env, capsys) == (1, "", said)
+    assert not Path(env["FTCCAD_DATA_DIR"]).exists()
+
+
+def test_the_update_note_is_printed_once_by_the_command_that_upgraded(env, capsys, at):
+    data = Path(env["FTCCAD_DATA_DIR"])
+    data.mkdir(mode=0o700)
+    shutil.copy(Path(__file__).parent / "fixtures" / "db" / "layout-2.db", data / "ftccad.db")
+    code, out, err = run(["people"], env, capsys)
+    assert (code, err) == (0, "")
+    assert out.startswith(UPGRADE_3_NOTE + "\n\nOwner: Vlad\n\n  Vlad")
+    assert out.count(UPGRADE_3_NOTE) == 1
+    code, out, err = run(["people"], env, capsys)
+    assert code == 0 and UPGRADE_3_NOTE not in out and out.startswith("Owner: Vlad\n")
+
+
+def test_the_update_note_goes_to_the_log_when_serve_upgrades(env, tmp_path, caplog, monkeypatch):
+    import ftccad_server.app as app_module
+    from ftccad_server.config import Settings
+    data = Path(env["FTCCAD_DATA_DIR"])
+    data.mkdir(mode=0o700)
+    shutil.copy(Path(__file__).parent / "fixtures" / "db" / "layout-2.db", data / "ftccad.db")
+
+    async def serve(app, settings, stop):
+        return None
+
+    monkeypatch.setattr(app_module, "serve", serve)
+    admin_module.run_server(Settings.from_env({**env, "FTCCAD_PUBLIC_HOST": "127.0.0.1"}), {}, None)
+    assert [r.getMessage() for r in caplog.records if r.name == "ftccad_server.admin"] == [UPGRADE_3_NOTE]
+
+
+def test_the_commands_work_with_the_server_stopped(env, capsys, monkeypatch, at):
+    monkeypatch.setattr(admin_module, "server_running", lambda port=8788: False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    store = with_vlad(env)
+    _, out, _ = run(["invite", "Sam Lee", "--role", "builder"], env, capsys)
+    join(store, code_in(out), "Sam's laptop", 1)
+    for args in (["people"], ["people", "--changes"], ["invite", "Sam Lee"], ["role", "Sam Lee", "lead"],
+                 ["ai", "Sam Lee", "on"], ["ai", "Sam Lee", "off"], ["rename", "Sam Lee", "Sam L."],
+                 ["remove-laptop", "Sam's laptop"], ["owner", "Vlad"], ["remove-person", "Sam L."]):
+        code, out, err = run(args, env, capsys)
+        assert (code, err) == (0, ""), args

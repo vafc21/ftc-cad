@@ -88,11 +88,9 @@ it stops before changing anything and names it.
 
        sudo systemctl start ftccad-server
 
-7. Let a laptop in. The key is shown once; type it into the app's Settings with the address.
-
-       ftccad-server add-laptop "Sam's laptop"
-
-   `ftccad-server remove-laptop "Sam's laptop"` makes that key stop working.
+7. Make yourself the first mentor, who is the owner: `ftccad-server invite "Vlad" --role mentor`.
+   Type the address and the code in the app ("Join with a code"). Then switch your AI on:
+   `sudo ftccad-server ai "Vlad" on`. Everyone else joins with a code too (see "People" below).
 
 ### An update that switches helpers on
 
@@ -134,6 +132,36 @@ program (Claude Code: the update of 2026-12-18), do this instead of the plain up
   (`gh api repos/openai/codex/releases/tags/rust-vVERSION` lists each file's digest).
   After Codex changes, run `ftccad-server doctor`: it fails if a new Codex feature is on that we
   don't know (see below).
+
+## People
+
+Every laptop belongs to a person on the team, with a position (mentor, mechanical lead, builder or
+none) and an AI switch. A laptop joins with a one-time code from a mentor, or from these commands. They
+work with the server stopped; with it running, the change counts from the next request, and open apps
+learn it within 30 seconds.
+
+    sudo ftccad-server invite "NAME" --role builder     # a new person (mentor, lead or builder): prints a code once
+    sudo ftccad-server invite "NAME"                    # someone on the team: a code for their next laptop
+    sudo ftccad-server people                           # who is on the team, with their laptops
+    sudo ftccad-server people --changes                 # who changed what, newest first
+    sudo ftccad-server role "NAME" lead                 # mentor, lead (or "mechanical lead"), builder or none
+    sudo ftccad-server ai "NAME" on                     # asks first: the AI runs on your plans; off asks nothing
+    sudo ftccad-server rename "NAME" "NEW NAME"
+    sudo ftccad-server remove-person "NAME"             # all their laptops stop working; their work stays
+    sudo ftccad-server remove-laptop "LAPTOP"           # one laptop, lost or given away
+    sudo ftccad-server owner "NAME"                     # the owner: the AI runs on their plans
+
+- A code works once, for 24 hours. The app's "Join with a code" asks for it and the server's address.
+- `add-laptop` is gone: it now only says `Laptops now join with a code: sudo ftccad-server invite "NAME" --role builder`.
+- A shared shop laptop is invited as a person of its own, named for the laptop ("Shop laptop"), as a
+  Builder at most, because anyone at it acts as that person.
+- Each new person must be on Tailscale before their invite; you add them in Tailscale yourself.
+- The first mentor invited on a new Jetson becomes the owner, with the AI off until
+  `sudo ftccad-server ai "NAME" on`.
+- The update to people (database layout 3) made every laptop from before Vlad's: the owner, a mentor,
+  with the AI on. The first command after it (or the server's log, if the server started first) says so
+  once, with how to change the name: `sudo ftccad-server rename "Vlad" "..."`. If one of those laptops is
+  someone else's, remove it with `remove-laptop` and invite that person.
 
 ## Backup
 
@@ -240,7 +268,7 @@ The server's user `ftccad` faces the network, so it is not trusted with the AI l
 ask run-cli for the requests above, which can't run a command or read a login file.
 `mra` is in the `sudo` and `docker` groups, so whoever can log in as `mra` can read both AI logins and
 the laptop keys' database. Give SSH to the Jetson only to people trusted with Vlad's Claude and ChatGPT
-accounts. App users need nothing but port 8787 over Tailscale and a laptop key.
+accounts. App users need nothing but port 8787 over Tailscale and a code from a mentor.
 
 ## The server's tests
 

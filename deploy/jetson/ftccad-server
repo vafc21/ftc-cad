@@ -1,6 +1,8 @@
 #!/bin/bash
-# The ftccad-server command on the Jetson: serve, doctor, add-laptop NAME, remove-laptop NAME, backup,
-# limit [PLAN] [PERCENT] (how much of each plan's limits FTC CAD may use).
+# The ftccad-server command on the Jetson: serve, doctor, backup, limit [PLAN] [PERCENT] (how much of
+# each plan's limits FTC CAD may use), and the owner's team commands: invite NAME [--role POSITION],
+# people [--changes], role NAME POSITION, ai NAME on|off, rename NAME NEW, remove-person NAME,
+# remove-laptop LAPTOP, owner NAME. (add-laptop moved to invite: laptops join with a code.)
 # It always runs as the ftccad user (through sudo when someone else types it), with the settings in
 # /etc/ftccad/ftccad.env. Laptops connect to this computer's Tailscale address unless that file sets one.
 set -euo pipefail

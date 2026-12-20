@@ -1,7 +1,7 @@
 """Serves the real app with the fake AI program, to try things by hand without using the plan:
 
     export FTCCAD_DATA_DIR=/tmp/ftccad
-    ftccad-server add-laptop test          # prints the key for the app
+    ftccad-server invite "Test" --role mentor   # prints a code: in the app, Join with a code
     python server/tests/serve_fake.py plate
 
 The settings are those of `ftccad-server serve`, but the address is 127.0.0.1 unless set.
