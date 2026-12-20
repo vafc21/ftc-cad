@@ -191,12 +191,17 @@ impl Settings {
         })
     }
 
-    /// The server has said yes: the pending key becomes this laptop's key for that address. Nothing
-    /// changes if a part can't be saved: the file is written first, and put back if the key can't be
-    /// stored. The pending key stays then, so that this can be tried again.
-    fn finish_join(&self, address: &str) -> Result<Loaded, String> {
+    /// The server has said yes to the join that `key_hash` is from: its pending key becomes this
+    /// laptop's key for that address. A yes for another join, such as an older one answered late,
+    /// changes nothing. Nothing changes either if a part can't be saved: the file is written first,
+    /// and put back if the key can't be stored. The pending key stays then, so that this can be
+    /// tried again.
+    fn finish_join(&self, address: &str, key_hash: &str) -> Result<Loaded, String> {
         let url = check_address(address).ok_or(BAD_ADDRESS)?;
-        let pending = self.pending().filter(|p| p.url == url).ok_or(NO_JOIN)?;
+        let pending = self
+            .pending_for(key_hash)
+            .filter(|p| p.url == url)
+            .ok_or(NO_JOIN)?;
         let mut saved = lock(&self.saved);
         let before = saved.clone();
         let after = Saved {
@@ -215,8 +220,10 @@ impl Settings {
         Ok(self.load())
     }
 
-    /// The server has refused the code: its key will never be used.
-    fn cancel_join(&self) -> Result<(), String> {
+    /// The server has refused the join that `key_hash` is from: its key will never be used. A
+    /// refusal for another join drops nothing.
+    fn cancel_join(&self, key_hash: &str) -> Result<(), String> {
+        self.pending_for(key_hash).ok_or(NO_JOIN)?;
         self.keys.delete(JOINING_KEY).map_err(String::from)
     }
 
@@ -232,6 +239,12 @@ impl Settings {
         serde_json::from_str::<Pending>(&text)
             .ok()
             .filter(|pending| is_new_key(&pending.key))
+    }
+
+    /// The pending join, if `key_hash` is from its key.
+    fn pending_for(&self, key_hash: &str) -> Option<Pending> {
+        self.pending()
+            .filter(|pending| hex(&Sha256::digest(pending.key.as_bytes())) == key_hash)
     }
 
     /// Without a key, the one that was saved before stays. The errors are for the user. Nothing
@@ -537,14 +550,19 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The code without spaces and dashes, in capitals, so that the same code typed another way gets
-/// the same key.
+/// The code as the server reads it (`people.normalize_code`): in capitals, without dashes, spaces,
+/// tabs and line breaks, O as 0, I and L as 1. So the same code typed another way gets the same key.
 fn code_hash(code: &str) -> String {
     let code: String = code
         .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect::<String>()
-        .to_uppercase();
+        .filter(|c| !matches!(c, '-' | ' ' | '\t' | '\r' | '\n'))
+        .flat_map(char::to_uppercase) // as Python's `upper`, so a dotless ı is I too
+        .map(|c| match c {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        })
+        .collect();
     hex(&Sha256::digest(code.as_bytes()))
 }
 
@@ -772,21 +790,22 @@ pub fn begin_join<R: Runtime>(
     settings.begin_join(&url, &code)
 }
 
-/// After the server's yes to the join.
+/// After the server's yes to the join that `key_hash` is from.
 #[tauri::command]
 pub fn finish_join<R: Runtime>(
     app: AppHandle<R>,
     settings: State<Settings>,
     address: String,
+    key_hash: String,
 ) -> Result<Loaded, String> {
-    settings.finish_join(&address)?;
+    settings.finish_join(&address, &key_hash)?;
     load_settings(app, settings)
 }
 
-/// After the server's definite no to the join's code.
+/// After the server's definite no to the join that `key_hash` is from.
 #[tauri::command]
-pub fn cancel_join(settings: State<Settings>) -> Result<(), String> {
-    settings.cancel_join()
+pub fn cancel_join(settings: State<Settings>, key_hash: String) -> Result<(), String> {
+    settings.cancel_join(&key_hash)
 }
 
 #[tauri::command]
@@ -1314,7 +1333,9 @@ mod tests {
         let settings = computer.start();
         let joining = settings.begin_join("100.101.102.103", CODE).unwrap();
         let key = pending_key(&computer.pending().unwrap());
-        let loaded = settings.finish_join("100.101.102.103").unwrap();
+        let loaded = settings
+            .finish_join("100.101.102.103", &joining.key_hash)
+            .unwrap();
         assert_eq!(loaded.url.as_deref(), Some(URL));
         assert_eq!(loaded.key.as_deref(), Some(key.as_str()));
         assert_eq!(sha256_hex(&key), joining.key_hash);
@@ -1324,13 +1345,13 @@ mod tests {
         assert_eq!(after_restart.url.as_deref(), Some(URL));
         assert_eq!(after_restart.key.as_deref(), Some(key.as_str()));
         // Nothing is pending any more, so nothing more can be finished.
-        let error = refused(computer.start().finish_join(URL));
-        assert!(!error.contains(&key), "{error}");
+        let error = refused(computer.start().finish_join(URL, &joining.key_hash));
+        assert_eq!(error, NO_JOIN);
         assert_eq!(computer.start().load().key.as_deref(), Some(key.as_str()));
         // A pending key for another address is not taken for this one.
         let settings = computer.start();
-        settings.begin_join("100.101.102.104", CODE).unwrap();
-        assert!(settings.finish_join(URL).is_err());
+        let elsewhere = settings.begin_join("100.101.102.104", CODE).unwrap();
+        assert!(settings.finish_join(URL, &elsewhere.key_hash).is_err());
         assert_eq!(settings.load().key.as_deref(), Some(key.as_str()));
         assert_eq!(settings.load().url.as_deref(), Some(URL));
     }
@@ -1339,10 +1360,10 @@ mod tests {
     fn a_refused_join_drops_the_pending_key() {
         let computer = Lasting::new();
         let settings = computer.start();
-        settings.begin_join(URL, CODE).unwrap();
-        settings.cancel_join().unwrap();
+        let joining = settings.begin_join(URL, CODE).unwrap();
+        settings.cancel_join(&joining.key_hash).unwrap();
         assert_eq!(computer.pending(), None);
-        assert!(settings.finish_join(URL).is_err());
+        assert!(settings.finish_join(URL, &joining.key_hash).is_err());
         assert_eq!(settings.load().key, None);
     }
 
@@ -1355,9 +1376,13 @@ mod tests {
         assert_eq!(forgetful.keys.get(JOINING_KEY).unwrap(), None);
         // Where the app is only worked on, the key may stay in memory.
         forgetful.forgetful_join_ok = true;
-        forgetful.begin_join(URL, CODE).unwrap();
+        let joining = forgetful.begin_join(URL, CODE).unwrap();
         assert_eq!(
-            forgetful.finish_join(URL).unwrap().url.as_deref(),
+            forgetful
+                .finish_join(URL, &joining.key_hash)
+                .unwrap()
+                .url
+                .as_deref(),
             Some(URL)
         );
     }
@@ -1369,7 +1394,10 @@ mod tests {
             let error = refused(computer.start().begin_join(address, CODE));
             assert_eq!(error, BAD_ADDRESS, "{address}");
             assert_eq!(computer.pending(), None, "{address}");
-            assert_eq!(refused(computer.start().finish_join(address)), BAD_ADDRESS);
+            assert_eq!(
+                refused(computer.start().finish_join(address, &"0".repeat(64))),
+                BAD_ADDRESS
+            );
         }
         assert_eq!(computer.start().load().url, None);
     }
@@ -1405,8 +1433,8 @@ mod tests {
         let computer = Lasting::new();
         let settings = computer.start();
         settings.save_name("Sam").unwrap();
-        settings.begin_join(URL, CODE).unwrap();
-        settings.finish_join(URL).unwrap();
+        let joining = settings.begin_join(URL, CODE).unwrap();
+        settings.finish_join(URL, &joining.key_hash).unwrap();
         let loaded = settings.forget_key().unwrap();
         assert_eq!(loaded.key, None);
         assert_eq!(loaded.url.as_deref(), Some(URL));
@@ -1424,10 +1452,10 @@ mod tests {
         let computer = Lasting::new();
         let settings = computer.start();
         settings.save_server("127.0.0.1", Some(KEY)).unwrap();
-        settings.begin_join(URL, CODE).unwrap();
+        let joining = settings.begin_join(URL, CODE).unwrap();
         let pending = computer.pending().unwrap();
         settings.keys.fail_from_now_on();
-        let error = refused(settings.finish_join(URL));
+        let error = refused(settings.finish_join(URL, &joining.key_hash));
         assert!(error.contains("key"), "{error}");
         assert!(!error.contains(&pending_key(&pending)), "{error}");
         assert_eq!(
@@ -1439,5 +1467,66 @@ mod tests {
         assert_eq!(after_restart.url.as_deref(), Some("http://127.0.0.1:8787"));
         // The pending key stays, so that the join can be finished later.
         assert_eq!(computer.pending(), Some(pending));
+    }
+
+    /// As the server reads a code: O is 0, I and L are 1. Otherwise a code typed again after a lost
+    /// answer could make a new key, and the one the server took would be gone.
+    #[test]
+    fn a_code_typed_as_the_server_reads_it_gets_the_same_key() {
+        let computer = Lasting::new();
+        let first = computer.start().begin_join(URL, "7K3M-Q9TX-2HB0").unwrap();
+        for typed in [
+            "7K3M-Q9TX-2HBO",
+            "7k3m q9tx 2hb0",
+            "7k3m-q9tx-2hbo",
+            "\t7K3MQ9TX2HB0\r\n",
+        ] {
+            let again = computer.start().begin_join(URL, typed).unwrap();
+            assert_eq!(again.key_hash, first.key_hash, "{typed:?}");
+        }
+        let ones = computer.start().begin_join(URL, "7K3M-Q9TX-21B1").unwrap();
+        assert_ne!(ones.key_hash, first.key_hash);
+        for typed in [
+            "7K3M-Q9TX-2IBL",
+            "7k3m-q9tx-2ibl",
+            "7K3M Q9TX 2LBI",
+            "7K3M-Q9TX-2ıBL",
+        ] {
+            let again = computer.start().begin_join(URL, typed).unwrap();
+            assert_eq!(again.key_hash, ones.key_hash, "{typed:?}");
+        }
+    }
+
+    /// A late answer for an older join never stores the newer join's key.
+    #[test]
+    fn a_yes_for_another_join_finishes_nothing() {
+        let computer = Lasting::new();
+        let settings = computer.start();
+        let older = settings.begin_join(URL, CODE).unwrap();
+        let newer = settings.begin_join(URL, "7K3M-Q9TX-2HBE").unwrap();
+        let pending = computer.pending().unwrap();
+        assert_eq!(refused(settings.finish_join(URL, &older.key_hash)), NO_JOIN);
+        assert_eq!(refused(settings.finish_join(URL, "")), NO_JOIN);
+        assert_eq!(settings.load().key, None);
+        assert_eq!(settings.load().url, None);
+        assert_eq!(computer.pending(), Some(pending));
+        let loaded = settings.finish_join(URL, &newer.key_hash).unwrap();
+        assert_eq!(loaded.url.as_deref(), Some(URL));
+    }
+
+    /// A late refusal for an older join never drops the newer join's key.
+    #[test]
+    fn a_no_for_another_join_drops_nothing() {
+        let computer = Lasting::new();
+        let settings = computer.start();
+        let older = settings.begin_join(URL, CODE).unwrap();
+        let newer = settings.begin_join(URL, "7K3M-Q9TX-2HBE").unwrap();
+        let pending = computer.pending().unwrap();
+        assert_eq!(refused(settings.cancel_join(&older.key_hash)), NO_JOIN);
+        assert_eq!(computer.pending(), Some(pending));
+        settings.cancel_join(&newer.key_hash).unwrap();
+        assert_eq!(computer.pending(), None);
+        // Nothing pending: nothing to drop.
+        assert_eq!(refused(settings.cancel_join(&newer.key_hash)), NO_JOIN);
     }
 }

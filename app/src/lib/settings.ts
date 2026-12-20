@@ -40,11 +40,18 @@ export const saveName = (name: string): Promise<Settings> => invoke("save_name",
 export const beginJoin = (address: string, code: string): Promise<{ url: string; keyHash: string }> =>
   invoke("begin_join", { address, code });
 
-/** After the server's yes: the join's key becomes this laptop's key. Rejects with a sentence for the user. */
-export const finishJoin = (address: string): Promise<Settings> => invoke("finish_join", { address });
+/**
+ * After the server's yes to the join that `keyHash` (from `beginJoin`) is from: its key becomes this
+ * laptop's key. A yes for another join changes nothing. Rejects with a sentence for the user.
+ */
+export const finishJoin = (address: string, keyHash: string): Promise<Settings> =>
+  invoke("finish_join", { address, keyHash });
 
-/** After the server's definite no to the code: its key will never be used, so it is dropped. */
-export const cancelJoin = (): Promise<void> => invoke("cancel_join");
+/**
+ * After the server's definite no to the join that `keyHash` is from: its key will never be used, so
+ * it is dropped. A no for another join drops nothing.
+ */
+export const cancelJoin = (keyHash: string): Promise<void> => invoke("cancel_join", { keyHash });
 
 /** Forgets this laptop's key. The name and the address stay. */
 export const forgetKey = (): Promise<Settings> => invoke("forget_key");
