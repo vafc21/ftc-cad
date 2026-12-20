@@ -203,10 +203,14 @@ test("each position may do what the table of 4.2 says, and a refusal says why", 
   expect(whyNot(null, "run_team")).toBeNull(); // not known yet: the server still checks
 });
 
-test("the AI off says so before the position", () => {
+test("the position is checked before the AI switch, as on the server", () => {
   expect(AI_OFF).toBe("The AI is off for you. A mentor can tell you why.");
-  for (const position of ["none", "builder", "lead", "mentor"] as const) {
+  for (const position of ["builder", "lead", "mentor"] as const) {
     expect(whyNot(me(position, false), "use_ai"), position).toBe(AI_OFF);
+  }
+  // Without a position the AI can't be used, whether its switch is on or off.
+  for (const ai of [false, true]) {
+    expect(whyNot(me("none", ai), "use_ai")).toBe("Builders and up can use the AI. Your position: No position yet.");
   }
   // The AI switch has nothing to do with the other rights.
   expect(whyNot(me("builder", false), "keep")).toBeNull();

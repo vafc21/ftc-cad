@@ -102,9 +102,9 @@ export const may = (position: Position, right: Right): boolean =>
  */
 export function whyNot(me: Me | null, right: Right): string | null {
   if (me === null) return null;
-  if (right === "use_ai" && !me.ai) return AI_OFF;
-  if (may(me.position, right)) return null;
-  return `${REFUSALS[right]} Your position: ${POSITION_WORDS[me.position]}.`;
+  // The position first, as the server's why_no_ai: without Builder the AI's switch does not matter.
+  if (!may(me.position, right)) return `${REFUSALS[right]} Your position: ${POSITION_WORDS[me.position]}.`;
+  return right === "use_ai" && !me.ai ? AI_OFF : null;
 }
 
 // ---- codes ----
