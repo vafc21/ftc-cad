@@ -125,7 +125,19 @@ export interface ErrorMessage {
   refusal?: Refusal | null;
 }
 
-export type ServerMessage = JobStateMessage | JobText | JobHelper | ToolCall | JobProposal | ErrorMessage;
+/** Who this laptop is for now: sent when the connection opens and whenever it changes. Not shown yet. */
+export interface MeMessage {
+  type: "me";
+  person_id: string;
+  name: string;
+  /** "none", "builder", "lead" or "mentor". */
+  position: string;
+  ai: boolean;
+  is_owner: boolean;
+  laptop_name: string;
+}
+
+export type ServerMessage = JobStateMessage | JobText | JobHelper | ToolCall | JobProposal | ErrorMessage | MeMessage;
 
 // ---- checks ----
 
@@ -195,6 +207,15 @@ const SERVER: Checks<ServerMessage> = {
     report,
   }),
   error: object<ErrorMessage>({ type: oneOf("error"), message: text, refusal: maybe(refusal) }),
+  me: object<MeMessage>({
+    type: oneOf("me"),
+    person_id: uuid,
+    name: text,
+    position: oneOf("none", "builder", "lead", "mentor"),
+    ai: flag,
+    is_owner: flag,
+    laptop_name: text,
+  }),
 };
 
 const engineError = object<EngineError>({

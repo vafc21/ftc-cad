@@ -30,6 +30,7 @@ View = Literal["iso", "front", "top", "right"]
 JobState = Literal["queued", "checking", "running", "waiting_laptop", "done", "failed", "stopped"]
 ToolName = Literal["run_design", "take_pictures"]
 Window = Literal["session", "day", "week", "month", "other"]   # of a plan's usage limit
+Position = Literal["none", "builder", "lead", "mentor"]   # low to high, as people.POSITIONS
 
 
 class _Model(BaseModel):
@@ -189,9 +190,21 @@ class ErrorMsg(_Model):
     refusal: Refusal | None = None
 
 
+class MeMsg(_Model):
+    """Who this laptop is for now: sent when the connection opens and again whenever it changes (a new
+    position, name, AI switch or owner mark), so the app's buttons follow without a restart."""
+    type: Literal["me"] = "me"
+    person_id: Uuid4
+    name: Text
+    position: Position
+    ai: bool
+    is_owner: bool
+    laptop_name: Text
+
+
 ClientMessage = Annotated[JobStart | JobStop | JobDismiss | ToolResult, Field(discriminator="type")]
 ServerMessage = Annotated[
-    JobStateMsg | JobText | JobHelper | ToolCall | JobProposal | ErrorMsg, Field(discriminator="type")
+    JobStateMsg | JobText | JobHelper | ToolCall | JobProposal | ErrorMsg | MeMsg, Field(discriminator="type")
 ]
 
 _client = TypeAdapter(ClientMessage)

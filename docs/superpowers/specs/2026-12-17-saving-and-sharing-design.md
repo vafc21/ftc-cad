@@ -110,7 +110,9 @@ Only one case is merged: since the common version, one side changed nothing but 
 
 Everything else stays a choice between two versions. Reason: in a test, a text merge without any conflict put a post completely inside a motor. [Tested]
 
-## 10. People and keys
+## 10. People and keys (replaced)
+
+Replaced by [people, positions and approving](2026-12-19-people-roles-and-approval-design.md), section 4 and 5.
 
 - History shows the laptop's name ("Sam's laptop"). There are no accounts. [Call]
 - **Each laptop key gets a switch: may use the AI or not.** It is off unless Vlad turns it on when adding the laptop. The AI runs on Vlad's own Claude and ChatGPT logins, and the main design found that other people's requests must not go through them. A laptop without it can do everything else, and the assistant panel says why it is off.

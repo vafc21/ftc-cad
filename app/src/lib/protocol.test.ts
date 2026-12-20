@@ -7,7 +7,7 @@ const files = readdirSync(FIXTURES).filter((file) => file.endsWith(".json"));
 const read = (file: string) => readFileSync(new URL(file, FIXTURES), "utf8");
 const fixture = (file: string) => JSON.parse(read(file));
 
-const FROM_SERVER = ["error", "job.helper", "job.proposal", "job.state", "job.text", "tool.call"];
+const FROM_SERVER = ["error", "job.helper", "job.proposal", "job.state", "job.text", "me", "tool.call"];
 
 test.for(files)("the fixture %s parses, for its own side only", (file) => {
   const text = read(file);

@@ -10,7 +10,7 @@ from ftccad_server.protocol import BadMessage, parse_client, parse_server
 
 FIXTURES = Path(__file__).resolve().parents[2] / "protocol" / "fixtures"
 CLIENT_TYPES = {"job.start", "job.stop", "job.dismiss", "tool.result"}
-SERVER_TYPES = {"job.state", "job.text", "tool.call", "job.proposal", "error", "job.helper"}
+SERVER_TYPES = {"job.state", "job.text", "tool.call", "job.proposal", "error", "job.helper", "me"}
 
 
 def fixture(name):
@@ -257,7 +257,7 @@ def test_a_normal_emoji_is_unchanged():
 
 
 # Fields that are not free text: ids, fixed words. Everything else must clean a lone surrogate.
-NOT_FREE_TEXT = {"type", "job_id", "call_id", "project_id", "tool", "state", "effort", "view"}
+NOT_FREE_TEXT = {"type", "job_id", "call_id", "project_id", "tool", "state", "effort", "view", "person_id", "position"}
 REFUSAL_WORDS = {"kind", "cli", "window"}   # fixed words of a refusal; an error's own `kind` is free text
 
 

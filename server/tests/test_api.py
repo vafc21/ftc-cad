@@ -25,7 +25,7 @@ from fake_cli import PLATE, fake_adapters
 from ftccad_server.app import create_app, serve
 from ftccad_server.config import ConfigError, Settings
 from ftccad_server.protocol import (
-    ErrorMsg, JobDismiss, JobProposal, JobStart, JobStateMsg, JobStop, JobText, Refusal, ToolCall, dump,
+    ErrorMsg, JobDismiss, JobProposal, JobStart, JobStateMsg, JobStop, JobText, MeMsg, Refusal, ToolCall, dump,
     parse_server,
 )
 from ftccad_server.store import Busy, Store
@@ -56,11 +56,13 @@ def listening() -> set:
 
 
 class App:
-    """What the app on one laptop does: a WebSocket that answers tool calls with `answer`."""
+    """What the app on one laptop does: a WebSocket that answers tool calls with `answer`. `me` messages
+    go in `me`, everything else in `got`."""
 
     def __init__(self, ws):
         self.ws = ws
         self.got = Messages()
+        self.me = Messages()
         self.answer = good
         self.reading = asyncio.create_task(self._read())
 
@@ -68,7 +70,7 @@ class App:
         with contextlib.suppress(ConnectionClosed):
             async for text in self.ws:
                 message = parse_server(text)
-                self.got.append(message)
+                (self.me if isinstance(message, MeMsg) else self.got).append(message)
                 if isinstance(message, ToolCall) and (result := self.answer(message)) is not None:
                     await self.send(result)
 
@@ -161,6 +163,13 @@ ROUTES = {
     ("GET", "/health"), ("GET", "/models"), ("GET", "/usage"), ("GET", "/projects"), ("POST", "/projects"),
     ("GET", "/projects/{project_id}"), ("POST", "/projects/{project_id}/versions"), ("WS", "/ws"),
     ("POST", "/join"),   # the only one without a key: test_join.py
+    # test_team_api.py
+    ("GET", "/me"), ("POST", "/me/code"), ("POST", "/me/code/cancel"), ("POST", "/me/laptops/{laptop_id}/remove"),
+    ("GET", "/team"), ("GET", "/team/changes"), ("POST", "/team/invites"),
+    ("POST", "/team/people/{person_id}/position"), ("POST", "/team/people/{person_id}/name"),
+    ("POST", "/team/people/{person_id}/ai"), ("POST", "/team/people/{person_id}/code"),
+    ("POST", "/team/people/{person_id}/cancel"), ("POST", "/team/people/{person_id}/remove"),
+    ("POST", "/team/laptops/{laptop_id}/remove"),
 }
 NOT_VALID_KEY = {"error": "This laptop's key is not valid."}
 
@@ -178,8 +187,9 @@ async def test_every_route_refuses_missing_or_wrong_key(server):
     other = {("GET", path) for path in ("/", "/nope", "/docs", "/redoc", "/openapi.json", "/join", "/join/")}
     async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{server.settings.public_port}") as client:
         for method, path in (routes | other) - {("WS", "/ws"), ("POST", "/join")}:
+            path = path.format(project_id=server.project, person_id="p", laptop_id="l")
             for headers in wrong:
-                answer = await client.request(method, path.format(project_id=server.project), headers=headers)
+                answer = await client.request(method, path, headers=headers)
                 assert answer.status_code == 401, (method, path, headers)
                 # The key of a removed laptop hears so; /join in another form never looks at the key.
                 removed = headers == wrong[5] and not path.startswith("/join")
@@ -757,7 +767,7 @@ async def test_a_busy_database_does_not_look_like_a_removed_laptop(server, monke
 
     async with server.ws() as desk:
         with monkeypatch.context() as patch:
-            patch.setattr(server.store, "has_laptop", busy)
+            patch.setattr(server.store, "caller", busy)   # what the connection reads after every message
             await twice.wait()
             await desk.send("{nope")
             assert await desk.error() == "That is not valid JSON."

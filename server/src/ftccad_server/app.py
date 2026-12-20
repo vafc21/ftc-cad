@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from . import people
 from .adapters import Adapter
 from .config import ConfigError, Settings, is_allowed_address
 from .hub import Hub
@@ -31,10 +32,10 @@ from .jobs import BROKEN, Jobs, Refused
 from .launch import Launcher
 from .models import load_models
 from .protocol import (
-    BadMessage, ErrorMsg, JobDismiss, JobStart, JobStop, ServerMessage, Text, ToolResult, dump, parse_client,
+    BadMessage, ErrorMsg, JobDismiss, JobStart, JobStop, MeMsg, ServerMessage, Text, ToolResult, dump, parse_client,
 )
 from .share import Share, shown
-from .store import REMOVED_LAPTOP, Busy, NotFound, Store, TeamRefused, VersionConflict
+from .store import NOBODY, REMOVED_LAPTOP, Busy, Caller, NewCode, NotFound, Store, TeamRefused, VersionConflict
 from .tools import MAX_SOURCE, ToolServer
 from .usage import Usage
 
@@ -54,6 +55,7 @@ NOT_VALID_KEY = "This laptop's key is not valid."
 REMOVED = REMOVED_LAPTOP   # "This laptop was removed from the team. Ask a mentor for a new code."
 TOO_MUCH = "That is too much data for one request."
 NOT_VALID = "The request is not valid."
+AI_ON = "Only Vlad can switch the AI on, on the Jetson."   # the store's sentence: the app never switches it on
 
 PLAIN = {404: "There is nothing at this address.", 405: "This address can't do that."}
 
@@ -172,6 +174,24 @@ class NewVersion(_Body):
     job_id: Text | None = None
 
 
+class Invite(_Body):
+    """A new person: only a name and a position. The AI starts off and nobody becomes the owner."""
+    name: Text
+    position: Annotated[Text, Field(max_length=40)]
+
+
+class NewPosition(_Body):
+    position: Annotated[Text, Field(max_length=40)]
+
+
+class NewName(_Body):
+    name: Text
+
+
+class AiSwitch(_Body):
+    on: bool   # only false is ever done: the AI is switched on on the Jetson
+
+
 class JoinBody(_Body):
     """check: whose code it is. Otherwise a join: the laptop's name and its key's SHA-256. Nothing in it
     can ask for a position or the AI; other fields are dropped."""
@@ -221,6 +241,14 @@ def _add_error_answers(app: FastAPI) -> None:
         where = ".".join(str(part) for part in first["loc"][1:])   # [0] is "body" or "query"
         return _error(400, f"The request is not valid: {where}." if where else "The request is not valid.")
 
+    @app.exception_handler(TeamRefused)
+    async def team_refused(request: Request, refused: TeamRefused) -> JSONResponse:
+        if refused.problem in ("rights", "owner", "mentor"):
+            return _error(403, str(refused))
+        if refused.problem == "not_found":
+            return _error(404, str(refused))
+        return _error(400, str(refused), problem=refused.problem)
+
     @app.exception_handler(NotFound)
     async def not_found(request: Request, error: NotFound) -> JSONResponse:
         return _error(404, str(error))
@@ -239,6 +267,12 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
         version = store.get_version(project_id, n)
         project = next(p for p in store.list_projects() if p["id"] == project_id)
         return {**project, "version": {name: version[name] for name in ("n", "source", "created_at")}}
+
+    def need(right: people.Right, request: Request) -> None:
+        """The caller as the gate read them for this request, from the database: never from the body."""
+        position = request.state.caller.position
+        if not people.may(position, right):
+            raise _Refused(people.refusal(position, right))
 
     @app.get("/health")
     async def health():
@@ -273,7 +307,8 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
         return store.list_projects()
 
     @app.post("/projects")
-    async def new_project(body: NewProject):
+    async def new_project(body: NewProject, request: Request):
+        need("make_robot" if body.kind == "robot" else "make_project", request)
         try:
             return project_with(store.create_project(body.name, body.kind))
         except ValueError as error:   # a blank name
@@ -285,6 +320,7 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
 
     @app.post("/projects/{project_id}/versions")
     async def keep_version(project_id: str, body: NewVersion, request: Request):
+        need("keep", request)
         laptop_id = request.state.laptop_id
         if len(body.source) > MAX_SOURCE:
             raise HTTPException(400, f"The design is too long. Use at most {MAX_SOURCE:,} characters.")
@@ -302,6 +338,101 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
             hub.forget(laptop_id, body.job_id)
         return {"n": n}
 
+    # ---- me: this laptop and its person ----
+
+    @app.get("/me")
+    async def me(request: Request):
+        caller: Caller = request.state.caller
+        mine = next((p for p in store.team(_clock()) if p["id"] == caller.person_id), None)
+        if mine is None:   # removed since the gate read the key
+            return _error(401, REMOVED)
+        code = mine["code"]   # this person's waiting laptop code, whoever made it
+        return {"person_id": caller.person_id, "name": caller.name, "position": caller.position, "ai": caller.ai,
+                "is_owner": caller.is_owner, "laptop_id": caller.laptop_id, "laptop_name": caller.laptop_name,
+                "laptops": mine["laptops"], "code_until": code["expires_at"] if code else None}
+
+    @app.post("/me/code")
+    async def my_code(request: Request):
+        caller: Caller = request.state.caller
+        return _new_code(store.new_laptop_code(caller.person_id, caller, _clock()))
+
+    @app.post("/me/code/cancel")
+    async def cancel_my_code(request: Request):
+        caller: Caller = request.state.caller
+        store.cancel_code(caller.person_id, caller, _clock())
+        return {}
+
+    @app.post("/me/laptops/{laptop_id}/remove")
+    async def remove_my_laptop(laptop_id: str, request: Request):
+        """Only a laptop of my own, this one too."""
+        caller: Caller = request.state.caller
+        laptop = store.caller(laptop_id)
+        if laptop is None or laptop.person_id != caller.person_id:
+            return _error(404, NOBODY)
+        store.remove_laptop_by_id(laptop_id, caller)
+        return {}
+
+    # ---- the team ----
+
+    @app.get("/team")
+    async def team(request: Request):
+        """Mentors see laptops, AI switches and invites; everyone else names and positions."""
+        caller: Caller = request.state.caller
+        everyone = store.team(_clock())
+        if people.may(caller.position, "run_team"):
+            return {"is_mentor": True, "people": everyone}
+        return {"is_mentor": False, "people": [{key: p[key] for key in ("id", "name", "position", "is_owner")}
+                                               for p in everyone]}
+
+    @app.get("/team/changes")
+    async def team_changes(request: Request):
+        need("run_team", request)
+        return store.changes()
+
+    @app.post("/team/invites")
+    async def invite(body: Invite, request: Request):
+        return _new_code(store.invite(body.name, body.position, request.state.caller, _clock()))
+
+    @app.post("/team/people/{person_id}/position")
+    async def set_position(person_id: str, body: NewPosition, request: Request):
+        store.set_position(person_id, body.position, request.state.caller)
+        return {}
+
+    @app.post("/team/people/{person_id}/name")
+    async def rename(person_id: str, body: NewName, request: Request):
+        store.rename(person_id, body.name, request.state.caller)
+        return {}
+
+    @app.post("/team/people/{person_id}/ai")
+    async def switch_ai(person_id: str, body: AiSwitch, request: Request):
+        """Off only. Switching it on is the Jetson's (the store refuses it for any laptop as well)."""
+        need("run_team", request)
+        if body.on:
+            return _error(403, AI_ON)
+        store.set_ai(person_id, False, request.state.caller)
+        return {}
+
+    @app.post("/team/people/{person_id}/code")
+    async def new_code(person_id: str, request: Request):
+        return _new_code(store.new_laptop_code(person_id, request.state.caller, _clock()))
+
+    @app.post("/team/people/{person_id}/cancel")
+    async def cancel_code(person_id: str, request: Request):
+        store.cancel_code(person_id, request.state.caller, _clock())
+        return {}
+
+    @app.post("/team/people/{person_id}/remove")
+    async def remove_person(person_id: str, request: Request):
+        store.remove_person(person_id, request.state.caller)
+        return {}
+
+    @app.post("/team/laptops/{laptop_id}/remove")
+    async def remove_laptop(laptop_id: str, request: Request):
+        store.remove_laptop_by_id(laptop_id, request.state.caller)
+        return {}
+
+    # ---- the connection ----
+
     @app.websocket("/ws")
     async def ws(websocket: WebSocket):
         laptop_id = websocket.state.laptop_id
@@ -312,12 +443,15 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
         await websocket.accept()
         connection = await hub.connect(laptop_id, send, websocket.close)
         try:
-            await listen(websocket, laptop_id)
+            told = _me(websocket.state.caller)
+            await hub.send(laptop_id, told)   # the hub keeps only jobs' messages: never this one
+            await listen(websocket, laptop_id, told)
         finally:
             await hub.disconnect(connection)
 
-    async def listen(websocket: WebSocket, laptop_id: str) -> None:
-        """Obeys the laptop's messages until it disconnects or is removed."""
+    async def listen(websocket: WebSocket, laptop_id: str, told: MeMsg) -> None:
+        """Obeys the laptop's messages until it disconnects or is removed. After every message, and at
+        least every KEY_CHECK_S, it reads the laptop's person again and sends `me` when that changed."""
         while True:
             try:
                 async with asyncio.timeout(KEY_CHECK_S):
@@ -326,10 +460,14 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
                 event = None
             if event is not None and event["type"] == "websocket.disconnect":
                 return
-            if _was_removed(store, laptop_id):
+            read, caller = _caller_now(store, laptop_id)
+            if read and caller is None:
                 jobs.stop_laptop(laptop_id)
                 await websocket.close(1008)
                 return
+            if caller is not None and _me(caller) != told:
+                told = _me(caller)
+                await hub.send(laptop_id, told)
             if event is not None:
                 error = await obey(laptop_id, event.get("text"))
                 if error is not None:
@@ -362,6 +500,23 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
         return None
 
 
+class _Refused(HTTPException):
+    """A right this caller's position lacks: 403 with people.refusal's sentence."""
+
+    def __init__(self, sentence: str):
+        super().__init__(403, sentence)
+
+
+def _new_code(made: NewCode) -> dict:
+    """The code just made, shown this once. Never its hash, never another code."""
+    return {"code": made.code, "name": made.name, "position": made.position, "expires_at": made.expires_at}
+
+
+def _me(caller: Caller) -> MeMsg:
+    return MeMsg(person_id=caller.person_id, name=caller.name, position=caller.position, ai=caller.ai,
+                 is_owner=caller.is_owner, laptop_name=caller.laptop_name)
+
+
 def _with_shares(rows: list[dict], plans: dict[str, dict]) -> list[dict]:
     """GET /usage: each plan's share, and FTC CAD's count of each limit in whole percent (0 without one)."""
     for row in rows:
@@ -371,6 +526,19 @@ def _with_shares(rows: list[dict], plans: dict[str, dict]) -> list[dict]:
         for limit in row["limits"]:
             limit["ftccad_used"] = shown(counts.get((limit["window"], limit["model"]), 0))
     return rows
+
+
+def _caller_now(store: Store, laptop_id: str) -> tuple[bool, Caller | None]:
+    """(read, caller): read is False when the database could not be read; that says nothing about the
+    laptop, and the next check may work. A caller of None: the laptop or its person was removed."""
+    try:
+        caller = store.caller(laptop_id)
+    except sqlite3.Error as error:
+        log.warning("laptop %s could not be checked: %s", laptop_id, type(error).__name__)
+        return False, None
+    if caller is None:
+        log.info("laptop %s was removed", laptop_id)
+    return True, caller
 
 
 def _was_removed(store: Store, laptop_id: str) -> bool:
