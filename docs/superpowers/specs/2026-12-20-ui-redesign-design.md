@@ -66,6 +66,18 @@ dense, calm, dark-first, with clear panels and structure. Vlad's references:
 - A greyed-out control stays focusable and says why (`aria-disabled` plus `aria-describedby`), as today.
 - Dialogs keep the focus inside them, and Escape closes them as today.
 
+## Decided during the work
+
+- **Send names the real reason.** When Send is greyed out, its description is the reason that blocks it
+  ("Keep or undo the change first.", "Pick a model.", the connection's or the position's sentence), even while the
+  message box is empty. Before, an empty box made it say only "Describe a part or a change". The visible hint under
+  the box still appears only once there is a message. Asked for by the design review (GPT-6.2 Sol); Claude's call.
+- **The dialog backdrop blur stays.** It made the software-drawn test browser slow, so the Chrome tests now put the
+  page together on the processor (`--disable-gpu-compositing`). If dialogs feel slow on a weak Windows laptop, the
+  blur is the first thing to drop.
+- **Not built:** a view cube, picking a part in 3D, and a version timeline (Astra's `REDESIGN-NEEDS.md`). They are
+  new features, not part of the look; the timeline belongs to the planned version tree.
+
 ## How the work is checked
 
 - **Screenshots:** the clickable demo (`.superpowers/sdd/2026-12-16-ftc-cad-stage-1/ux-demo/`) runs the real screens
