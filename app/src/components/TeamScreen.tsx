@@ -3,7 +3,7 @@ import { type Member, type NewCode, OWNER_ON_JETSON, POSITION_WORDS, dayTime, me
 import type { Workspace, WorkspaceState } from "../state/workspace";
 import { InviteDialog, firstName, onlyOwnerSwitchesOn } from "./InviteDialog";
 import { shownAddress } from "./JoinDialog";
-import { ChangePosition, Laptops, RemovePerson, Rename, WhatChanged, isOwn } from "./TeamDialogs";
+import { AiOff, ChangePosition, Laptops, RemovePerson, Rename, WhatChanged, isOwn } from "./TeamDialogs";
 import { useMinutes } from "./useMinutes";
 
 /** What the Team screen asks of the workspace. Each change gives the server's sentence, or `null`. */
@@ -26,12 +26,12 @@ const onlyThemselves = (name: string) => `Only ${name} or the Jetson can make a 
 
 /** A step over the Team screen. Those about a person keep its id, so that they follow the list. */
 type Open =
-  | { kind: "position" | "laptops" | "remove" | "rename"; id: string }
+  | { kind: "position" | "laptops" | "remove" | "rename" | "ai"; id: string }
   | { kind: "changes" | "invite" }
   | { kind: "code"; code: NewCode; title: string };
 
 /** The strip's own presses. */
-type Press = "ai" | "cancel" | "code";
+type Press = "cancel" | "code";
 
 /** Where a person stands, at the end of their row: when seen, or their invite. */
 function standing(member: Member, now: number): string {
@@ -196,6 +196,16 @@ export function TeamScreen({ state, actions, onClose }: Props) {
         onClose={() => end("team-remove")}
       />
     );
+  } else if (open?.kind === "ai") {
+    step = (
+      <AiOff
+        person={person(open.id)}
+        owner={owner}
+        onSwitchOff={() => asked(actions.aiOff(open.id))}
+        onDone={(message) => end("team-ai", message)}
+        onClose={() => end("team-ai-off")}
+      />
+    );
   } else if (open?.kind === "rename") {
     step = (
       <Rename
@@ -291,12 +301,7 @@ export function TeamScreen({ state, actions, onClose }: Props) {
           now={now}
           pressed={pressed}
           onOpen={(kind) => setOpen({ kind, id: picked.id })}
-          onAiOff={() =>
-            void press("ai", () => actions.aiOff(picked.id), () => {
-              focusTo.current = "team-ai";
-              say(`The AI is off for ${picked.name}.`);
-            })
-          }
+          onAiOff={() => setOpen({ kind: "ai", id: picked.id })}
           onCancelInvite={() =>
             void press("cancel", () => actions.cancelCode(picked.id), () => say(`The invite for ${picked.name} is cancelled.`))
           }
@@ -391,7 +396,7 @@ function Strip({
         <p id="team-ai" tabIndex={-1}>
           AI: on
         </p>
-        {button("team-ai-off", pressed === "ai" ? "Switching off…" : "Switch off", onAiOff, null, pressed === "ai")}
+        {button("team-ai-off", "Switch off", onAiOff)}
       </>
     );
   } else {

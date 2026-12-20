@@ -304,6 +304,60 @@ export function RemovePerson({
   );
 }
 
+/**
+ * Asks before switching someone's AI off, with the focus on Cancel: only the owner switches it on
+ * again, on the Jetson.
+ */
+export function AiOff({
+  person,
+  owner,
+  onSwitchOff,
+  onDone,
+  onClose,
+}: {
+  person: Member;
+  /** The owner's name, or `null` if not known. */
+  owner: string | null;
+  /** The server's sentence, or `null`. */
+  onSwitchOff: () => Promise<string | null>;
+  onDone: (said: string) => void;
+  onClose: () => void;
+}) {
+  const id = useId();
+  const cancel = useRef<HTMLButtonElement>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [isBusy, once] = useOnce();
+
+  async function switchOff() {
+    const answer = await once(onSwitchOff);
+    if (answer === undefined) return;
+    if (answer !== null) return setProblem(answer);
+    onDone(`The AI is off for ${person.name}.`);
+  }
+
+  return (
+    <Step
+      title={`Switch the AI off for ${person.name}?`}
+      focus={cancel}
+      onClose={onClose}
+      problem={problem}
+      describedBy={`${id}-again`}
+      buttons={
+        <>
+          <button type="button" ref={cancel} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void switchOff()}>
+            {isBusy ? "Switching off…" : "Switch off"}
+          </button>
+        </>
+      }
+    >
+      <p id={`${id}-again`}>Only {owner || "the owner"} can switch it on again, on the Jetson.</p>
+    </Step>
+  );
+}
+
 /** A mentor renames anyone but the owner and themselves. */
 export function Rename({
   person,

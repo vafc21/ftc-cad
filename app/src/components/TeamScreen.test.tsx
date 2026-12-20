@@ -310,17 +310,47 @@ test("the AI is text: Switch off for others, 'Only Vlad can switch it on.', and 
 
   await picked("Jo Diaz");
   await expect.element(strip.getByText("AI: on", { exact: true })).toBeVisible();
+  const switchOff = strip.getByRole("button", { name: "Switch off" });
+  // Only the owner can switch it on again, so it asks first, with the focus on Cancel.
+  await switchOff.click();
+  const asked = page.getByRole("dialog", { name: "Switch the AI off for Jo Diaz?" });
+  await expect.element(asked).toBeVisible();
+  await expect.element(asked).toHaveAccessibleDescription("Only Vlad can switch it on again, on the Jetson.");
+  await expect.element(asked.getByRole("button", { name: "Cancel" })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(asked).not.toBeInTheDocument();
+  await expect.element(switchOff).toHaveFocus();
+  await switchOff.click();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(asked).not.toBeInTheDocument();
+  await expect.element(screen).toBeVisible();
+  expect(actions.aiOff).not.toHaveBeenCalled();
+
   const answer = later<string | null>();
   actions.aiOff.mockReturnValueOnce(answer.promise);
-  const switchOff = strip.getByRole("button", { name: /Switch off|Switching off…/ });
   await switchOff.click();
-  await expect.element(switchOff).toHaveTextContent("Switching off…");
-  await expect.element(switchOff).toHaveAttribute("aria-disabled", "true");
-  await switchOff.click({ force: true });
+  const sure = asked.getByRole("button", { name: /^Switch off$|Switching off…/ });
+  await sure.click();
+  await expect.element(sure).toHaveTextContent("Switching off…");
+  await expect.element(sure).toHaveAttribute("aria-disabled", "true");
+  await sure.click({ force: true });
   expect(actions.aiOff).toHaveBeenCalledExactlyOnceWith(JO);
   answer.answer(null);
+  await expect.element(asked).not.toBeInTheDocument();
   await expect.element(screen.getByRole("status")).toHaveTextContent("The AI is off for Jo Diaz.");
   expect(page.getByRole("button", { name: /Switch on/ }).query()).toBeNull();
+});
+
+test("a refused AI switch says why in the question, and names 'the owner' when not known", async () => {
+  const team = [{ ...vlad, isOwner: false }, rivera, jo];
+  await opened({ url: URL, hasKey: true, me: meOf(rivera), team: { isMentor: true, people: team } });
+  await picked("Jo Diaz");
+  await strip.getByRole("button", { name: "Switch off" }).click();
+  const asked = page.getByRole("dialog", { name: "Switch the AI off for Jo Diaz?" });
+  await expect.element(asked).toHaveAccessibleDescription("Only the owner can switch it on again, on the Jetson.");
+  actions.aiOff.mockResolvedValueOnce("Only mentors can change the team. Your position: Builder.");
+  await asked.getByRole("button", { name: "Switch off" }).click();
+  await expect.element(asked.getByRole("alert")).toHaveTextContent("Only mentors can change the team. Your position: Builder.");
 });
 
 test("only the owner switches the AI on, named from the team list, or 'the owner' when not known", async () => {
