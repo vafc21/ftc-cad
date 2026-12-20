@@ -49,6 +49,9 @@ const HOUR12 = new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedO
 
 export const AI_OFF = "The AI is off for you. A mentor can tell you why.";
 
+/** The server's own sentence for what only the Jetson changes: the owner, their position, AI and laptops. */
+export const OWNER_ON_JETSON = "The owner is changed on the Jetson.";
+
 /** One laptop of a person. `seenAt` is UTC, `null` if it never talked to the server. */
 export interface Laptop {
   id: string;

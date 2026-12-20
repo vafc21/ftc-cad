@@ -1,5 +1,5 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
-import { type NewCode, POSITION_WORDS, dayTime, normalizeCode, seenText, showCode, spokenCode } from "../lib/team";
+import { type NewCode, OWNER_ON_JETSON, POSITION_WORDS, dayTime, normalizeCode, seenText, showCode, spokenCode } from "../lib/team";
 import type { UpdateCheck } from "../lib/updates";
 import { REMOVED_HERE, type WorkspaceState } from "../state/workspace";
 import { shownAddress } from "./JoinDialog";
@@ -37,6 +37,11 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
   // A laptop whose key the server refuses was removed from the team: it joins again with a code.
   const isRemoved = state.connection === "bad_key";
   const hasKey = state.hasKey && !isRemoved;
+  // The server refuses to remove the owner's laptops from the app: only the Jetson does that.
+  const isOwner = me?.isOwner === true;
+  /** Greyed out for the owner, still focusable, with the reason read out. */
+  const ownersOnly = (reasonId: string) =>
+    isOwner ? { "aria-disabled": true, "aria-describedby": reasonId } : {};
   const dialog = useRef<HTMLDialogElement>(null);
   const [step, setStep] = useState<Step>("main");
   const [code, setCode] = useState<NewCode | null>(null);
@@ -146,7 +151,9 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
                   type="button"
                   id={`settings-remove-${id}`}
                   aria-label={`Remove ${name}`}
+                  {...ownersOnly("settings-owner")}
                   onClick={() => {
+                    if (isOwner) return;
                     setOther({ id, name });
                     go("removeOther", "settings-cancel"); // it can't be undone
                   }}
@@ -157,6 +164,11 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
             </li>
           ))}
         </ul>
+        {isOwner && (
+          <p className="quiet" id="settings-owner">
+            {OWNER_ON_JETSON}
+          </p>
+        )}
         {said}
       </>
     );
@@ -235,10 +247,20 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
               <button type="button" id="settings-laptops" onClick={() => go("laptops", "settings-step")}>
                 My laptops
               </button>
-              <button type="button" id="settings-remove" onClick={() => go("remove", "settings-step")}>
+              <button
+                type="button"
+                id="settings-remove"
+                {...ownersOnly("settings-owner")}
+                onClick={() => !isOwner && go("remove", "settings-step")}
+              >
                 Remove this laptop from the team
               </button>
             </div>
+            {isOwner && (
+              <p className="quiet" id="settings-owner">
+                {OWNER_ON_JETSON}
+              </p>
+            )}
             {said}
           </>
         ) : (

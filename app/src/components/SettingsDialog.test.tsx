@@ -193,6 +193,31 @@ test("Remove this laptop asks first", async () => {
   await expect.element(page.getByRole("button", { name: "Join with a code" })).toHaveFocus();
 });
 
+test("the owner's laptops are greyed out here, with the reason: the owner is changed on the Jetson", async () => {
+  const owner: Props["state"] = { ...joinedState, me: { ...me, name: "Vlad", position: "mentor", isOwner: true } };
+  await render(<SettingsDialog state={owner} {...callbacks} />);
+  const removeThis = page.getByRole("button", { name: "Remove this laptop from the team" });
+  await expect.element(removeThis).toHaveAttribute("aria-disabled", "true");
+  await expect.element(removeThis).toHaveAccessibleDescription("The owner is changed on the Jetson.");
+  await expect.element(page.getByText("The owner is changed on the Jetson.")).toBeVisible();
+  removeThis.element().focus(); // still focusable, so the reason is heard
+  await expect.element(removeThis).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await removeThis.click({ force: true });
+  expect(page.getByText(/Remove this laptop from the team\?/).query()).toBeNull();
+  // Adding a laptop stays: only removing is the Jetson's.
+  await expect.element(page.getByRole("button", { name: "Add another laptop of mine" })).not.toHaveAttribute("aria-disabled", "true");
+
+  await page.getByRole("button", { name: "My laptops" }).click();
+  const removeOther = page.getByRole("button", { name: "Remove Sam's desktop" });
+  await expect.element(removeOther).toHaveAttribute("aria-disabled", "true");
+  await expect.element(removeOther).toHaveAccessibleDescription("The owner is changed on the Jetson.");
+  await removeOther.click({ force: true });
+  expect(page.getByText(/It will need a new code/).query()).toBeNull();
+  expect(removeMyLaptop).not.toHaveBeenCalled();
+  expect(removeThisLaptop).not.toHaveBeenCalled();
+});
+
 const checkButton = page.getByRole("button", { name: "Check for updates" });
 const status = page.getByRole("dialog").getByRole("status");
 

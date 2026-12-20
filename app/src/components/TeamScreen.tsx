@@ -1,5 +1,5 @@
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type Member, type NewCode, POSITION_WORDS, dayTime, memberRow, seenText } from "../lib/team";
+import { type Member, type NewCode, OWNER_ON_JETSON, POSITION_WORDS, dayTime, memberRow, seenText } from "../lib/team";
 import type { Workspace, WorkspaceState } from "../state/workspace";
 import { InviteDialog, firstName, onlyOwnerSwitchesOn } from "./InviteDialog";
 import { shownAddress } from "./JoinDialog";
@@ -21,7 +21,6 @@ interface Props {
 
 /** The server's own sentences, for what it would refuse. */
 const NEEDS_A_MENTOR = "The team needs at least one mentor.";
-const OWNER_ON_JETSON = "The owner is changed on the Jetson.";
 const OWN_NAME = "Ask a mentor or the Jetson to change your name.";
 const onlyThemselves = (name: string) => `Only ${name} or the Jetson can make a code for another laptop of ${name}.`;
 
