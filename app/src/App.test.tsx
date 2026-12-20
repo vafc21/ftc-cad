@@ -9,7 +9,7 @@ import plate from "./lib/plate.py?raw";
 import type { Settings } from "./lib/settings";
 import { AUTO_CHECK_MS, type UpdateCheck } from "./lib/updates";
 import { DRAW_CALLS, answer, countCalls, frames, plateGlb } from "./testing";
-import { ARM, CLAW, FakeServer, JOB, JOB_2, REPORT, json, proposalFor, savedSettings } from "./testingServer";
+import { ARM, CLAW, FakeLaptop, FakeServer, JOB, JOB_2, REPORT, json, proposalFor, savedSettings } from "./testingServer";
 
 let server: FakeServer;
 let settings: Settings;
@@ -34,7 +34,8 @@ beforeEach(async () => {
     { id: CLAW, name: "Claw", versions: ["claw 1"] },
     { id: ARM, name: "Arm", versions: ["arm 1"] },
   ];
-  settings = savedSettings(server);
+  settings = { ...savedSettings(server), name: "Vlad" }; // asked for at the first start
+  const laptop = new FakeLaptop(server, { get: () => settings, set: (next) => (settings = next) });
   choices = [];
   titles = [];
   const glb = await plateGlb();
@@ -49,14 +50,13 @@ beforeEach(async () => {
   server.install((command, args) => {
     if (command === "load_settings") return settings;
     if (command === "save_choices") return void choices.push(args.choices);
-    if (command === "save_server") return (settings = { ...settings, url: args.address, key: args.key });
     if (command === "run_design") return runDesign(args);
     if (command === "plugin:dialog|save") return save(args);
     if (command === "export_step") return exportStep(args);
     if (command === "plugin:window|set_title") return void titles.push(args.value);
     if (command === "check_for_updates") return checkUpdates();
     if (command === "open_release_page") return openReleasePage(args);
-    throw new Error(`unexpected command ${command}`);
+    return laptop.answer(command, args); // joining, and the name; it throws at any other command
   });
   mockWindows("main");
 });
@@ -376,19 +376,86 @@ test("a new project opens with the start design", async () => {
   await expect.element(size("start design")).toBeVisible();
 });
 
-test("the settings connect the app, and the key is nowhere to be found afterwards", async () => {
-  settings = { ...settings, url: null, key: null };
+const welcome = page.getByRole("dialog", { name: "Welcome to FTC CAD" });
+const joinDialog = page.getByRole("dialog", { name: "Join your team" });
+const CODE = "KD7FQX3MPW9T";
+
+test("at the first start the name comes first, then joining with a code, and the key is nowhere afterwards", async () => {
+  settings = { ...settings, url: null, key: null, name: null };
+  server.codes[CODE] = { name: "Sam Lee", position: "builder" };
   await render(<App />);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect.element(welcome).toBeVisible();
+  await expect.element(page.getByRole("textbox", { name: "What's your name?" })).toHaveFocus();
+  await userEvent.keyboard("Sam{Enter}");
+  await expect.element(joinDialog).toBeVisible();
+  expect(settings.name).toBe("Sam");
+  await expect.element(page.getByText("Laptop name: Sam's laptop")).toBeVisible();
   await page.getByRole("textbox", { name: "Server address" }).fill(server.address);
-  await page.getByLabelText("This laptop's key").fill(server.key);
-  await page.getByRole("button", { name: "Save" }).click();
-  await expect.element(size("claw 1")).toBeVisible();
-  expect(page.getByRole("dialog", { name: "Settings" }).query()).toBeNull();
-  expect(document.documentElement.outerHTML).not.toContain(server.key);
-  expect(JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.cookie])).not.toContain(server.key);
+  await page.getByRole("textbox", { name: "Code" }).fill("kd7f qx3m pw9t");
+  await page.getByRole("button", { name: "Check the code" }).click();
+  await expect.element(page.getByText("Sam Lee · Builder")).toBeVisible();
+  await expect.element(page.getByText('You typed "Sam" at the start. The team will call you Sam Lee.')).toBeVisible();
+  await page.getByRole("button", { name: "Join", exact: true }).click();
+
+  // Join says who joined and opens the project list.
+  await expect.element(page.getByRole("status").filter({ hasText: "You joined as Sam Lee, Builder, on Sam's laptop." })).toBeVisible();
+  expect(joinDialog.query()).toBeNull();
+  await expect.element(menu).toBeVisible();
+  await expect.element(menu.getByRole("button", { name: "Claw" })).toBeVisible();
+  await expect.element(page.getByText("Server: on")).toBeVisible();
+  expect(settings.key).toMatch(/^[0-9a-f]{64}$/);
+  expect(document.documentElement.outerHTML).not.toContain(settings.key);
+  expect(JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.cookie])).not.toContain(settings.key);
+  expect(document.documentElement.outerHTML).not.toContain(CODE);
+
+  await userEvent.keyboard("{Escape}");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await expect.element(page.getByLabelText("This laptop's key")).toHaveValue("");
+  await expect.element(page.getByText("Joined as Sam Lee · Builder, on Sam's laptop")).toBeVisible();
+  expect(document.querySelector("dialog[open] input")).toBeNull(); // no key field, and the name is the team's now
+});
+
+test("a laptop with a key from before has the Jetson's name filled in, and needs no code", async () => {
+  settings = { ...settings, name: null };
+  await render(<App />);
+  await expect.element(welcome).toBeVisible();
+  const field = page.getByRole("textbox", { name: "What's your name?" });
+  await expect.element(field).toHaveValue("Vlad");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await expect.element(welcome).not.toBeInTheDocument();
+  expect(settings.name).toBe("Vlad");
+  expect(joinDialog.query()).toBeNull();
+  await expect.element(size("claw 1")).toBeVisible();
+});
+
+test("Not now leaves the laptop working alone, and the panel offers the code again", async () => {
+  settings = { ...settings, url: null, key: null, name: null };
+  await render(<App />);
+  await page.getByRole("textbox", { name: "What's your name?" }).fill("Sam");
+  await page.getByRole("button", { name: "Continue" }).click();
+  await page.getByRole("button", { name: "Not now" }).click();
+  await expect.element(joinDialog).not.toBeInTheDocument();
+  await expect.element(size("the plate")).toBeVisible();
+  await expect.element(page.getByText("Server: not set up")).toBeVisible();
+  await expect.element(page.getByText("The assistant runs on your team's server. Join with a code to use it.")).toBeVisible();
+  expect(welcome.query()).toBeNull(); // the name is not asked again
+  await page.getByRole("complementary").getByRole("button", { name: "Join with a code" }).click();
+  await expect.element(joinDialog).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect.element(page.getByRole("textbox", { name: "Your name" })).toHaveValue("Sam");
+  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Join with a code" }).click();
+  await expect.element(joinDialog).toBeVisible();
+  expect(page.getByRole("dialog", { name: "Settings" }).query()).toBeNull();
+});
+
+test("Remove this laptop asks first, and then the laptop works alone with its name", async () => {
+  await opened();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("button", { name: "Remove this laptop from the team" }).click();
+  await page.getByRole("button", { name: "Remove this laptop", exact: true }).click();
+  await expect.element(page.getByRole("button", { name: "Join with a code" }).first()).toBeVisible();
+  expect(settings).toMatchObject({ key: null, url: server.address, name: "Vlad" });
+  await expect.element(page.getByText("Server: not set up")).toBeVisible();
 });
 
 test("the assistant's text does not redraw the 3D view", async () => {
@@ -469,7 +536,7 @@ test.for(["light", "dark"] as const)("all texts can be read in the %s theme", as
   check(18);
   await userEvent.keyboard("{Escape}");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await expect.element(page.getByText(/keep the saved one/)).toBeVisible();
+  await expect.element(page.getByText("Joined as Vlad · Mentor, on Vlad's laptop")).toBeVisible();
   checkUpdates.mockResolvedValue({ kind: "newer", version: "0.1.1" });
   await page.getByRole("button", { name: "Check for updates" }).click();
   await expect.element(page.getByRole("dialog").getByText(/is available/)).toBeVisible();

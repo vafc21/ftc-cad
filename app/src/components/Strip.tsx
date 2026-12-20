@@ -15,7 +15,6 @@ interface Props {
   session: SessionState;
   connection: WorkspaceState["connection"];
   nextTry: WorkspaceState["nextTry"];
-  isKeyUnchecked: boolean;
   workspace: Workspace;
   /** How far the 3D view is with the change. */
   seen: View["step"];
@@ -58,7 +57,7 @@ const SEEN = {
 };
 
 export function Strip(props: Props) {
-  const { session, connection, nextTry, isKeyUnchecked, workspace, seen, onDecided, onToMessage, failure, refused, planOf } =
+  const { session, connection, nextTry, workspace, seen, onDecided, onToMessage, failure, refused, planOf } =
     props;
   const { canSend } = props;
   const { isSending, job, proposal, newer, draft, canRetry, refusal } = session;
@@ -83,7 +82,6 @@ export function Strip(props: Props) {
           connection={trouble}
           nextTry={nextTry}
           isRunning={isRunning}
-          isKeyUnchecked={isKeyUnchecked}
           onTryNow={() => workspace.tryNow()}
         />
       )}

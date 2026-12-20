@@ -149,6 +149,14 @@ input:disabled {
   background: var(--accent);
 }
 
+/* Greyed out, but it keeps the focus: a press while it works does nothing. */
+button[aria-disabled="true"],
+.primary[aria-disabled="true"] {
+  border-color: var(--rule);
+  color: var(--quiet);
+  background: transparent;
+}
+
 .app {
   display: grid;
   grid-template:
@@ -219,7 +227,7 @@ input:disabled {
 }
 
 .menu,
-.settings {
+.dialog {
   padding: 12px;
   border: 1px solid var(--control-border);
   border-radius: 6px;
@@ -281,30 +289,150 @@ input:disabled {
   color: var(--failed);
 }
 
-.settings {
-  width: 360px;
+/* The dialogs are 440 px wide. What can grow in the middle scrolls; the buttons stay at the bottom. */
+.dialog {
+  width: 440px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
   margin: auto;
 }
 
-.settings::backdrop {
+.dialog[open],
+.dialog > form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dialog > form {
+  flex: 1 1 auto;
+}
+
+.dialog::backdrop {
   background: rgb(0 0 0 / 35%);
 }
 
-.settings h2 {
+.dialog h2 {
+  flex: none;
   margin-bottom: 12px;
   font-size: 15px;
 }
 
-.settings .quiet {
+.dialog h3 {
+  margin-bottom: 8px;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+/* Room for the focus ring, which a scrolling box would cut. */
+.dialog .scroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 0 4px 4px;
+  margin: 0 -4px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.dialog .scroll > p,
+.dialog .who p {
+  margin-bottom: 8px;
+}
+
+.dialog .scroll > p.help {
   margin: 4px 0 12px;
 }
 
-.settings .problem {
+.dialog .problem {
   margin: 4px 0 0;
 }
 
-.settings .problem + .quiet {
+.dialog .problem + .help {
   margin-top: 2px;
+}
+
+.dialog .scroll > .problem:last-child,
+.dialog .question {
+  margin: 8px 0 0;
+}
+
+.dialog .buttons {
+  flex: none;
+}
+
+.dialog .who .person {
+  padding-left: 16px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.dialog .first-line {
+  margin-top: 12px;
+}
+
+.laptop-name {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dialog .actions {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+
+.dialog .name .line {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+}
+
+.dialog .name label {
+  flex: 1;
+}
+
+.dialog .name .quiet:empty {
+  display: none;
+}
+
+.dialog .name {
+  margin-bottom: 12px;
+}
+
+.dialog .name .quiet {
+  margin-top: 4px;
+}
+
+.laptops {
+  padding: 0;
+  margin: 0 0 8px;
+  list-style: none;
+}
+
+.laptops li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+/* 0 and O, 1 and I look different in it. */
+.code-shown,
+.code-field {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+.code-shown {
+  margin: 4px 0 12px;
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.04em;
 }
 
 input[aria-invalid="true"] {
@@ -319,13 +447,13 @@ input[aria-invalid="true"] {
   margin-top: 12px;
 }
 
-.settings .updates {
+.dialog .updates {
   padding-top: 12px;
   margin-top: 12px;
   border-top: 1px solid var(--rule);
 }
 
-.settings .updates p:not(:empty) {
+.dialog .updates p:not(:empty) {
   margin-top: 8px;
 }
 

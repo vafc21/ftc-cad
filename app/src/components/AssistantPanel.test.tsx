@@ -18,7 +18,7 @@ import { AssistantPanel } from "./AssistantPanel";
 let server: FakeServer;
 let settings: Settings;
 let workspace: Workspace;
-const openSettings = vi.fn();
+const openJoin = vi.fn();
 
 beforeEach(async () => {
   await page.viewport(1366, 768);
@@ -26,7 +26,7 @@ beforeEach(async () => {
   server.projects = [{ id: CLAW, name: "Claw", versions: ["claw 1"] }];
   settings = savedSettings(server);
   server.install((command) => (command === "load_settings" ? settings : null));
-  openSettings.mockReset();
+  openJoin.mockReset();
 });
 
 afterEach(() => {
@@ -45,7 +45,7 @@ function Panel() {
   const state = useSyncExternalStore(workspace.subscribe, workspace.getState);
   return (
     <div className="app">
-      <AssistantPanel state={state} workspace={workspace} view={seen(state)} onOpenSettings={openSettings} />
+      <AssistantPanel state={state} workspace={workspace} view={seen(state)} onJoin={openJoin} />
     </div>
   );
 }
@@ -528,23 +528,31 @@ test("earlier messages and answers stay while the app runs", async () => {
   expect(chat.indexOf("answer one")).toBeLessThan(chat.indexOf("second"));
 });
 
-test("without a server it says what to do", async () => {
+test("without a key it points to joining with a code, not to a server that can't be reached", async () => {
   settings = { ...settings, url: null, key: null };
-  await start();
-  await expect.element(page.getByText(/address and this laptop's key/)).toBeVisible();
-  await page.getByRole("button", { name: "Open settings" }).click();
-  expect(openSettings).toHaveBeenCalledOnce();
+  const first = await start();
+  await expect.element(page.getByText("The assistant runs on your team's server. Join with a code to use it.")).toBeVisible();
+  expect(page.getByText(/can't be reached|Can't reach/).query()).toBeNull();
+  await page.getByRole("button", { name: "Join with a code" }).click();
+  expect(openJoin).toHaveBeenCalledOnce();
   expect(message.query()).toBeNull();
+
+  // Also with the address of a server, as after leaving the team.
+  workspace.stop();
+  await first.unmount();
+  settings = { ...settings, url: server.address, key: null };
+  await start();
+  await expect.element(page.getByText("The assistant runs on your team's server. Join with a code to use it.")).toBeVisible();
 });
 
 test("a saved key that can't be used is told", async () => {
-  settings = { ...settings, key: null, keyProblem: "The saved key can't be used. Enter the key again in the settings." };
+  settings = { ...settings, key: null, keyProblem: "The saved key can't be used. Join with a code again." };
   await start();
-  await expect.element(page.getByText("The saved key can't be used. Enter the key again in the settings.")).toBeVisible();
-  await expect.element(page.getByRole("button", { name: "Open settings" })).toBeVisible();
+  await expect.element(page.getByText("The saved key can't be used. Join with a code again.")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Join with a code" })).toBeVisible();
 });
 
-test("a server that can't be reached, and a key that it doesn't know, are told in words", async () => {
+test("a server that can't be reached, and a laptop that was removed, are told in words", async () => {
   await opened();
   await message.fill("hello");
   server.isUp = false;
@@ -560,27 +568,15 @@ test("a server that can't be reached, and a key that it doesn't know, are told i
   await page.getByRole("button", { name: "Try now" }).click();
   await vi.waitFor(() => expect(server.attempts).toBeGreaterThan(attempts));
   server.isUp = true;
-  server.key = "another-key";
+  server.isRemoved = true;
   await page.getByRole("button", { name: "Try now" }).click();
-  await expect.element(page.getByText(/doesn't know this laptop's key/)).toBeVisible();
+  await expect
+    .element(page.getByRole("status").filter({ hasText: "This laptop was removed from the team. Ask a mentor for a new code." }))
+    .toBeVisible();
+  expect(page.getByText(/doesn't know this laptop's key/).query()).toBeNull();
   expect(top.query()).toBeNull();
-  await page.getByRole("button", { name: "Open settings" }).click();
-  expect(openSettings).toHaveBeenCalledOnce();
-});
-
-test("a key that was saved while the server could not be asked is told as not checked yet", async () => {
-  await opened();
-  server.isUp = false;
-  server.install((command, args) =>
-    command === "save_server" ? (settings = { ...settings, key: args.key }) : command === "load_settings" ? settings : null,
-  );
-  expect(await workspace.saveServer(server.address, "a-new-key")).toBeNull();
-  const unchecked = page.getByText("The key isn't checked yet.");
-  await expect.element(unchecked).toBeVisible();
-  server.key = "a-new-key";
-  server.isUp = true;
-  await page.getByRole("button", { name: "Try now" }).click();
-  await expect.element(unchecked).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Join with a code" }).click();
+  expect(openJoin).toHaveBeenCalledOnce();
 });
 
 test("the seconds until the next try count down", async () => {

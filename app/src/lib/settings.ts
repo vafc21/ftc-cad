@@ -25,10 +25,6 @@ export const loadSettings = (): Promise<Settings> => invoke("load_settings");
 /** Returns the address in full. Rejects with a sentence for the user. */
 export const checkServer = (address: string): Promise<string> => invoke("check_server", { address });
 
-/** Without a key, the saved one stays. Rejects with a sentence for the user. */
-export const saveServer = (address: string, key: string): Promise<Settings> =>
-  invoke("save_server", { address, key: key || null });
-
 /** Rejects with a sentence for the user. */
 export const saveName = (name: string): Promise<Settings> => invoke("save_name", { name });
 

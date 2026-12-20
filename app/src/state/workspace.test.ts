@@ -51,10 +51,6 @@ beforeEach(() => {
   server.install((command, args) => {
     if (command === "load_settings") return { ...settings };
     if (command === "save_choices") return void saved.push(args.choices);
-    if (command === "save_server") {
-      settings = { ...settings, url: args.address, key: args.key ?? settings.key };
-      return { ...settings };
-    }
     return laptop.answer(command, args);
   });
   runDesign.mockReset().mockImplementation(async (_, source) => ({ report, glb: source }));
@@ -75,6 +71,13 @@ async function started() {
   await seconds(0);
 }
 const session = () => openSession(workspace.getState())!;
+/** Joins `address` with a new code, which gives this laptop a new key. */
+let codes = 0;
+async function joinAgain(address = server.address) {
+  const code = `ABCD${String(++codes).padStart(8, "0")}`;
+  server.codes[code] = { name: "Vlad", position: "mentor" };
+  return workspace.join(address, code);
+}
 
 const state = (value: JobState, { job = JOB, project = CLAW, reason }: { job?: string; project?: string; reason?: string } = {}) =>
   ({ type: "job.state", job_id: job, project_id: project, state: value, reason }) satisfies ServerMessage;
@@ -198,7 +201,7 @@ test("the last project of one server does not open on another", async () => {
   server.answerLater = () => Promise.resolve();
   server.address = OTHER;
   server.projects = [];
-  await workspace.saveServer(OTHER, "");
+  await joinAgain(OTHER);
   await seconds(0);
   answer();
   await seconds(0);
@@ -1028,7 +1031,7 @@ test("Undo does not take an answer that never came for a no", async () => {
   const undoing = workspace.undo(); // asks first whether it was kept
   await seconds(0);
   server.answerLater = () => Promise.resolve();
-  await workspace.saveServer(server.address, ""); // a new connection
+  workspace.start(); // a new connection
   answer();
   await undoing;
   await seconds(1);
@@ -1235,18 +1238,18 @@ test("another address asks first if something would leave the screen, and then s
   workspace.type("my long message");
   await workspace.open(ARM);
   server.send(state("running", { job: JOB_2, project: ARM }));
+  expect(await workspace.leavesScreen(server.address)).toBeNull(); // the same server keeps it all
   server.address = OTHER;
   server.projects = [];
 
-  const { question } = (await workspace.saveServer(OTHER, "other-key"))!;
-  expect(question).toBe(
+  expect(await workspace.leavesScreen(OTHER)).toBe(
     "This is another server. This leaves the screen: the open change in Claw, the typed message in Claw, the running job in Arm.",
   );
+  expect(await workspace.leavesScreen("example.com")).toBeNull(); // the join tells what is wrong
   expect(workspace.getState().sessions[CLAW]).toMatchObject({ draft: "my long message", proposal: {} });
   expect(settings.url).not.toBe(OTHER);
 
-  server.key = "other-key";
-  expect(await workspace.saveServer(OTHER, "other-key", true)).toBeNull();
+  expect(await joinAgain(OTHER)).toBeNull();
   expect(workspace.getState().sessions).toEqual({});
   await seconds(0);
   expect(server.openSockets).toBe(1);
@@ -1256,7 +1259,8 @@ test("another address asks first if something would leave the screen, and then s
 test("another address needs no question if nothing is lost", async () => {
   await started();
   server.address = OTHER;
-  expect(await workspace.saveServer(OTHER, "")).toBeNull();
+  expect(await workspace.leavesScreen(OTHER)).toBeNull();
+  expect(await joinAgain(OTHER)).toBeNull();
   await seconds(0);
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
 });
@@ -1265,22 +1269,13 @@ test("a new key keeps the open change and the typed message, and Keep does not n
   await proposed();
   workspace.type("my long message");
   server.close(1008); // the laptop was removed
-  server.key = "new-key";
-  expect(await workspace.saveServer(server.address, "new-key")).toBeNull();
+  expect(await joinAgain()).toBeNull();
   await seconds(60); // the server has nothing for the new key
   expect(session()).toMatchObject({ draft: "my long message", proposal: { source: "claw new" } });
   await workspace.keep();
   // The server refuses a job of another key with 400.
   expect(JSON.parse(server.lastRequest!.body)).toEqual({ base_version: 1, source: "claw new" });
   expect(session()).toMatchObject({ version: 2, source: "claw new", draft: "my long message" });
-});
-
-test("the same key entered again changes nothing", async () => {
-  await proposed();
-  await workspace.saveServer(server.address, server.key);
-  await seconds(0);
-  await workspace.keep();
-  expect(JSON.parse(server.lastRequest!.body)).toMatchObject({ job_id: JOB });
 });
 
 test("a job of the old key is not followed any more, and says so", async () => {
@@ -1291,8 +1286,7 @@ test("a job of the old key is not followed any more, and says so", async () => {
   await workspace.open(ARM);
   workspace.type("for the arm");
   workspace.send();
-  server.key = "new-key";
-  await workspace.saveServer(server.address, "new-key");
+  await joinAgain();
   await seconds(1);
   expect(session()).toMatchObject({ draft: "for the arm", isSending: false, notice: expect.stringMatching(/again/) });
   await workspace.open(CLAW);
@@ -1300,25 +1294,15 @@ test("a job of the old key is not followed any more, and says so", async () => {
   expect(server.receivedOf("job.dismiss")).toEqual([]); // it means nothing to the server now
 });
 
-test("after saving the same settings, Stop can be pressed again", async () => {
-  await started();
-  server.send(state("running"));
-  workspace.stopJob();
-  await workspace.saveServer(server.address, "");
-  await seconds(1);
-  server.send(state("running"));
-  expect(session().job!.isStopping).toBe(false);
-  workspace.stopJob();
-  expect(server.receivedOf("job.stop")).toHaveLength(2);
-});
-
-test("a message on its way does not stay there if the settings are saved meanwhile", async () => {
+test("a message on its way does not stay there if the laptop joins meanwhile", async () => {
   await started();
   workspace.type("hello");
   workspace.send();
   server.isUp = false;
   server.drop();
-  await workspace.saveServer(server.address, "");
+  server.isUp = true;
+  await joinAgain();
+  server.isUp = false;
   await seconds(40);
   expect(session()).toMatchObject({ draft: "hello", isSending: false });
 });
@@ -1338,71 +1322,11 @@ test("once the user has turned the 3D view, that is remembered", async () => {
   expect(workspace.getState().knowsView).toBe(true);
 });
 
-test("a key that the server doesn't know is not saved, and the old one stays", async () => {
-  await started();
-  const before = { ...settings };
-  server.requests = [];
-  expect(await workspace.saveServer(server.address, "wrong-key")).toEqual({
-    problem: "The server doesn't know this key. Copy the one add-laptop showed.",
-    field: "key",
-  });
-  expect(server.requests).toEqual(["GET /models"]);
-  expect(server.lastRequest?.headers.authorization).toBe("Bearer wrong-key");
-  expect(settings).toEqual(before);
-  await seconds(30);
-  expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
-});
-
-test("a key is checked with the server before it is saved", async () => {
-  await started();
-  server.key = "new-key";
-  server.requests = [];
-  expect(await workspace.saveServer(server.address, "new-key")).toBeNull();
-  expect(server.requests[0]).toBe("GET /models");
-  expect(settings.key).toBe("new-key");
-  expect(workspace.getState().isKeyUnchecked).toBe(false);
-});
-
-test("a key that can't be checked is saved, and the panel can say so until it is", async () => {
-  for (const cut of ["server", "tailscale"] as const) {
-    workspace = new Workspace({ runDesign, takePictures });
-    await started();
-    if (cut === "server") server.isUp = false;
-    else server.hasTailscale = false;
-    server.key = "new-key";
-    expect(await workspace.saveServer(server.address, "new-key"), cut).toBeNull();
-    expect(settings.key).toBe("new-key");
-    await seconds(0);
-    expect(workspace.getState(), cut).toMatchObject({ isKeyUnchecked: true, connection: cut === "server" ? "off" : "no_tailscale" });
-    server.isUp = true;
-    server.hasTailscale = true;
-    await seconds(2);
-    expect(workspace.getState(), cut).toMatchObject({ isKeyUnchecked: false, connection: "on" });
-    workspace.stop();
-  }
-});
-
-test("a key that the server could not check, and then refuses, counts as checked", async () => {
-  await started();
-  server.isUp = false;
-  await workspace.saveServer(server.address, "wrong-key");
-  server.isUp = true;
-  await seconds(2);
-  expect(workspace.getState()).toMatchObject({ isKeyUnchecked: false, connection: "bad_key" });
-});
-
-test("a refused address is told in plain words and changes nothing", async () => {
-  await started();
-  expect(await workspace.saveServer("example.com", "")).toEqual({ problem: "Not that one.", field: "address" });
-  expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
-  expect(server.attempts).toBe(1);
-});
-
-test("a corrected key connects again after a bad one", async () => {
-  settings.key = "old-key";
+test("a removed laptop connects again after joining with a code", async () => {
+  server.isRemoved = true;
   await started();
   expect(workspace.getState().connection).toBe("bad_key");
-  expect(await workspace.saveServer(server.address, server.key)).toBeNull();
+  expect(await joinAgain()).toBeNull();
   await seconds(0);
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
 });
@@ -1416,13 +1340,13 @@ test("a late answer to the old key does not count against the new one", async ()
   await seconds(0);
   server.holdBack = Promise.resolve();
   const oldKey = server.key;
-  server.key = "new-key";
-  await workspace.saveServer(server.address, "new-key");
+  await joinAgain(); // the server forgets the old key
   await seconds(0);
   refuse();
   await seconds(0);
-  expect(server.lastRequest?.headers.authorization).toBe(`Bearer ${oldKey}`);
+  expect(server.requests).toContain(`GET /projects/${ARM}`);
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
+  expect(server.key).not.toBe(oldKey);
 });
 
 test("a project that was still opening does not open on another server", async () => {
@@ -1432,15 +1356,19 @@ test("a project that was still opening does not open on another server", async (
   void workspace.open(ARM);
   await seconds(0);
   settings.lastProject = null;
-  await workspace.saveServer("http://100.101.102.103:8787", "other-key");
+  server.holdBack = Promise.resolve();
+  server.address = OTHER;
+  const joining = joinAgain(OTHER);
+  await seconds(0);
+  expect(await joining).toBeNull();
   answer();
   await seconds(0);
   expect(workspace.getState().openId).toBeNull();
 });
 
-test("saving the same settings again keeps an open change", async () => {
+test("joining the same server again keeps an open change", async () => {
   await proposed();
-  expect(await workspace.saveServer(server.address, "")).toBeNull();
+  expect(await joinAgain()).toBeNull();
   await seconds(0);
   expect(workspace.getState().connection).toBe("on");
   expect(server.openSockets).toBe(1);

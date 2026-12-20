@@ -28,7 +28,6 @@ import {
   loadSettings,
   saveChoices,
   saveName,
-  saveServer,
 } from "../lib/settings";
 import { type Me, type Member, type NewCode, type Position, joinProblem, laptopNameFor, whyNot } from "../lib/team";
 import { type ToolDeps, handleToolCall } from "../lib/toolCalls";
@@ -44,8 +43,6 @@ export interface WorkspaceState {
   keepsKey: boolean;
   /** Why a saved key can't be used. */
   keyProblem: string | null;
-  /** The key was saved while the server could not be asked whether it knows it, and still could not. */
-  isKeyUnchecked: boolean;
   /** "none": there is no address or no key yet. "connecting": the first try is not over. */
   connection: "none" | "connecting" | Status;
   /** When the app tries to reach the server next, by this computer's clock. `null`: now, or never. */
@@ -84,20 +81,10 @@ export interface JoinProblem {
 /** Whose code it is, or why it can't be used. */
 export type CodeCheck = { name: string; position: Position } | JoinProblem;
 
-/** Why the settings were not saved: one of both. */
-export interface NotSaved {
-  problem?: string;
-  /** Where the problem is. */
-  field?: "address" | "key";
-  question?: string;
-}
-
-const UNKNOWN_KEY = "The server doesn't know this key. Copy the one add-laptop showed.";
-/** See NOT_SAVED in src-tauri/src/settings.rs: the only problem of saving that is not about the key. */
-const FILE_PROBLEM = "The settings could not be saved.";
-
 /** The server's own sentence for a laptop that was removed. Any key it refuses was. */
 export const REMOVED_HERE = "This laptop was removed from the team. Ask a mentor for a new code.";
+/** This laptop has no key: it has not joined, or it left the team. */
+export const NOT_JOINED = "The assistant runs on your team's server. Join with a code to use it.";
 const KEEP_AGAIN = "The server didn't answer. Your change is still here: press Keep again.";
 const MAYBE_KEPT = "The server may have kept this change already. Try again when it can be reached.";
 const MAYBE_MADE = `${UNREACHABLE} The project may have been made, so look at the list before you try again.`;
@@ -143,6 +130,7 @@ export function shareHint({ models, model, usage }: WorkspaceState, now = Date.n
 export function whyNotSend(state: WorkspaceState, now = Date.now()): string | null {
   const session = openSession(state);
   if (state.connection === "bad_key") return REMOVED_HERE;
+  if (!state.hasKey) return NOT_JOINED;
   if (state.connection === "no_tailscale") return NO_TAILSCALE;
   if (state.connection !== "on") return UNREACHABLE;
   if (!session || session.version === null) return "Open a project first.";
@@ -162,7 +150,6 @@ export class Workspace {
     hasKey: false,
     keepsKey: true,
     keyProblem: null,
-    isKeyUnchecked: false,
     connection: "none",
     nextTry: null,
     models: [],
@@ -237,54 +224,20 @@ export class Workspace {
 
   // ---- settings ----
 
-  /** Returns what is wrong, or what has to be confirmed first with `isSure`. */
-  async saveServer(address: string, key: string, isSure = false): Promise<NotSaved | null> {
-    const { url } = this.#state;
-    const oldKey = this.#key;
-    let settings: Settings;
-    let newUrl: string;
+  /**
+   * The question to ask before joining the server at `address`: another server than this one starts
+   * afresh, and what would leave the screen is named. `null`: nothing would, or the address is wrong,
+   * which the join itself tells.
+   */
+  async leavesScreen(address: string): Promise<string | null> {
+    let url: string;
     try {
-      newUrl = await checkServer(address);
-    } catch (error) {
-      return { problem: typeof error === "string" ? error : APP_PROBLEM, field: "address" };
+      url = await checkServer(address);
+    } catch {
+      return null;
     }
-    const lost = newUrl === url ? [] : this.#onScreen();
-    if (lost.length > 0 && !isSure) {
-      return { question: `This is another server. This leaves the screen: ${lost.join(", ")}.` };
-    }
-    const checked = await this.#knowsKey(newUrl, key.trim() || oldKey);
-    if (checked === false) return { problem: UNKNOWN_KEY, field: "key" };
-    try {
-      settings = await saveServer(address, key);
-    } catch (error) {
-      if (typeof error !== "string") return { problem: APP_PROBLEM };
-      return error.startsWith(FILE_PROBLEM) ? { problem: error } : { problem: error, field: "key" };
-    }
-    this.#set({ isKeyUnchecked: checked === null });
-    if (settings.url !== url) {
-      this.#opened++;
-      this.#set({ sessions: {}, openId: null, models: [], projects: [], usage: null });
-    } else {
-      this.#dispatch({ type: "disconnected" });
-      if (settings.key !== oldKey) {
-        this.#dispatch({ type: "unanswered", notice: SEND_AGAIN });
-        this.#dispatch({ type: "newKey" });
-      }
-    }
-    this.#use(settings);
-    return null;
-  }
-
-  /** Asks the server once. `null`: it can't be asked now. */
-  async #knowsKey(url: string, key: string | null): Promise<boolean | null> {
-    if (!key) return null;
-    try {
-      await new ServerClient({ url, key }).models();
-      return true;
-    } catch (error) {
-      const { status } = error as ServerError;
-      return status === 401 ? false : null;
-    }
+    const lost = url === this.#state.url ? [] : this.#onScreen();
+    return lost.length > 0 ? `This is another server. This leaves the screen: ${lost.join(", ")}.` : null;
   }
 
   /** What another server does not have. */
@@ -296,7 +249,7 @@ export class Workspace {
     ]);
   }
 
-  /** After a join or a forgotten key. As `saveServer`, an open change stays on the same server. */
+  /** After a join or a forgotten key. On the same server, an open change stays. */
   #switchTo(settings: Settings): void {
     if (settings.url !== this.#state.url) {
       this.#opened++;
@@ -343,12 +296,13 @@ export class Workspace {
    * Joins with a code: this laptop makes its key in Rust, the server ties its SHA-256 to the code's
    * person, and the key becomes this laptop's. A second press while a join is on its way does nothing.
    */
-  join(address: string, code: string): Promise<JoinProblem | null> {
-    this.#joining ??= this.#join(address, code).finally(() => (this.#joining = null));
+  join(address: string, code: string, laptopName?: string): Promise<JoinProblem | null> {
+    this.#joining ??= this.#join(address, code, laptopName?.trim()).finally(() => (this.#joining = null));
     return this.#joining;
   }
 
-  async #join(address: string, code: string): Promise<JoinProblem | null> {
+  /** `chosenName`: the laptop's name as the user changed it before joining. */
+  async #join(address: string, code: string, chosenName?: string): Promise<JoinProblem | null> {
     let url: string;
     try {
       url = await checkServer(address);
@@ -365,7 +319,8 @@ export class Workspace {
     const { me, name } = this.#state;
     const isSameServer = url === this.#state.url;
     const oldKey = isSameServer ? this.#key : null;
-    const laptopName = (isSameServer ? me?.laptopName : undefined) ?? (name === null ? "" : laptopNameFor(name));
+    const laptopName =
+      chosenName || ((isSameServer ? me?.laptopName : undefined) ?? (name === null ? "" : laptopNameFor(name)));
     try {
       await joinTeam(url, { code, laptop_name: laptopName, key_hash: keyHash, ...(oldKey === null ? {} : { old_key: oldKey }) });
     } catch (error) {
@@ -439,6 +394,13 @@ export class Workspace {
 
   removeLaptop(laptopId: string): Promise<string | null> {
     return this.#change((client) => client.removeLaptop(laptopId));
+  }
+
+  /** Another laptop of this laptop's own person. Their list of laptops is read again afterwards. */
+  async removeMyLaptop(laptopId: string): Promise<string | null> {
+    const problem = await this.#change((client) => client.removeMyLaptop(laptopId));
+    if (problem === null) await this.#refreshMe();
+    return problem;
   }
 
   /** After the server's yes, this laptop forgets its key. The name and the address stay. */
@@ -578,7 +540,6 @@ export class Workspace {
 
   #connectionIs(status: Status): void {
     this.#set({ connection: status, nextTry: this.#client?.nextTryAt ?? null });
-    if (status === "on" || status === "bad_key") this.#set({ isKeyUnchecked: false }); // the server has said
     clearTimeout(this.#timers.retry);
     clearTimeout(this.#timers.usage);
     if (status === "on") {

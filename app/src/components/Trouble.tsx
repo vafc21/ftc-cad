@@ -8,12 +8,11 @@ interface Props {
   nextTry: WorkspaceState["nextTry"];
   /** A job of the open project is not over. */
   isRunning: boolean;
-  isKeyUnchecked: boolean;
   onTryNow: () => void;
 }
 
 /** Why the server can't be reached, where the user looks: at the top of the block. */
-export function Trouble({ connection, nextTry, isRunning, isKeyUnchecked, onTryNow }: Props) {
+export function Trouble({ connection, nextTry, isRunning, onTryNow }: Props) {
   const isOff = connection === "off";
   return (
     <>
@@ -50,7 +49,6 @@ export function Trouble({ connection, nextTry, isRunning, isKeyUnchecked, onTryN
             : "The job goes on on the server and waits up to 30 min for this laptop."}
         </p>
       )}
-      {isKeyUnchecked && <p className="quiet">The key isn't checked yet.</p>}
     </>
   );
 }

@@ -9,7 +9,7 @@ import { ARM, CLAW, FakeServer, REPORT as report, json, savedSettings } from "..
 import { CONFLICT } from "./session";
 import { Workspace, openSession, whyNotSend } from "./workspace";
 
-const FAULTS = new Set((process.env.FAULTS ?? "drop,cut,down,restart,http,slow,slowread,other,settings,conflict").split(","));
+const FAULTS = new Set((process.env.FAULTS ?? "drop,cut,down,restart,http,slow,slowread,other,conflict").split(","));
 const WEIGHTS = ['send', 'send', 'send', 'send', 'step', 'step', 'step', 'step', 'step', 'step', 'step', 'step', 'keep', 'keep', 'latest', 'latest', 'latest', 'undo'];
 const RUNS = Number(process.env.RUNS ?? 150);
 const STEPS = Number(process.env.STEPS ?? 45);
@@ -37,11 +37,11 @@ async function run(seed: number): Promise<string[]> {
   vi.stubGlobal("window", globalThis);
   const server = new FakeServer();
   server.projects = [{ id: CLAW, name: "Claw", versions: ["c1"] }, { id: ARM, name: "Arm", versions: ["a1"] }];
-  let settings = savedSettings(server);
-  server.install((command, args) => {
+  const settings = savedSettings(server);
+  server.install((command) => {
     if (command === "load_settings") return { ...settings };
     if (command === "save_choices") return null;
-    return { ...(settings = { ...settings, url: args.address }) };
+    throw new Error(`unexpected command ${command}`);
   });
   const make = () => new Workspace({ runDesign: async () => ({ report, glb: new ArrayBuffer(0) }), takePictures: async () => [] });
   let workspace = make();
@@ -135,7 +135,6 @@ async function run(seed: number): Promise<string[]> {
   // Another laptop saves while a change waits here, and the app is closed and opened while one waits.
   if (FAULTS.has("conflict")) actions.otherWhileReady = () => { const s = session(); if (s?.proposal) versions0(s.project.id).push(`other ${++counter}`); };
   if (FAULTS.has("conflict")) actions.appRestart = async () => { if (!session()?.proposal) return; workspace.stop(); workspace = make(); workspace.start(); await settle(); };
-  if (FAULTS.has("settings")) actions.settings = () => void workspace.saveServer(server.address, "");
 
   const versions0 = (id: string) => server.projects.find((p) => p.id === id)!.versions;
   const afterKeep = () => { // the server forgets a job whose change was kept

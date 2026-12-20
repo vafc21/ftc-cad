@@ -2,7 +2,15 @@ import { type KeyboardEvent, useRef } from "react";
 import { flushSync } from "react-dom";
 import type { FailureText } from "../lib/failure";
 import { type Job, type SessionState, isFinal } from "../state/session";
-import { type Workspace, type WorkspaceState, openSession, shareHint, whyNotSend } from "../state/workspace";
+import {
+  NOT_JOINED,
+  REMOVED_HERE,
+  type Workspace,
+  type WorkspaceState,
+  openSession,
+  shareHint,
+  whyNotSend,
+} from "../state/workspace";
 import { failureOf } from "../lib/failure";
 import type { Refusal } from "../lib/protocol";
 import { planLabel, refusalText } from "../lib/usage";
@@ -19,13 +27,14 @@ interface Props {
   workspace: Workspace;
   /** What the 3D view shows. */
   view?: View | null;
-  onOpenSettings: () => void;
+  /** Opens the dialog for joining the team with a code. */
+  onJoin: () => void;
   /** Opens the list of projects. `isNew`: to make one. */
   onProjects?: (isNew: boolean) => void;
 }
 
 /** A chat, and one block below it that holds all the user acts on. */
-export function AssistantPanel({ state, workspace, view = null, onOpenSettings, onProjects }: Props) {
+export function AssistantPanel({ state, workspace, view = null, onJoin, onProjects }: Props) {
   const session = openSession(state);
   const failure = (job: Job) => failureOf(job, state.models, state.usage, Date.now());
   const refused = (refusal: Refusal) => refusalText(refusal, state.models, Date.now());
@@ -49,7 +58,7 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings, 
         />
       )}
       {connection !== "on" && !(session && isTrouble(connection)) && (
-        <Connection state={state} workspace={workspace} onOpenSettings={onOpenSettings} />
+        <Connection state={state} workspace={workspace} onJoin={onJoin} />
       )}
       {!session && !isOpening && (
         <>
@@ -85,7 +94,7 @@ export function AssistantPanel({ state, workspace, view = null, onOpenSettings, 
 const isTrouble = (connection: WorkspaceState["connection"]) => connection === "off" || connection === "no_tailscale";
 
 /** Why there is no assistant right now. With a project open, the block tells it. */
-function Connection({ state, workspace, onOpenSettings }: Pick<Props, "state" | "workspace" | "onOpenSettings">) {
+function Connection({ state, workspace, onJoin }: Pick<Props, "state" | "workspace" | "onJoin">) {
   const { connection, keyProblem, nextTry } = state;
   if (connection === "on") return null;
   if (connection === "off" || connection === "no_tailscale") {
@@ -95,25 +104,19 @@ function Connection({ state, workspace, onOpenSettings }: Pick<Props, "state" | 
           connection={connection}
           nextTry={nextTry}
           isRunning={false}
-          isKeyUnchecked={state.isKeyUnchecked}
           onTryNow={() => workspace.tryNow()}
         />
       </div>
     );
   }
-  const text = {
-    none:
-      keyProblem ??
-      "The assistant runs on your server. Enter the server's address and this laptop's key to use it.",
-    connecting: "Connecting to the server.",
-    bad_key: "The server doesn't know this laptop's key. Enter a new one in the settings.",
-  }[connection];
+  // Without a key there is no server to reach: the laptop joins with a code, also after it was removed.
+  const text = { none: keyProblem ?? NOT_JOINED, connecting: "Connecting to the server.", bad_key: REMOVED_HERE }[connection];
   return (
     <div className="connection" role="status">
       <p>{text}</p>
       {(connection === "none" || connection === "bad_key") && (
-        <button type="button" onClick={onOpenSettings}>
-          Open settings
+        <button type="button" onClick={onJoin}>
+          Join with a code
         </button>
       )}
     </div>
@@ -166,7 +169,6 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
         session={session}
         connection={state.connection}
         nextTry={state.nextTry}
-        isKeyUnchecked={state.isKeyUnchecked}
         workspace={workspace}
         seen={view?.id === session.project.id && view.source === proposal?.source ? view.step : "drawing"}
         onDecided={backToMessage}

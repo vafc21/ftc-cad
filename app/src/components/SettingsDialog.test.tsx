@@ -1,135 +1,180 @@
 import type { ComponentProps } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
-import { page, userEvent } from "vitest/browser";
+import { commands, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import "../App.css";
+import { spokenCode } from "../lib/team";
 import type { UpdateCheck } from "../lib/updates";
+import type { Me } from "../lib/team";
+import { JoinDialog } from "./JoinDialog";
 import { SettingsDialog } from "./SettingsDialog";
+import { WelcomeDialog } from "./WelcomeDialog";
 
-const save = vi.fn<ComponentProps<typeof SettingsDialog>["onSave"]>();
+type Props = ComponentProps<typeof SettingsDialog>;
+const saveName = vi.fn<Props["onSaveName"]>();
+const join = vi.fn();
+const myCode = vi.fn<Props["onMyCode"]>();
+const cancelMyCode = vi.fn<Props["onCancelMyCode"]>();
+const removeMyLaptop = vi.fn<Props["onRemoveMyLaptop"]>();
+const removeThisLaptop = vi.fn<Props["onRemoveThisLaptop"]>();
 const close = vi.fn();
 /** Stands in for the Rust command check_for_updates. */
 const checkUpdates = vi.fn<() => Promise<UpdateCheck>>();
 const download = vi.fn();
-const updates = { onCheckUpdates: checkUpdates, onDownload: download };
-const settings = { url: "http://100.101.102.103:8787", hasKey: true, keepsKey: true, connection: "on" as const };
+const callbacks = {
+  onSaveName: saveName,
+  onJoin: join,
+  onMyCode: myCode,
+  onCancelMyCode: cancelMyCode,
+  onRemoveMyLaptop: removeMyLaptop,
+  onRemoveThisLaptop: removeThisLaptop,
+  onClose: close,
+  onCheckUpdates: checkUpdates,
+  onDownload: download,
+};
+
+const LAPTOP = "7a2d3b5f-9c4e-4f6a-8b8c-2d3e4f5a6b7c";
+const DESKTOP = "8b3e4c6a-0d5f-4a7b-9c9d-3e4f5a6b7c8d";
+const now = Date.now();
+const me: Me = {
+  personId: "6f1c2a4e-8b3d-4e5f-9a7b-1c2d3e4f5a6b",
+  name: "Sam Lee",
+  position: "builder",
+  ai: false,
+  isOwner: false,
+  laptopId: LAPTOP,
+  laptopName: "Sam's laptop",
+  laptops: [
+    { id: LAPTOP, name: "Sam's laptop", seenAt: new Date(now).toISOString() },
+    { id: DESKTOP, name: "Sam's desktop", seenAt: null },
+  ],
+  codeUntil: null,
+};
+const joinedState: Props["state"] = { url: "http://100.104.22.23:8787", hasKey: true, name: "Sam", me };
+const settings = joinedState; // for the tests of updates
+const alone: Props["state"] = { url: null, hasKey: false, name: "Sam", me: null };
+/** Two days from now at 10:42, by this computer's clock. */
+const until = new Date(now + 2 * 86_400_000);
+until.setHours(10, 42, 0, 0);
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 beforeEach(() => {
-  save.mockReset().mockResolvedValue(null);
+  saveName.mockReset().mockResolvedValue(null);
+  join.mockReset();
+  myCode.mockReset().mockResolvedValue({ code: "KD7F-QX3M-PW9T", name: "Sam Lee", position: "builder", expiresAt: until.toISOString() });
+  cancelMyCode.mockReset().mockResolvedValue(null);
+  removeMyLaptop.mockReset().mockResolvedValue(null);
+  removeThisLaptop.mockReset().mockResolvedValue(null);
   close.mockReset();
   checkUpdates.mockReset().mockResolvedValue({ kind: "newest", version: "0.1.0" });
   download.mockReset();
 });
 
-const address = page.getByRole("textbox", { name: "Server address" });
-const key = page.getByLabelText("This laptop's key");
-const saveButton = page.getByRole("button", { name: "Save" });
+const dialog = page.getByRole("dialog", { name: "Settings" });
+const nameField = page.getByRole("textbox", { name: "Your name" });
 
-test("the first time it asks for the address and the key", async () => {
-  await render(
-    <SettingsDialog settings={{ url: null, hasKey: false, keepsKey: true, connection: "none" }} onSave={save} onClose={close} {...updates} />,
-  );
-  await expect.element(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
-  await expect.element(address).toHaveFocus();
-  expect(address.element().getAttribute("placeholder")).toBeNull(); // the help line says what goes there
-  await address.fill("100.101.102.103");
-  await expect.element(key).toHaveAttribute("type", "password");
-  await key.fill("a-key");
-  await expect.element(page.getByText(/add-laptop/)).toBeVisible();
-  await saveButton.click();
-  expect(save).toHaveBeenCalledExactlyOnceWith("100.101.102.103", "a-key", false);
-  await vi.waitFor(() => expect(close).toHaveBeenCalled());
-});
-
-test("a saved key is not shown, and stays if nothing is entered", async () => {
-  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
-  await expect.element(address).toHaveValue("http://100.101.102.103:8787");
-  await expect.element(key).toHaveValue("");
-  await expect.element(page.getByText(/keep the saved one/)).toBeVisible();
+test("Settings before joining has the name, which can be changed, and Join with a code", async () => {
+  await render(<SettingsDialog state={alone} {...callbacks} />);
+  await expect.element(dialog).toBeVisible();
+  expect(dialog.element().getBoundingClientRect().width).toBe(440);
+  await expect.element(nameField).toHaveValue("Sam");
+  await nameField.fill("Sam L");
   await userEvent.keyboard("{Enter}");
-  expect(save).toHaveBeenCalledExactlyOnceWith("http://100.101.102.103:8787", "", false);
+  expect(saveName).toHaveBeenCalledExactlyOnceWith("Sam L");
+  await expect.element(dialog.getByRole("status").first()).toHaveTextContent("Saved.");
+
+  saveName.mockResolvedValue("Type your name first.");
+  await nameField.fill("");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("Type your name first.");
+  await expect.element(nameField).toHaveAttribute("aria-invalid", "true");
+  await expect.element(nameField).toHaveFocus();
+
+  await page.getByRole("button", { name: "Join with a code" }).click();
+  expect(join).toHaveBeenCalledOnce();
+  expect(page.getByText(/add-laptop|key/).query()).toBeNull();
 });
 
-test("what is wrong is told under its field, and the dialog stays open", async () => {
-  save.mockResolvedValue({ problem: "That is not a key.", field: "key" });
-  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
-  await key.fill("two words");
-  await saveButton.click();
-  const problem = page.getByRole("alert");
-  await expect.element(problem).toHaveTextContent("That is not a key.");
-  await expect.element(saveButton).toBeEnabled();
-  expect(close).not.toHaveBeenCalled();
-  await expect.element(key).toHaveAttribute("aria-invalid", "true");
-  await expect.element(key).toHaveAccessibleDescription(/That is not a key\./);
-  await expect.element(address).not.toHaveAttribute("aria-invalid", "true");
-  const below = (field: Element) => problem.element().getBoundingClientRect().top - field.getBoundingClientRect().bottom;
-  expect(below(key.element())).toBeGreaterThanOrEqual(0);
-  expect(below(key.element())).toBeLessThan(30);
-  expect(getComputedStyle(key.element()).borderColor).not.toBe(getComputedStyle(address.element()).borderColor);
-
-  save.mockResolvedValue({ problem: "Enter the server's Tailscale IP.", field: "address" });
-  await address.fill("jetson");
-  await saveButton.click();
-  await expect.element(address).toHaveAttribute("aria-invalid", "true");
-  await expect.element(address).toHaveAccessibleDescription(/Tailscale IP/);
-  await expect.element(key).not.toHaveAttribute("aria-invalid", "true");
-});
-
-test("Save reads Checking… while the key is checked with the server", async () => {
-  let answer!: (value: null) => void;
-  save.mockReturnValue(new Promise((resolve) => (answer = resolve)));
-  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
-  await key.fill("a-new-key");
-  await saveButton.click();
-  const checking = page.getByRole("button", { name: "Checking…" });
-  await expect.element(checking).toBeDisabled();
-  answer(null);
-  await vi.waitFor(() => expect(close).toHaveBeenCalled());
-});
-
-test("after a wrong key, the hint says that the saved one no longer works", async () => {
-  await render(<SettingsDialog settings={{ ...settings, connection: "bad_key" }} onSave={save} onClose={close} {...updates} />);
-  await expect.element(page.getByText("The saved key no longer works. Enter a new one.")).toBeVisible();
-  expect(page.getByText(/keep the saved one/).query()).toBeNull();
-});
-
-test("what leaves the screen has to be confirmed", async () => {
-  save.mockResolvedValueOnce({ question: "This leaves the screen: the open change in Claw." });
-  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
-  await address.fill("100.64.0.9");
-  await saveButton.click();
-  await expect.element(page.getByRole("alert")).toHaveTextContent("the open change in Claw");
-  expect(close).not.toHaveBeenCalled();
-  await address.fill("100.64.0.10"); // another address is another question
-  await expect.element(saveButton).toBeVisible();
-  save.mockResolvedValueOnce({ question: "This leaves the screen: the open change in Claw." });
-  await saveButton.click();
-  await page.getByRole("button", { name: "Save anyway" }).click();
-  expect(save.mock.calls).toEqual([
-    ["100.64.0.9", "", false],
-    ["100.64.0.10", "", false],
-    ["100.64.0.10", "", true],
-  ]);
-  await vi.waitFor(() => expect(close).toHaveBeenCalled());
-});
-
-test("Cancel and Escape change nothing", async () => {
-  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
-  await page.getByRole("button", { name: "Cancel" }).click();
+test("Settings once joined says who and where, with its three buttons, and has no key field", async () => {
+  await render(<SettingsDialog state={joinedState} {...callbacks} />);
+  await expect.element(page.getByText("Joined as Sam Lee · Builder, on Sam's laptop")).toBeVisible();
+  for (const name of ["Add another laptop of mine", "My laptops", "Remove this laptop from the team", "Check for updates"]) {
+    await expect.element(page.getByRole("button", { name })).toBeVisible();
+  }
+  expect(nameField.query()).toBeNull(); // the team's name is the mentors' to change now
+  expect(page.getByRole("button", { name: "Join with a code" }).query()).toBeNull();
+  expect(document.querySelector("input[type=password]")).toBeNull();
+  expect(page.getByText(/add-laptop|laptop's key|Server address/).query()).toBeNull();
+  await page.getByRole("button", { name: "Close" }).click();
   await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
-  await render(<SettingsDialog key="again" settings={settings} onSave={save} onClose={close} {...updates} />);
-  await address.fill("other");
-  await userEvent.keyboard("{Escape}");
-  await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2));
-  expect(save).not.toHaveBeenCalled();
 });
 
-test("where the key is not kept, it says so", async () => {
-  const { rerender } = await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
-  const note = page.getByText(/forgets the key/);
-  expect(note.query()).toBeNull();
-  await rerender(<SettingsDialog settings={{ ...settings, keepsKey: false }} onSave={save} onClose={close} {...updates} />);
-  await expect.element(note).toBeVisible();
+test("Add another laptop of mine shows the code once, read one character at a time", async () => {
+  await render(<SettingsDialog state={joinedState} {...callbacks} />);
+  await page.getByRole("button", { name: "Add another laptop of mine" }).click();
+  expect(myCode).toHaveBeenCalledOnce();
+  await expect.element(page.getByText("Code for your next laptop")).toBeVisible();
+  const code = page.getByText("KD7F-QX3M-PW9T");
+  await expect.element(code).toBeVisible();
+  await expect.element(code).toHaveAttribute("aria-label", spokenCode("KD7FQX3MPW9T"));
+  const font = getComputedStyle(code.element());
+  expect(font.fontFamily).toBe('ui-monospace, "Cascadia Mono", Consolas, monospace');
+  expect(parseFloat(font.fontSize)).toBeGreaterThanOrEqual(20);
+  await expect.element(page.getByText("Server address 100.104.22.23")).toBeVisible();
+  await expect.element(page.getByText(`It works once, until ${DAYS[until.getDay()]} `, { exact: false })).toBeVisible();
+  expect(page.getByText(/It works once, until/).element().textContent).toMatch(/until \w+day (10:42|10:42 AM)\.$/);
+  await expect.element(page.getByText("This code won't be shown again.")).toBeVisible();
+
+  await page.getByRole("button", { name: "Done" }).click();
+  expect(code.query()).toBeNull(); // shown once
+  await expect.element(page.getByRole("button", { name: "Add another laptop of mine" })).toHaveFocus();
+
+  await page.getByRole("button", { name: "Add another laptop of mine" }).click();
+  await page.getByRole("button", { name: "Cancel this code" }).click();
+  expect(cancelMyCode).toHaveBeenCalledOnce();
+  await expect.element(page.getByRole("button", { name: "Add another laptop of mine" })).toBeVisible();
+
+  myCode.mockResolvedValue("Only the person themselves can make this code.");
+  await page.getByRole("button", { name: "Add another laptop of mine" }).click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("Only the person themselves can make this code.");
+});
+
+test("My laptops lists each with when it was seen, and Remove for the others", async () => {
+  await render(<SettingsDialog state={joinedState} {...callbacks} />);
+  await page.getByRole("button", { name: "My laptops" }).click();
+  const list = page.getByRole("list");
+  await expect.element(list.getByText(/Sam's laptop/)).toHaveTextContent("Sam's laptop (this laptop), seen now");
+  await expect.element(list.getByText(/Sam's desktop/)).toHaveTextContent("Sam's desktop, never seen");
+  expect(list.getByRole("button").all()).toHaveLength(1);
+  await list.getByRole("button", { name: "Remove Sam's desktop" }).click();
+  expect(removeMyLaptop).toHaveBeenCalledExactlyOnceWith(DESKTOP);
+
+  removeMyLaptop.mockResolvedValue("The server can't be reached.");
+  await list.getByRole("button", { name: "Remove Sam's desktop" }).click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("The server can't be reached.");
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect.element(page.getByRole("button", { name: "My laptops" })).toHaveFocus();
+});
+
+test("Remove this laptop asks first", async () => {
+  const { rerender } = await render(<SettingsDialog state={joinedState} {...callbacks} />);
+  await page.getByRole("button", { name: "Remove this laptop from the team" }).click();
+  await expect
+    .element(page.getByText("Remove this laptop from the team? Its unsent work stays on it. To use the team's server again, it needs a new code."))
+    .toBeVisible();
+  expect(removeThisLaptop).not.toHaveBeenCalled();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect.element(page.getByRole("button", { name: "Remove this laptop from the team" })).toHaveFocus();
+  expect(removeThisLaptop).not.toHaveBeenCalled();
+
+  removeThisLaptop.mockResolvedValueOnce("The server can't be reached.");
+  await page.getByRole("button", { name: "Remove this laptop from the team" }).click();
+  await page.getByRole("button", { name: "Remove this laptop", exact: true }).click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("The server can't be reached.");
+  await page.getByRole("button", { name: "Remove this laptop", exact: true }).click();
+  expect(removeThisLaptop).toHaveBeenCalledTimes(2);
+  await rerender(<SettingsDialog state={{ ...joinedState, hasKey: false, me: null }} {...callbacks} />);
+  await expect.element(page.getByRole("button", { name: "Join with a code" })).toHaveFocus();
 });
 
 const checkButton = page.getByRole("button", { name: "Check for updates" });
@@ -137,28 +182,26 @@ const status = page.getByRole("dialog").getByRole("status");
 
 test("Check for updates: a newer version is told, and Download opens its page", async () => {
   checkUpdates.mockResolvedValue({ kind: "newer", version: "0.1.1" });
-  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
+  await render(<SettingsDialog state={settings} {...callbacks} />);
   await expect.element(status).toHaveTextContent("");
   await checkButton.click();
   await expect.element(status).toHaveTextContent("FTC CAD 0.1.1 is available · Download");
   await status.getByRole("button", { name: "Download" }).click();
   expect(download).toHaveBeenCalledExactlyOnceWith("0.1.1");
   expect(checkUpdates).toHaveBeenCalledOnce();
-  expect(save).not.toHaveBeenCalled();
-  expect(close).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
 });
 
 test("Check for updates: on the newest version, it says so", async () => {
-  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
+  await render(<SettingsDialog state={settings} {...callbacks} />);
   await checkButton.click();
   await expect.element(status).toHaveTextContent("FTC CAD 0.1.0 is the newest version.");
   expect(status.getByRole("button").query()).toBeNull();
-  expect(save).not.toHaveBeenCalled();
-});
+  });
 
 test("Check for updates: when GitHub can't be reached, it says to check the internet", async () => {
   checkUpdates.mockRejectedValue("error sending request");
-  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
+  await render(<SettingsDialog state={settings} {...callbacks} />);
   await checkButton.click();
   await expect.element(status).toHaveTextContent("Can't check for updates right now. Check your internet.");
   checkUpdates.mockResolvedValue({ kind: "newest", version: "0.1.0" });
@@ -169,19 +212,141 @@ test("Check for updates: when GitHub can't be reached, it says to check the inte
 test("Check for updates works from the keyboard, and says that it is checking", async () => {
   let answer!: (check: UpdateCheck) => void;
   checkUpdates.mockReturnValue(new Promise((resolve) => (answer = resolve)));
-  await render(<SettingsDialog settings={settings} onSave={save} onClose={close} {...updates} />);
-  await expect.element(address).toHaveFocus();
+  await render(<SettingsDialog state={settings} {...callbacks} />);
   let tabs = 0;
   while (document.activeElement !== checkButton.element() && tabs++ < 10) await userEvent.keyboard("{Tab}");
   await expect.element(checkButton).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   await expect.element(status).toHaveTextContent("Checking for updates…");
   await expect.element(checkButton).toHaveFocus();
-  expect(save).not.toHaveBeenCalled();
-  answer({ kind: "newer", version: "0.2.0" });
+    answer({ kind: "newer", version: "0.2.0" });
   await expect.element(status).toHaveTextContent("FTC CAD 0.2.0 is available · Download");
   await userEvent.keyboard("{Tab}");
   await expect.element(status.getByRole("button", { name: "Download" })).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   expect(download).toHaveBeenCalledExactlyOnceWith("0.2.0");
 });
+
+/** WCAG contrast of two colours as the browser gives them, such as "rgb(1, 2, 3)". */
+function contrast(a: string, b: string): number {
+  const [x, y] = [a, b].map((colour) => {
+    const [r, g, b] = colour.match(/[\d.]+/g)!.map((part) => {
+      const value = Number(part) / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+  });
+  return Math.max(x, y) / Math.min(x, y);
+}
+
+function backgroundOf(element: Element): string {
+  const colour = getComputedStyle(element).backgroundColor;
+  const isClear = colour === "transparent" || colour === "rgba(0, 0, 0, 0)";
+  return isClear && element.parentElement ? backgroundOf(element.parentElement) : colour;
+}
+
+/** Inside the window, every button and text of the open dialog can be seen, and read. */
+function checkFits(width: number, height: number, buttons: string[]) {
+  const open = document.querySelector("dialog[open]")!;
+  const box = open.getBoundingClientRect();
+  expect(box.width).toBe(440);
+  expect(box.top).toBeGreaterThanOrEqual(0);
+  expect(box.bottom).toBeLessThanOrEqual(height);
+  expect(box.left).toBeGreaterThanOrEqual(0);
+  expect(box.right).toBeLessThanOrEqual(width);
+  for (const name of buttons) {
+    const button = page.getByRole("button", { name, exact: true }).element().getBoundingClientRect();
+    expect(button.top, name).toBeGreaterThanOrEqual(box.top);
+    expect(button.bottom, name).toBeLessThanOrEqual(box.bottom);
+  }
+  for (const element of open.querySelectorAll("*")) {
+    // Nothing sticks out at the sides, and only the middle may scroll, and only up and down.
+    const edges = element.getBoundingClientRect();
+    if (edges.width > 0) {
+      expect(edges.left, element.outerHTML).toBeGreaterThanOrEqual(box.left);
+      expect(edges.right, element.outerHTML).toBeLessThanOrEqual(box.right);
+    }
+    const isField = element.matches("input, textarea");
+    if (getComputedStyle(element).overflowX !== "visible" && !isField) {
+      expect(element.scrollWidth, element.outerHTML).toBeLessThanOrEqual(element.clientWidth + 1);
+    }
+    const hasText = [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent!.trim());
+    if (!hasText) continue;
+    const ratio = contrast(getComputedStyle(element).color, backgroundOf(element));
+    expect(ratio, element.textContent!).toBeGreaterThanOrEqual(4.5);
+  }
+  expect([document.documentElement.scrollWidth, document.documentElement.scrollHeight]).toEqual([width, height]);
+}
+
+test.for(["light", "dark"] as const)(
+  "at 911 x 480 in %s the name, join and settings dialogs show their buttons and nothing is cut",
+  async (theme) => {
+    await commands.setTheme(theme);
+    await page.viewport(911, 480);
+    const long = "Sam ".repeat(9) + "x";
+    const welcome = await render(<WelcomeDialog name={long} onSave={async () => "Use at most 40 characters for a name."} onDone={() => {}} />);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect.element(page.getByRole("alert")).toBeVisible();
+    checkFits(911, 480, ["Continue"]);
+    await welcome.unmount();
+
+    const joinProps = { onLeaves: async () => "This is another server. This leaves the screen: the open change in Claw, the typed message in Arm.", onJoined: () => {}, onClose: () => {} };
+    const joining = await render(
+      <JoinDialog
+        address="100.104.22.23"
+        name="Sam"
+        laptopName="Sam's laptop"
+        canRename
+        onCheck={async () => ({ problem: "This laptop can't reach the team's server. Is Tailscale on and signed in? Vlad can add you.", field: "address" })}
+        onJoin={async () => ({ problem: "Sam has 5 laptops, the most. Remove one first." })}
+        {...joinProps}
+      />,
+    );
+    await page.getByRole("button", { name: "Change" }).click();
+    await page.getByRole("textbox", { name: "Code" }).fill("KD7F-QX3M-PW9T");
+    await page.getByRole("button", { name: "Check the code" }).click();
+    await expect.element(page.getByRole("alert")).toBeVisible();
+    checkFits(911, 480, ["Not now", "Check the code"]);
+    await joining.unmount();
+    await render(
+      <JoinDialog
+        address="100.104.22.23"
+        name="Sam"
+        laptopName="Sam's laptop"
+        canRename
+        onCheck={async () => ({ name: "Samantha Leigh-Montgomery", position: "lead" })}
+        onJoin={async () => ({ problem: "Sam has 5 laptops, the most. Remove one first." })}
+        {...joinProps}
+      />,
+    );
+    await page.getByRole("textbox", { name: "Code" }).fill("KD7F-QX3M-PW9T");
+    await page.getByRole("button", { name: "Check the code" }).click();
+    await page.getByRole("button", { name: "Join", exact: true }).click();
+    await expect.element(page.getByRole("alert")).toBeVisible();
+    checkFits(911, 480, ["Back", "Join anyway"]);
+    await page.getByRole("button", { name: "Join anyway" }).click();
+    await expect.element(page.getByRole("alert")).toHaveTextContent(/5 laptops/);
+    checkFits(911, 480, ["Back", "Join"]);
+    await page.getByRole("button", { name: "Back" }).click();
+    await page.getByRole("button", { name: "Not now" }).click();
+
+    checkUpdates.mockResolvedValue({ kind: "newer", version: "10.10.10" });
+    const many = { ...me, laptops: [1, 2, 3, 4, 5].map((n) => ({ id: `${n}`, name: `Laptop number ${n} of Sam`, seenAt: null })) };
+    const shown = await render(<SettingsDialog state={{ ...joinedState, me: many }} {...callbacks} />);
+    await page.getByRole("button", { name: "Check for updates" }).click();
+    await expect.element(page.getByRole("dialog").getByText(/is available/)).toBeVisible();
+    checkFits(911, 480, ["Add another laptop of mine", "My laptops", "Remove this laptop from the team", "Close"]);
+    await page.getByRole("button", { name: "My laptops" }).click();
+    checkFits(911, 480, ["Done"]);
+    await page.getByRole("button", { name: "Done" }).click();
+    await page.getByRole("button", { name: "Add another laptop of mine" }).click();
+    await expect.element(page.getByText("KD7F-QX3M-PW9T")).toBeVisible();
+    checkFits(911, 480, ["Cancel this code", "Done"]);
+    await page.getByRole("button", { name: "Done" }).click();
+    await page.getByRole("button", { name: "Remove this laptop from the team" }).click();
+    checkFits(911, 480, ["Cancel", "Remove this laptop"]);
+    await shown.unmount();
+    await render(<SettingsDialog state={alone} {...callbacks} />);
+    checkFits(911, 480, ["Save", "Join with a code", "Close"]);
+  },
+);

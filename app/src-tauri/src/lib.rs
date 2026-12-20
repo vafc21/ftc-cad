@@ -99,7 +99,6 @@ pub fn run() {
             settings::load_settings,
             settings::check_server,
             settings::is_way_safe,
-            settings::save_server,
             settings::save_name,
             settings::begin_join,
             settings::finish_join,

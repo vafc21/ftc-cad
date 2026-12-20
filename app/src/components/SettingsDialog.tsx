@@ -1,12 +1,22 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
+import { type NewCode, POSITION_WORDS, dayTime, normalizeCode, seenText, showCode, spokenCode } from "../lib/team";
 import type { UpdateCheck } from "../lib/updates";
-import type { NotSaved, WorkspaceState } from "../state/workspace";
+import type { WorkspaceState } from "../state/workspace";
+import { shownAddress } from "./JoinDialog";
 import { UpdateLine } from "./UpdateLine";
 
 interface Props {
-  settings: Pick<WorkspaceState, "url" | "hasKey" | "keepsKey" | "connection">;
-  /** Returns what is wrong, or what has to be confirmed. Checks the key with the server first. */
-  onSave: (address: string, key: string, isSure: boolean) => Promise<NotSaved | null>;
+  state: Pick<WorkspaceState, "url" | "hasKey" | "name" | "me">;
+  /** Returns what is wrong. */
+  onSaveName: (name: string) => Promise<string | null>;
+  /** Opens the dialog for joining, in place of this one. */
+  onJoin: () => void;
+  /** A code for another laptop of this person, or the server's sentence. */
+  onMyCode: () => Promise<NewCode | string>;
+  /** Each returns the server's sentence, or `null`. */
+  onCancelMyCode: () => Promise<string | null>;
+  onRemoveMyLaptop: (laptopId: string) => Promise<string | null>;
+  onRemoveThisLaptop: () => Promise<string | null>;
   onClose: () => void;
   /** Rejects when GitHub can't be reached. */
   onCheckUpdates: () => Promise<UpdateCheck>;
@@ -15,116 +25,277 @@ interface Props {
 }
 
 type Checked = UpdateCheck | { kind: "checking" } | { kind: "unreachable" };
+/** What the dialog shows: the settings, or one of the steps that they lead to. */
+type Step = "main" | "code" | "laptops" | "remove";
 
-/** Asks for the server's address and the key. src-tauri/src/settings.rs checks them. */
-export function SettingsDialog({
-  settings: { url, hasKey, keepsKey, connection },
-  onSave,
-  onClose,
-  onCheckUpdates,
-  onDownload,
-}: Props) {
+/**
+ * Before joining: the name, and joining with a code. Once joined: who this laptop joined as, its other
+ * laptops, and leaving the team. Always: the updates. No key is ever typed or shown.
+ */
+export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...ask }: Props) {
+  const { url, hasKey, me } = state;
   const dialog = useRef<HTMLDialogElement>(null);
-  const [answer, setAnswer] = useState<NotSaved | null>(null);
-  const [isSaving, setIsSaving] = useState(false);
+  const [step, setStep] = useState<Step>("main");
+  const [code, setCode] = useState<NewCode | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [isBusy, setIsBusy] = useState(false);
+  const busy = useRef(false);
   const [checked, setChecked] = useState<Checked | null>(null);
+  /** Where the focus goes once the step is on screen, by id. A new object each time. */
+  const [focus, setFocus] = useState<{ to: string } | null>(null);
 
   useEffect(() => {
     if (!dialog.current!.open) dialog.current!.showModal();
   }, []);
 
-  async function save(event: SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    // Read only now, so that the key is in no state of the screen.
-    const fields = new FormData(event.currentTarget);
-    setIsSaving(true);
-    const isSure = answer?.question !== undefined;
-    const problem = await onSave(String(fields.get("address")), String(fields.get("key")), isSure);
-    setIsSaving(false);
-    setAnswer(problem);
-    if (problem === null) dialog.current?.close();
+  useEffect(() => {
+    if (focus) document.getElementById(focus.to)?.focus();
+  }, [focus]);
+
+  // Once this laptop has left the team, what comes next is joining again.
+  const wasJoined = useRef(hasKey);
+  useEffect(() => {
+    if (wasJoined.current && !hasKey) go("main", "settings-join");
+    wasJoined.current = hasKey;
+  }, [hasKey]);
+
+  function go(to: Step, focusOn: string) {
+    setStep(to);
+    setProblem(null);
+    setFocus({ to: focusOn });
   }
+
+  /** One at a time: a press while it works does nothing. A sentence that comes back is shown. */
+  async function once<T>(work: () => Promise<T | string>, then: (result: T) => void) {
+    if (busy.current) return;
+    busy.current = true;
+    setIsBusy(true);
+    const result = await work();
+    busy.current = false;
+    setIsBusy(false);
+    if (typeof result === "string") return setProblem(result);
+    setProblem(null);
+    then(result);
+  }
+  /** For what returns the server's sentence or `null`. */
+  const done = async (work: () => Promise<string | null>) => (await work()) ?? true;
 
   async function checkUpdates() {
     setChecked({ kind: "checking" });
     setChecked(await onCheckUpdates().catch((): Checked => ({ kind: "unreachable" })));
   }
 
-  const { problem, field, question } = answer ?? {};
-  /** Under its own field, which is marked. */
-  const problemOf = (name: NotSaved["field"]) => ({
-    "aria-invalid": problem !== undefined && field === name,
-    "aria-describedby": `${name}-help${problem !== undefined && field === name ? ` ${name}-problem` : ""}`,
-  });
-  const Problem = ({ name }: { name: NotSaved["field"] }) =>
-    problem !== undefined && field === name ? (
-      <p className="problem" id={`${name}-problem`} role="alert">
-        {problem}
-      </p>
-    ) : null;
+  const said = problem !== null && (
+    <p className="problem" role="alert">
+      {problem}
+    </p>
+  );
+  let middle;
+  let buttons;
+  if (step === "code" && code) {
+    const normalized = normalizeCode(code.code) ?? code.code;
+    middle = (
+      <>
+        <h3 id="settings-step" tabIndex={-1}>
+          Code for your next laptop
+        </h3>
+        {/* Read one character at a time. */}
+        <p className="code-shown" role="img" aria-label={spokenCode(normalized)}>
+          {showCode(normalized)}
+        </p>
+        <p>Server address {shownAddress(url)}</p>
+        <p>It works once, until {dayTime(Date.parse(code.expiresAt), Date.now())}.</p>
+        <p>This code won't be shown again.</p>
+        {said}
+      </>
+    );
+    buttons = (
+      <>
+        <button
+          type="button"
+          aria-disabled={isBusy}
+          onClick={() => void once(() => done(ask.onCancelMyCode), () => go("main", "settings-add"))}
+        >
+          Cancel this code
+        </button>
+        <button type="button" className="primary" onClick={() => go("main", "settings-add")}>
+          Done
+        </button>
+      </>
+    );
+  } else if (step === "laptops" && me) {
+    middle = (
+      <>
+        <h3 id="settings-step" tabIndex={-1}>
+          My laptops
+        </h3>
+        <ul className="laptops">
+          {(me.laptops ?? []).map(({ id, name, seenAt }) => (
+            <li key={id}>
+              <span>
+                {name}
+                {id === me.laptopId && " (this laptop)"}, {seenText(seenAt, Date.now())}
+              </span>
+              {id !== me.laptopId && (
+                <button
+                  type="button"
+                  aria-label={`Remove ${name}`}
+                  aria-disabled={isBusy}
+                  onClick={() => void once(() => done(() => ask.onRemoveMyLaptop(id)), () => setFocus({ to: "settings-done" }))}
+                >
+                  Remove
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+        {said}
+      </>
+    );
+    buttons = (
+      <button type="button" id="settings-done" className="primary" onClick={() => go("main", "settings-laptops")}>
+        Done
+      </button>
+    );
+  } else if (step === "remove") {
+    middle = (
+      <>
+        <p id="settings-step" tabIndex={-1}>
+          Remove this laptop from the team? Its unsent work stays on it. To use the team's server again, it needs a
+          new code.
+        </p>
+        {said}
+      </>
+    );
+    buttons = (
+      <>
+        <button type="button" onClick={() => go("main", "settings-remove")}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="primary"
+          aria-disabled={isBusy}
+          onClick={() => void once(() => done(ask.onRemoveThisLaptop), () => {})}
+        >
+          Remove this laptop
+        </button>
+      </>
+    );
+  } else {
+    middle = (
+      <>
+        {hasKey ? (
+          <>
+            <p>{me ? `Joined as ${me.name} · ${POSITION_WORDS[me.position]}, on ${me.laptopName}` : "Joined"}</p>
+            <div className="actions">
+              <button
+                type="button"
+                id="settings-add"
+                aria-disabled={isBusy}
+                onClick={() =>
+                  void once(ask.onMyCode, (made) => {
+                    setCode(made);
+                    go("code", "settings-step");
+                  })
+                }
+              >
+                Add another laptop of mine
+              </button>
+              <button type="button" id="settings-laptops" onClick={() => go("laptops", "settings-step")}>
+                My laptops
+              </button>
+              <button type="button" id="settings-remove" onClick={() => go("remove", "settings-step")}>
+                Remove this laptop from the team
+              </button>
+            </div>
+            {said}
+          </>
+        ) : (
+          <>
+            <NameForm name={state.name ?? ""} onSave={ask.onSaveName} />
+            <button type="button" id="settings-join" onClick={ask.onJoin}>
+              Join with a code
+            </button>
+          </>
+        )}
+        <div className="updates">
+          <button type="button" onClick={() => void checkUpdates()}>
+            Check for updates
+          </button>
+          {/* Always there, so that screen readers read out what comes into it. */}
+          <p role="status">
+            {checked?.kind === "checking" && "Checking for updates…"}
+            {checked?.kind === "newer" && <UpdateLine version={checked.version} onDownload={onDownload} />}
+            {checked?.kind === "newest" && `FTC CAD ${checked.version} is the newest version.`}
+            {checked?.kind === "unreachable" && "Can't check for updates right now. Check your internet."}
+          </p>
+        </div>
+      </>
+    );
+    buttons = (
+      <button type="button" onClick={() => dialog.current!.close()}>
+        Close
+      </button>
+    );
+  }
 
   return (
-    <dialog className="settings" ref={dialog} aria-labelledby="settings" onClose={onClose}>
-      {/* What was asked is about what was entered then. */}
-      <form onSubmit={save} onInput={() => setAnswer(null)}>
-        <h2 id="settings">Settings</h2>
+    <dialog className="dialog" ref={dialog} aria-labelledby="settings" onClose={onClose}>
+      <h2 id="settings">Settings</h2>
+      <div className="scroll">{middle}</div>
+      <div className="buttons">{buttons}</div>
+    </dialog>
+  );
+}
+
+/** Until the laptop joins, the name can be changed. Then the team's name is the mentors' to change. */
+function NameForm({ name: saved, onSave }: { name: string; onSave: (name: string) => Promise<string | null> }) {
+  const field = useRef<HTMLInputElement>(null);
+  const [name, setName] = useState(saved);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [isSaved, setIsSaved] = useState(false);
+
+  async function save(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const answer = await onSave(name);
+    setProblem(answer);
+    setIsSaved(answer === null);
+    if (answer !== null) field.current?.focus();
+  }
+
+  return (
+    <form
+      className="name"
+      onSubmit={save}
+      onInput={() => {
+        setProblem(null);
+        setIsSaved(false);
+      }}
+    >
+      <div className="line">
         <label>
-          Server address
+          Your name
           <input
-            name="address"
-            defaultValue={url ?? ""}
-            autoFocus
+            ref={field}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            autoComplete="name"
             spellCheck={false}
-            {...problemOf("address")}
+            aria-invalid={problem !== null}
+            aria-describedby={problem === null ? undefined : "name-problem"}
           />
         </label>
-        <Problem name="address" />
-        <p className="quiet" id="address-help">
-          The server's address in Tailscale.
-        </p>
-        <label>
-          This laptop's key
-          <input name="key" type="password" autoComplete="off" {...problemOf("key")} />
-        </label>
-        <Problem name="key" />
-        <p className="quiet" id="key-help">
-          {hasKey && connection === "bad_key" ? (
-            "The saved key no longer works. Enter a new one."
-          ) : hasKey ? (
-            "Leave this empty to keep the saved one."
-          ) : (
-            <>
-              To get one, run this on the server: <code>ftccad-server add-laptop NAME</code>
-            </>
-          )}
-        </p>
-        {!keepsKey && <p className="quiet">This computer forgets the key when the app closes.</p>}
-        {(question !== undefined || (problem !== undefined && field === undefined)) && (
-          <p className={question === undefined ? "problem" : undefined} role="alert">
-            {question ?? problem}
-          </p>
-        )}
-        <div className="buttons">
-          <button type="button" onClick={() => dialog.current!.close()}>
-            Cancel
-          </button>
-          <button type="submit" className="primary" disabled={isSaving}>
-            {isSaving ? "Checking…" : question ? "Save anyway" : "Save"}
-          </button>
-        </div>
-      </form>
-      <div className="updates">
-        <button type="button" onClick={() => void checkUpdates()}>
-          Check for updates
-        </button>
-        {/* Always there, so that screen readers read out what comes into it. */}
-        <p role="status">
-          {checked?.kind === "checking" && "Checking for updates…"}
-          {checked?.kind === "newer" && <UpdateLine version={checked.version} onDownload={onDownload} />}
-          {checked?.kind === "newest" && `FTC CAD ${checked.version} is the newest version.`}
-          {checked?.kind === "unreachable" && "Can't check for updates right now. Check your internet."}
-        </p>
+        <button type="submit">Save</button>
       </div>
-    </dialog>
+      {problem !== null && (
+        <p className="problem" id="name-problem" role="alert">
+          {problem}
+        </p>
+      )}
+      <p className="quiet" role="status">
+        {isSaved && "Saved."}
+      </p>
+    </form>
   );
 }

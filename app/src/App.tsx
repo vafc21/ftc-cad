@@ -3,10 +3,13 @@ import "./App.css";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { Design, type ExportState, type View } from "./components/Design";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { JoinDialog, shownAddress } from "./components/JoinDialog";
 import { CHANGE_READY, ProjectMenu } from "./components/ProjectMenu";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { UpdateLine } from "./components/UpdateLine";
+import { WelcomeDialog } from "./components/WelcomeDialog";
 import plate from "./lib/plate.py?raw";
+import { laptopNameFor } from "./lib/team";
 import { Updates, openReleasePage } from "./lib/updates";
 import { type SessionState, isBusy, shownSource } from "./state/session";
 import { Workspace, openSession } from "./state/workspace";
@@ -28,7 +31,10 @@ export function App() {
   const state = useSyncExternalStore(workspace.subscribe, workspace.getState);
   const [updates] = useState(() => new Updates());
   const { newer } = useSyncExternalStore(updates.subscribe, updates.getState);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  /** The dialog that is open. The name at the first start comes before any of them. */
+  const [dialog, setDialog] = useState<"settings" | "join" | null>(null);
+  /** Who joined last, for the status line. */
+  const [joined, setJoined] = useState<string | null>(null);
   const [exported, setExported] = useState<ExportState | null>(null);
   const [view, setView] = useState<View | null>(null);
 
@@ -75,10 +81,12 @@ export function App() {
         />
         {/* Always there, so that screen readers read out the line when it comes. */}
         <p className="quiet" role="status">
+          {state.hasKey && joined}
+          {state.hasKey && joined && newer && " "}
           {newer && <UpdateLine version={newer} onDownload={download} />}
         </p>
         <p className="quiet">Server: {SERVER[state.connection]}</p>
-        <button type="button" disabled={state.url === undefined} onClick={() => setIsSettingsOpen(true)}>
+        <button type="button" disabled={state.url === undefined} onClick={() => setDialog("settings")}>
           Settings
         </button>
       </header>
@@ -106,18 +114,47 @@ export function App() {
         state={state}
         workspace={workspace}
         view={view}
-        onOpenSettings={() => setIsSettingsOpen(true)}
+        onJoin={() => setDialog("join")}
         onProjects={openProjects}
       />
 
-      {isSettingsOpen && (
-        <SettingsDialog
-          settings={state}
-          onSave={(...entered) => workspace.saveServer(...entered)}
-          onClose={() => setIsSettingsOpen(false)}
-          onCheckUpdates={() => updates.check()}
-          onDownload={download}
+      {state.url !== undefined && state.name === null ? (
+        <WelcomeDialog
+          name={state.me?.name ?? ""}
+          onSave={(name) => workspace.saveName(name)}
+          // A laptop that has a key from before is already on the team.
+          onDone={() => setDialog(workspace.getState().hasKey ? null : "join")}
         />
+      ) : dialog === "join" ? (
+        <JoinDialog
+          address={shownAddress(state.url)}
+          name={state.name}
+          laptopName={state.hasKey && state.me ? state.me.laptopName : state.name ? laptopNameFor(state.name) : ""}
+          canRename={!state.hasKey}
+          onCheck={(address, code) => workspace.checkCode(address, code)}
+          onLeaves={(address) => workspace.leavesScreen(address)}
+          onJoin={(address, code, laptopName) => workspace.join(address, code, laptopName)}
+          onJoined={(said) => {
+            setJoined(said);
+            setTimeout(() => openProjects(false)); // once the dialog is closed
+          }}
+          onClose={() => setDialog(null)}
+        />
+      ) : (
+        dialog === "settings" && (
+          <SettingsDialog
+            state={state}
+            onSaveName={(name) => workspace.saveName(name)}
+            onJoin={() => setDialog("join")}
+            onMyCode={() => workspace.myCode()}
+            onCancelMyCode={() => workspace.cancelMyCode()}
+            onRemoveMyLaptop={(laptopId) => workspace.removeMyLaptop(laptopId)}
+            onRemoveThisLaptop={() => workspace.removeThisLaptop()}
+            onClose={() => setDialog(null)}
+            onCheckUpdates={() => updates.check()}
+            onDownload={download}
+          />
+        )
       )}
     </div>
   );

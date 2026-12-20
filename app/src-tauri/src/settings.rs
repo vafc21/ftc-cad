@@ -28,11 +28,8 @@ const SERVER_KEY: &str = "server key";
 const JOINING_KEY: &str = "joining key";
 
 const BAD_ADDRESS: &str = "Enter the server's Tailscale IP: the number starting with 100. that the Tailscale app shows. Names such as jetson can't be used.";
-const NO_KEY: &str = "Enter this laptop's key.";
-const BAD_KEY: &str = "That is not a key. Copy the one that add-laptop showed on the server.";
-const DAMAGED_KEY: &str = "The saved key can't be used. Enter the key again in the settings.";
-const REFUSED_KEY: &str =
-    "Windows did not give the app its saved key. Enter the key again in the settings.";
+const DAMAGED_KEY: &str = "The saved key can't be used. Join with a code again.";
+const REFUSED_KEY: &str = "Windows did not give the app its saved key. Join with a code again.";
 const NOT_SAVED: &str = "The settings could not be saved. Check that the disk is not full.";
 const NO_NAME: &str = "Type your name first.";
 const LONG_NAME: &str = "Use at most 40 characters for a name.";
@@ -247,34 +244,6 @@ impl Settings {
             .filter(|pending| hex(&Sha256::digest(pending.key.as_bytes())) == key_hash)
     }
 
-    /// Without a key, the one that was saved before stays. The errors are for the user. Nothing
-    /// changes if a part can't be saved: the file is written first, and put back if the key can't be
-    /// stored.
-    fn save_server(&self, address: &str, key: Option<&str>) -> Result<(), String> {
-        let url = check_address(address).ok_or(BAD_ADDRESS)?;
-        let key = key.map(str::trim).filter(|key| !key.is_empty());
-        match key {
-            Some(key) if !is_key(key) => return Err(BAD_KEY.into()),
-            None if !matches!(self.keys.read(), Ok(Some(_))) => return Err(NO_KEY.into()),
-            _ => {}
-        }
-        let mut saved = lock(&self.saved);
-        let before = saved.clone();
-        let after = Saved {
-            server: Some(url),
-            ..before.clone()
-        };
-        self.write(&after).map_err(|_| NOT_SAVED)?;
-        if let Some(key) = key
-            && let Err(problem) = self.keys.save(key)
-        {
-            let _ = self.write(&before);
-            return Err(problem.into());
-        }
-        *saved = after;
-        Ok(())
-    }
-
     fn save_choices(&self, choices: Choices) -> io::Result<()> {
         let mut saved = lock(&self.saved);
         let after = Saved {
@@ -296,8 +265,8 @@ impl Settings {
         Ok(())
     }
 
-    /// The address in full, and lets the window send requests there: the key is tried with the
-    /// server before it is saved. Only addresses that could be saved.
+    /// The address in full, and lets the window send requests there: a code is checked with the
+    /// server before the laptop joins. Only addresses that could be saved.
     pub fn check_server<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -698,10 +667,6 @@ impl KeyStore {
         }
     }
 
-    fn save(&self, key: &str) -> Result<(), &'static str> {
-        self.set(SERVER_KEY, key)
-    }
-
     #[cfg(test)]
     fn fail_from_now_on(&self) {
         self.fails.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -763,17 +728,6 @@ pub fn is_way_safe(url: String) -> bool {
 }
 
 #[tauri::command]
-pub fn save_server<R: Runtime>(
-    app: AppHandle<R>,
-    settings: State<Settings>,
-    address: String,
-    key: Option<String>,
-) -> Result<Loaded, String> {
-    settings.save_server(&address, key.as_deref())?;
-    load_settings(app, settings)
-}
-
-#[tauri::command]
 pub fn save_name(settings: State<Settings>, name: String) -> Result<Loaded, String> {
     settings.save_name(&name)
 }
@@ -826,7 +780,6 @@ mod tests {
     use tempfile::TempDir;
 
     const URL: &str = "http://100.101.102.103:8787";
-    const KEY: &str = "Zm9v-YmFy_0123456789";
 
     fn settings(folder: &TempDir) -> Settings {
         let file = folder.path().join("config").join("settings.json");
@@ -1014,32 +967,6 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_checked_and_never_repeated_in_the_answer() {
-        let folder = TempDir::new().unwrap();
-        let settings = settings(&folder);
-        for bad in ["two words", "Schlüssel", "key\r\nHost: x", &"k".repeat(201)] {
-            let error = settings.save_server("127.0.0.1", Some(bad)).unwrap_err();
-            assert!(!error.contains(bad), "{error}");
-        }
-        for missing in [None, Some(""), Some("  ")] {
-            let error = settings.save_server("127.0.0.1", missing).unwrap_err();
-            assert!(error.contains("key"), "{error}");
-        }
-        assert_eq!(settings.load().url, None);
-    }
-
-    #[test]
-    fn a_refused_address_changes_nothing() {
-        let folder = TempDir::new().unwrap();
-        let settings = settings(&folder);
-        let error = settings.save_server("example.com", Some(KEY)).unwrap_err();
-        assert!(error.contains("Tailscale IP"), "{error}");
-        assert!(error.contains("jetson"), "{error}"); // names are the usual mistake
-        assert_eq!(settings.load().url, None);
-        assert_eq!(settings.load().key, None);
-    }
-
-    #[test]
     fn a_broken_file_means_defaults() {
         for text in ["", "{", "[]", r#"{"server": 5}"#, "\u{0}\u{0}\u{0}"] {
             let folder = TempDir::new().unwrap();
@@ -1082,41 +1009,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_settings_file_that_cant_be_written_leaves_the_key_as_it_was() {
-        let folder = TempDir::new().unwrap();
-        let settings = settings(&folder);
-        settings.save_server("127.0.0.1", Some(KEY)).unwrap();
-        // The file can't be replaced, because a folder is in its place.
-        let file = folder.path().join("config").join("settings.json");
-        fs::remove_file(&file).unwrap();
-        fs::create_dir(&file).unwrap();
-        let error = settings
-            .save_server("100.101.102.103", Some("other-key"))
-            .unwrap_err();
-        assert!(error.contains("saved"), "{error}");
-        let loaded = settings.load();
-        assert_eq!(loaded.url.as_deref(), Some("http://127.0.0.1:8787"));
-        assert_eq!(loaded.key.as_deref(), Some(KEY));
-        // Choices too are only taken over once they are written.
-        assert!(settings.save_choices(choices()).is_err());
-        assert_eq!(settings.load().choices, Choices::default());
+    /// Joins `address` with a new code, as after the server's yes, and gives the key.
+    fn joined(settings: &Settings, address: &str, code: &str) -> String {
+        let joining = settings.begin_join(address, code).unwrap();
+        settings.finish_join(address, &joining.key_hash).unwrap();
+        settings.load().key.unwrap()
     }
 
     #[test]
-    fn a_key_that_cant_be_stored_leaves_the_address_as_it_was() {
-        let folder = TempDir::new().unwrap();
-        let first = settings(&folder);
-        first.save_server("127.0.0.1", Some(KEY)).unwrap();
-        first.keys.fail_from_now_on();
-        let error = first
-            .save_server("100.101.102.103", Some("other-key"))
-            .unwrap_err();
-        assert!(error.contains("key"), "{error}");
-        assert_eq!(first.load().url.as_deref(), Some("http://127.0.0.1:8787"));
-        assert_eq!(first.load().key.as_deref(), Some(KEY));
-        let after_restart = settings(&folder).load();
-        assert_eq!(after_restart.url.as_deref(), Some("http://127.0.0.1:8787"));
+    fn a_settings_file_that_cant_be_written_leaves_the_key_as_it_was() {
+        let computer = Lasting::new();
+        let settings = computer.start();
+        let key = joined(&settings, "127.0.0.1", CODE);
+        // The file can't be replaced, because a folder is in its place.
+        let file = computer.folder.path().join("config").join("settings.json");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let joining = settings
+            .begin_join("100.101.102.103", "ABCD-EFGH-JKMN")
+            .unwrap();
+        let error = refused(settings.finish_join("100.101.102.103", &joining.key_hash));
+        assert!(error.contains("saved"), "{error}");
+        let loaded = settings.load();
+        assert_eq!(loaded.url.as_deref(), Some("http://127.0.0.1:8787"));
+        assert_eq!(loaded.key.as_deref(), Some(key.as_str()));
+        // Choices too are only taken over once they are written.
+        assert!(settings.save_choices(choices()).is_err());
+        assert_eq!(settings.load().choices, Choices::default());
     }
 
     /// The keychain of the computer where the app is only worked on stays untouched.
@@ -1125,21 +1044,18 @@ mod tests {
     fn the_key_stays_in_memory() {
         assert!(!KeyStore::new("FTC CAD test: memory").survives_a_restart());
         let folder = TempDir::new().unwrap();
-        let first = settings(&folder);
+        let mut first = settings(&folder);
         assert!(!first.load().keeps_key);
-        first.save_server("100.101.102.103", Some(KEY)).unwrap();
+        first.forgetful_join_ok = true;
+        let key = joined(&first, "100.101.102.103", CODE);
         assert_eq!(first.load().url.as_deref(), Some(URL));
-        assert_eq!(first.load().key.as_deref(), Some(KEY));
         let file = folder.path().join("config").join("settings.json");
-        assert!(!fs::read_to_string(file).unwrap().contains(KEY));
-        // Without a new key the old one stays.
-        first.save_server("127.0.0.1", None).unwrap();
-        assert_eq!(first.load().key.as_deref(), Some(KEY));
+        assert!(!fs::read_to_string(file).unwrap().contains(&key));
         first.save_choices(choices()).unwrap();
-        assert_eq!(first.load().url.as_deref(), Some("http://127.0.0.1:8787"));
+        assert_eq!(first.load().key.as_deref(), Some(key.as_str()));
 
         let after_restart = settings(&folder).load();
-        assert_eq!(after_restart.url.as_deref(), Some("http://127.0.0.1:8787"));
+        assert_eq!(after_restart.url.as_deref(), Some(URL));
         assert_eq!(after_restart.key, None);
     }
 
@@ -1151,11 +1067,11 @@ mod tests {
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = KeyStore::new(NAME)
-                    .entry()
-                    .unwrap()
-                    .unwrap()
-                    .delete_credential();
+                for name in [SERVER_KEY, JOINING_KEY] {
+                    if let Some(Ok(entry)) = KeyStore::new(NAME).entry_named(name) {
+                        let _ = entry.delete_credential();
+                    }
+                }
             }
         }
         let _cleanup = Cleanup;
@@ -1165,13 +1081,14 @@ mod tests {
 
         assert_eq!(start().load().key, None);
         assert!(start().load().keeps_key);
-        start().save_server("127.0.0.1", Some(KEY)).unwrap();
-        assert_eq!(start().load().key.as_deref(), Some(KEY));
-        assert!(!fs::read_to_string(&file).unwrap().contains(KEY));
-        start()
-            .save_server("127.0.0.1", Some("another-key"))
-            .unwrap();
-        assert_eq!(start().load().key.as_deref(), Some("another-key"));
+        let joining = start().begin_join("127.0.0.1", CODE).unwrap();
+        start().finish_join("127.0.0.1", &joining.key_hash).unwrap();
+        let key = start().load().key.unwrap();
+        assert_eq!(sha256_hex(&key), joining.key_hash);
+        assert!(!fs::read_to_string(&file).unwrap().contains(&key));
+        let again = start().begin_join("127.0.0.1", "ABCD-EFGH-JKMN").unwrap();
+        start().finish_join("127.0.0.1", &again.key_hash).unwrap();
+        assert_eq!(sha256_hex(&start().load().key.unwrap()), again.key_hash);
 
         // Written by something else: not text, or not a key. Neither is used.
         let entry = KeyStore::new(NAME).entry().unwrap().unwrap();
@@ -1181,14 +1098,8 @@ mod tests {
         entry.set_password("two words").unwrap();
         assert_eq!(start().load().key, None);
         assert_eq!(start().load().key_problem, Some(DAMAGED_KEY));
-        assert!(start().save_server("127.0.0.1", None).is_err());
 
-        KeyStore::new(NAME)
-            .entry()
-            .unwrap()
-            .unwrap()
-            .delete_credential()
-            .unwrap();
+        entry.delete_credential().unwrap();
         assert_eq!(start().load().key, None);
     }
 
@@ -1451,7 +1362,7 @@ mod tests {
     fn a_key_that_cant_be_stored_at_the_end_of_a_join_leaves_the_address_as_it_was() {
         let computer = Lasting::new();
         let settings = computer.start();
-        settings.save_server("127.0.0.1", Some(KEY)).unwrap();
+        let key = joined(&settings, "127.0.0.1", "ABCD-EFGH-JKMN");
         let joining = settings.begin_join(URL, CODE).unwrap();
         let pending = computer.pending().unwrap();
         settings.keys.fail_from_now_on();
@@ -1462,7 +1373,7 @@ mod tests {
             settings.load().url.as_deref(),
             Some("http://127.0.0.1:8787")
         );
-        assert_eq!(settings.load().key.as_deref(), Some(KEY));
+        assert_eq!(settings.load().key.as_deref(), Some(key.as_str()));
         let after_restart = computer.start().load();
         assert_eq!(after_restart.url.as_deref(), Some("http://127.0.0.1:8787"));
         // The pending key stays, so that the join can be finished later.
