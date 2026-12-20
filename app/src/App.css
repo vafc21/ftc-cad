@@ -435,6 +435,208 @@ button[aria-disabled="true"],
   letter-spacing: 0.04em;
 }
 
+/* The code beside its name, as on the invite: "Code  KD7F-QX3M-PW9T". */
+.code-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: 4px 16px;
+  margin: 4px 0 12px;
+}
+
+.code-facts dd {
+  margin: 0;
+}
+
+.code-facts .code-shown {
+  margin: 0;
+}
+
+/* Radio choices, each with its help below the word. */
+.choices {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  margin: 12px 0;
+  border: 0;
+}
+
+.choices legend {
+  padding: 0;
+  margin-bottom: 4px;
+}
+
+.choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+}
+
+.choice input {
+  width: auto;
+  min-height: 0;
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+}
+
+.choice label {
+  display: block;
+}
+
+.choice .help {
+  grid-column: 2;
+  color: var(--quiet);
+}
+
+.dialog .field {
+  margin-bottom: 4px;
+}
+
+.dialog .buttons .copy {
+  margin-right: auto;
+}
+
+.dialog .buttons [role="status"] {
+  align-self: center;
+}
+
+/* Room only once something is said. */
+.dialog .scroll > p[role="status"]:empty {
+  margin: 0;
+}
+
+.changes {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.changes li {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+/* The Team screen covers the 3D view, as History does: below the top bar, above the bottom line,
+   beside the assistant. Only the list scrolls; the strip of the picked person stays below it. */
+.team {
+  position: fixed;
+  inset: 44px auto auto 0;
+  width: calc(100vw - clamp(280px, 24vw, 360px));
+  height: calc(100vh - 74px);
+  max-width: none;
+  max-height: none;
+  padding: 12px;
+  margin: 0;
+  border: 0;
+  color: inherit;
+  background: var(--surface);
+}
+
+.team[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.team::backdrop {
+  background: rgb(0 0 0 / 20%);
+}
+
+.team .head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.team .head h2 {
+  font-size: 15px;
+}
+
+.team .head [role="status"] {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.team .close {
+  width: 28px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.team > p {
+  flex: none;
+}
+
+/* At least 5 rows can be seen. */
+.people {
+  flex: 1 1 auto;
+  min-height: calc(5 * 24px + 2px);
+  overflow: auto;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+}
+
+.people [role="option"] {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2.4fr) minmax(0, 1.2fr) minmax(0, 2.2fr);
+  gap: 8px;
+  padding: 2px 8px 2px 6px;
+  border-bottom: 1px solid var(--rule);
+  border-left: 2px solid transparent;
+  overflow-wrap: anywhere;
+  cursor: default;
+}
+
+.people.names-only [role="option"] {
+  grid-template-columns: minmax(0, 3fr) minmax(0, 6fr);
+}
+
+/* The picked person: a bar of the accent and a background, in both themes; "selected" in words for
+   screen readers. */
+.people [aria-selected="true"] {
+  border-left-color: var(--accent);
+  background: var(--control);
+}
+
+.people [role="option"]:focus-visible {
+  outline-offset: -2px;
+}
+
+.team .picked {
+  display: grid;
+  flex: none;
+  justify-items: start;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+
+.team .picked h3 {
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.team .picked .team-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.team .picked .team-line:empty {
+  display: none;
+}
+
+.team .problem {
+  flex: none;
+  margin: 0;
+}
+
 input[aria-invalid="true"] {
   border-color: var(--failed);
   box-shadow: 0 0 0 1px var(--failed);

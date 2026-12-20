@@ -501,6 +501,25 @@ test("Remove this laptop asks first, and then the laptop works alone with its na
   await expect.element(page.getByText("Server: not set up")).toBeVisible();
 });
 
+test("Team, before Settings, opens over the 3D view, and Escape gives the focus back to it", async () => {
+  await page.viewport(911, 480);
+  await opened();
+  const team = page.getByRole("button", { name: "Team", exact: true });
+  const settingsButton = page.getByRole("button", { name: "Settings", exact: true });
+  expect(team.element().compareDocumentPosition(settingsButton.element()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await team.click();
+  const screen = page.getByRole("dialog", { name: "Team" });
+  await expect.element(screen.getByRole("option", { name: "Vlad (owner), Mentor, AI on, never seen" })).toHaveFocus();
+  const view = document.querySelector(".middle")!.getBoundingClientRect();
+  const box = screen.element().getBoundingClientRect();
+  expect([box.left, box.top, box.width, box.height]).toEqual([view.left, view.top, view.width, view.height]);
+  expect([box.width, box.height]).toEqual([631, 406]);
+  expect(server.requests.filter((request) => request === "GET /team").length).toBeGreaterThanOrEqual(1);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(screen).not.toBeInTheDocument();
+  await expect.element(team).toHaveFocus();
+});
+
 test("the assistant's text does not redraw the 3D view", async () => {
   await opened();
   server.send(running);
@@ -612,7 +631,7 @@ test("the keyboard reaches everything, with a visible focus", async () => {
   } while (names.at(-1) !== "Message" && names.length < 20);
   await userEvent.keyboard("{Tab}");
   names.push(document.activeElement!.textContent!);
-  const top = ["Claw version 1, changed", "Settings", "Export STEP", "3D view", "Fit"];
+  const top = ["Claw version 1, changed", "Team", "Settings", "Export STEP", "3D view", "Fit"];
   expect(names).toEqual([...top, "Chat", "Keep", "Undo", "Message", "Model and speed: Claude Opus 5.5 Normal"]);
 });
 
@@ -627,8 +646,8 @@ test("once after opening, the app checks for a newer version, and shows it in th
   await expect.element(line).toHaveTextContent("FTC CAD 0.1.1 is available · Download");
   expect(page.getByRole("dialog").query()).toBeNull(); // not a pop-up
 
-  // From the keyboard: Download comes before Settings.
-  page.getByRole("button", { name: "Settings", exact: true }).element().focus();
+  // From the keyboard: Download comes before Team and Settings.
+  page.getByRole("button", { name: "Team", exact: true }).element().focus();
   await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
   await expect.element(line.getByRole("button", { name: "Download" })).toHaveFocus();
   await userEvent.keyboard("{Enter}");
@@ -689,7 +708,7 @@ test.for([
     const { left, right, top, bottom } = element.getBoundingClientRect();
     return left >= 0 && right <= width && top >= 0 && bottom <= height;
   };
-  const buttons = ["Download", "Settings", "Export STEP", "Keep", "Undo", "Send"].map((name) =>
+  const buttons = ["Download", "Team", "Settings", "Export STEP", "Keep", "Undo", "Send"].map((name) =>
     page.getByRole("button", { name, exact: true }).element(),
   );
   for (const element of [...buttons, page.getByRole("textbox", { name: "Message" }).element()]) {

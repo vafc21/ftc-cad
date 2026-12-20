@@ -6,6 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { JoinDialog, shownAddress } from "./components/JoinDialog";
 import { CHANGE_READY, ProjectMenu } from "./components/ProjectMenu";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { TeamScreen } from "./components/TeamScreen";
 import { UpdateLine } from "./components/UpdateLine";
 import { WelcomeDialog } from "./components/WelcomeDialog";
 import plate from "./lib/plate.py?raw";
@@ -32,7 +33,7 @@ export function App() {
   const [updates] = useState(() => new Updates());
   const { newer } = useSyncExternalStore(updates.subscribe, updates.getState);
   /** The dialog that is open. The name at the first start comes before any of them. */
-  const [dialog, setDialog] = useState<"settings" | "join" | null>(null);
+  const [dialog, setDialog] = useState<"settings" | "join" | "team" | null>(null);
   /**
    * Where the join dialog was opened from. Settings and the name at the first start are gone by the time
    * it closes, so the focus would be lost: it goes to the Settings button, or to the project button.
@@ -97,6 +98,10 @@ export function App() {
           {newer && <UpdateLine version={newer} onDownload={download} />}
         </p>
         <p className="quiet">Server: {SERVER[state.connection]}</p>
+        {/* Over the 3D view. When it closes, the focus comes back to this button. */}
+        <button type="button" disabled={state.url === undefined} onClick={() => setDialog("team")}>
+          Team
+        </button>
         <button
           type="button"
           ref={settingsButton}
@@ -160,6 +165,8 @@ export function App() {
             if (joinFrom.current === "start") document.querySelector<HTMLElement>("h1 .project")?.focus();
           }}
         />
+      ) : dialog === "team" ? (
+        <TeamScreen state={state} actions={workspace} onClose={() => setDialog(null)} />
       ) : (
         dialog === "settings" && (
           <SettingsDialog

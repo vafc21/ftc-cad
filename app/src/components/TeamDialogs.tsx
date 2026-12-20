@@ -1,0 +1,396 @@
+import { type ReactNode, type RefObject, type SyntheticEvent, useEffect, useId, useRef, useState } from "react";
+import { type Member, POSITIONS, POSITION_HELP, POSITION_WORDS, type Position, dayTime, seenText } from "../lib/team";
+import { firstName } from "./InviteDialog";
+
+/**
+ * React passes a dialog's close event on to the dialogs around it, which the browser doesn't: only
+ * the dialog's own close counts.
+ */
+export const isOwn = (event: SyntheticEvent) => event.target === event.currentTarget;
+
+/** One at a time: a press while it works does nothing. */
+function useOnce(): [boolean, <T>(work: () => Promise<T>) => Promise<T | undefined>] {
+  const [isBusy, setIsBusy] = useState(false);
+  const busy = useRef(false);
+  async function once<T>(work: () => Promise<T>): Promise<T | undefined> {
+    if (busy.current) return undefined;
+    busy.current = true;
+    setIsBusy(true);
+    try {
+      return await work();
+    } finally {
+      busy.current = false;
+      setIsBusy(false);
+    }
+  }
+  return [isBusy, once];
+}
+
+interface StepProps {
+  title: string;
+  /** Where the focus starts. */
+  focus: RefObject<HTMLElement | null>;
+  /** Escape, Cancel, or the step is over. */
+  onClose: () => void;
+  children?: ReactNode;
+  buttons: ReactNode;
+  problem?: string | null;
+}
+
+/**
+ * A 440 px dialog over the Team screen. Escape closes only this step, the one on top, as its Cancel
+ * does; the Team screen stays.
+ */
+export function Step({ title, focus, onClose, children, buttons, problem }: StepProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const id = useId();
+  useEffect(() => {
+    if (!dialog.current!.open) dialog.current!.showModal();
+    focus.current?.focus();
+  }, []);
+  return (
+    <dialog className="dialog" ref={dialog} aria-labelledby={id} onClose={(event) => isOwn(event) && onClose()}>
+      <h2 id={id}>{title}</h2>
+      <div className="scroll">
+        {children}
+        {problem != null && (
+          <p className="problem" role="alert">
+            {problem}
+          </p>
+        )}
+      </div>
+      <div className="buttons">{buttons}</div>
+    </dialog>
+  );
+}
+
+/** "Sam Lee is now a Mechanical lead." */
+export const positionSaid = (name: string, position: Position) =>
+  position === "none" ? `${name} has no position now.` : `${name} is now a ${POSITION_WORDS[position]}.`;
+
+/** The four positions as choices. Nothing changes until Change position is pressed. */
+export function ChangePosition({
+  person,
+  onChange,
+  onDone,
+  onClose,
+}: {
+  person: Member;
+  /** The server's sentence, or `null`. */
+  onChange: (position: Position) => Promise<string | null>;
+  onDone: (said: string) => void;
+  onClose: () => void;
+}) {
+  const id = useId();
+  const [chosen, setChosen] = useState<Position>(person.position);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [isBusy, once] = useOnce();
+  const first = useRef<HTMLInputElement>(null);
+
+  async function change() {
+    if (chosen === person.position) return onClose();
+    const answer = await once(() => onChange(chosen));
+    if (answer === undefined) return;
+    if (answer !== null) return setProblem(answer);
+    onDone(positionSaid(person.name, chosen));
+  }
+
+  return (
+    <Step
+      title={`${person.name}'s position`}
+      focus={first}
+      onClose={onClose}
+      problem={problem}
+      buttons={
+        <>
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void change()}>
+            {isBusy ? "Changing…" : "Change position"}
+          </button>
+        </>
+      }
+    >
+      <fieldset className="choices">
+        <legend className="for-readers">Position</legend>
+        {POSITIONS.map((position) => (
+          <div className="choice" key={position}>
+            <input
+              ref={position === person.position ? first : undefined}
+              type="radio"
+              id={`${id}-${position}`}
+              name={`${id}-position`}
+              value={position}
+              checked={chosen === position}
+              onChange={() => {
+                setChosen(position);
+                setProblem(null);
+              }}
+              aria-describedby={`${id}-${position}-help`}
+            />
+            <label htmlFor={`${id}-${position}`}>{POSITION_WORDS[position]}</label>
+            <span className="help" id={`${id}-${position}-help`}>
+              {POSITION_HELP[position]}
+            </span>
+          </div>
+        ))}
+      </fieldset>
+    </Step>
+  );
+}
+
+/** Each laptop with when it was last seen, and Remove, which asks first. */
+export function Laptops({
+  person,
+  onRemove,
+  onClose,
+}: {
+  person: Member;
+  onRemove: (laptopId: string) => Promise<string | null>;
+  onClose: () => void;
+}) {
+  const done = useRef<HTMLButtonElement>(null);
+  const sure = useRef<HTMLButtonElement>(null);
+  const [asked, setAsked] = useState<{ id: string; name: string } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [isBusy, once] = useOnce();
+  const laptops = person.laptops ?? [];
+
+  /** Back to the list, with the focus on that laptop's Remove, or on Done. */
+  function back(focusOn: string | null) {
+    setAsked(null);
+    requestAnimationFrame(() => (focusOn ? document.getElementById(focusOn) : done.current)?.focus());
+  }
+
+  async function remove(laptop: { id: string; name: string }) {
+    const answer = await once(() => onRemove(laptop.id));
+    if (answer === undefined) return;
+    if (answer !== null) return setProblem(answer);
+    setProblem(null);
+    back(null);
+  }
+
+  return (
+    <Step
+      title={`Laptops of ${person.name}`}
+      focus={done}
+      onClose={onClose}
+      buttons={
+        <button type="button" ref={done} className="primary" onClick={onClose}>
+          Done
+        </button>
+      }
+    >
+      {laptops.length === 0 ? (
+        <p>No laptops.</p>
+      ) : (
+        <ul className="laptops">
+          {laptops.map(({ id, name, seenAt }) => (
+            <li key={id}>
+              <span>
+                {name}, {seenText(seenAt, Date.now())}
+              </span>
+              <button type="button" id={`laptop-remove-${id}`} aria-label={`Remove ${name}`} onClick={() => setAsked({ id, name })}>
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {asked && (
+        // It can't be undone, so it asks, with the focus on Cancel.
+        <Step
+          title={`Remove ${asked.name}? It will need a new code to join again.`}
+          focus={sure}
+          onClose={() => back(`laptop-remove-${asked.id}`)}
+          problem={problem}
+          buttons={
+            <>
+              <button type="button" ref={sure} onClick={() => back(`laptop-remove-${asked.id}`)}>
+                Cancel
+              </button>
+              <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void remove(asked)}>
+                {isBusy ? "Removing…" : "Remove"}
+              </button>
+            </>
+          }
+        />
+      )}
+    </Step>
+  );
+}
+
+/** "Sam's 2 laptops stop working." */
+function whatStops(person: Member): string {
+  const first = firstName(person.name);
+  const count = person.laptops?.length ?? 0;
+  if (count > 1) return `${first}'s ${count} laptops stop working. `;
+  if (count === 1) return `${first}'s laptop stops working. `;
+  return person.code ? `${first}'s invite stops working. ` : "";
+}
+
+/** Asks first, with the focus on Cancel, and says what stays. */
+export function RemovePerson({
+  person,
+  onRemove,
+  onDone,
+  onClose,
+}: {
+  person: Member;
+  onRemove: () => Promise<string | null>;
+  onDone: (said: string) => void;
+  onClose: () => void;
+}) {
+  const cancel = useRef<HTMLButtonElement>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [isBusy, once] = useOnce();
+
+  async function remove() {
+    const answer = await once(onRemove);
+    if (answer === undefined) return;
+    if (answer !== null) return setProblem(answer);
+    onDone(`${person.name} is no longer on the team.`);
+  }
+
+  return (
+    <Step
+      title={`Remove ${person.name} from the team?`}
+      focus={cancel}
+      onClose={onClose}
+      problem={problem}
+      buttons={
+        <>
+          <button type="button" ref={cancel} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void remove()}>
+            {isBusy ? "Removing…" : `Remove ${person.name}`}
+          </button>
+        </>
+      }
+    >
+      <p>
+        {whatStops(person)}
+        {firstName(person.name)}'s versions, requests and approvals stay in History.
+      </p>
+    </Step>
+  );
+}
+
+/** A mentor renames anyone but the owner and themselves. */
+export function Rename({
+  person,
+  onRename,
+  onDone,
+  onClose,
+}: {
+  person: Member;
+  onRename: (name: string) => Promise<string | null>;
+  onDone: (said: string) => void;
+  onClose: () => void;
+}) {
+  const id = useId();
+  const field = useRef<HTMLInputElement>(null);
+  const [name, setName] = useState(person.name);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [isBusy, once] = useOnce();
+
+  async function rename() {
+    const answer = await once(() => onRename(name));
+    if (answer === undefined) return;
+    if (answer !== null) {
+      setProblem(answer);
+      return field.current?.focus();
+    }
+    onDone(`${person.name} is now called ${name.trim()}.`);
+  }
+
+  return (
+    <Step
+      title={`Rename ${person.name}`}
+      focus={field}
+      onClose={onClose}
+      buttons={
+        <>
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void rename()}>
+            {isBusy ? "Renaming…" : "Rename"}
+          </button>
+        </>
+      }
+    >
+      <label className="field">
+        Name
+        <input
+          ref={field}
+          value={name}
+          onChange={(event) => {
+            setName(event.target.value);
+            setProblem(null);
+          }}
+          onKeyDown={(event) => event.key === "Enter" && void rename()}
+          autoComplete="off"
+          spellCheck={false}
+          aria-invalid={problem !== null}
+          aria-describedby={problem === null ? undefined : `${id}-problem`}
+        />
+      </label>
+      {problem !== null && (
+        <p className="problem" id={`${id}-problem`} role="alert">
+          {problem}
+        </p>
+      )}
+    </Step>
+  );
+}
+
+/** The team's changes, newest first, as the server gives them. Nothing in it is ever deleted. */
+export function WhatChanged({ load, onClose }: { load: () => Promise<{ at: string; text: string }[]>; onClose: () => void }) {
+  const close = useRef<HTMLButtonElement>(null);
+  const [changes, setChanges] = useState<{ at: string; text: string }[] | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  useEffect(() => {
+    let isOn = true;
+    load().then(
+      (loaded) => isOn && setChanges(loaded),
+      (error: unknown) => isOn && setProblem(error instanceof Error ? error.message : String(error)),
+    );
+    return () => {
+      isOn = false;
+    };
+  }, []);
+
+  const now = Date.now();
+  return (
+    <Step
+      title="What changed"
+      focus={close}
+      onClose={onClose}
+      problem={problem}
+      buttons={
+        <button type="button" ref={close} onClick={onClose}>
+          Close
+        </button>
+      }
+    >
+      {/* Always there, so that screen readers read out what comes into it. */}
+      <p className="quiet" role="status">
+        {changes === null && problem === null && "Getting the changes…"}
+        {changes?.length === 0 && "Nothing has changed yet."}
+      </p>
+      {changes && changes.length > 0 && (
+        <ul className="changes">
+          {changes.map(({ at, text }, index) => (
+            <li key={index}>
+              {text}, {dayTime(Date.parse(at), now)}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Step>
+  );
+}
