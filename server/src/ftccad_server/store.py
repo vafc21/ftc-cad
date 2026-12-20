@@ -312,6 +312,8 @@ NOBODY = "Nobody like that is on the team."
 REMOVED_LAPTOP = "This laptop was removed from the team. Ask a mentor for a new code."
 WRONG_CODE = "This code isn't right. Check it, or ask a mentor for a new one."
 BAD_KEY = "This laptop's key can't be used. Try again."
+OWN_NAME = "Ask a mentor or the Jetson to change your name."
+SEEN_EVERY = timedelta(minutes=1)
 
 _CALLER = ("SELECT l.id, l.name, p.id, p.name, p.position, p.ai, p.is_owner FROM laptops l "
            "JOIN people p ON p.id = l.person_id WHERE l.removed_at IS NULL AND p.removed_at IS NULL AND ")
@@ -560,8 +562,15 @@ class Store:
         return self.caller(laptop_id) is not None
 
     def seen(self, laptop_id: str, now: datetime) -> None:
+        """Written at most once a minute per laptop (and again if the clock went back), so that every
+        request doesn't take the write lock."""
+        at, stale = _iso(now), _iso(now - SEEN_EVERY)
+        when = "id=? AND removed_at IS NULL AND (seen_at IS NULL OR seen_at <= ? OR seen_at > ?)"
+        with self._tx(write=False) as db:
+            if db.execute(f"SELECT 1 FROM laptops WHERE {when}", (laptop_id, stale, at)).fetchone() is None:
+                return
         with self._tx() as db:
-            db.execute("UPDATE laptops SET seen_at=? WHERE id=? AND removed_at IS NULL", (_iso(now), laptop_id))
+            db.execute(f"UPDATE laptops SET seen_at=? WHERE {when}", (at, laptop_id, stale, at))
 
     # the team: every rule is checked inside the one write transaction of the change
 
@@ -712,6 +721,8 @@ class Store:
             self._need_mentor(actor)
             person = self._person(db, person_id)
             self._not_owner(actor, person)
+            if actor is not None and actor.person_id == person_id:   # nobody renames themselves in the app
+                raise TeamRefused("rights", OWN_NAME)
             name = self._free_name(db, name, person_id)
             if name == person["name"]:
                 return

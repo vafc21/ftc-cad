@@ -603,3 +603,30 @@ def test_seen_is_kept_per_laptop_and_shown_per_person(store):
                                  "seen_at": "2026-12-19T11:00:00+00:00"}]
     assert entry["seen_at"] == "2026-12-19T11:00:00+00:00"
     assert store.team(NOW)[0]["name"] == "Vlad"
+
+
+def test_nobody_renames_themselves_in_the_app(store):
+    vlad, rivera, sam = make_team(store)
+    assert str(refused("rights", store.rename, rivera.person_id, "Ms. R", rivera)) == \
+        "Ask a mentor or the Jetson to change your name."
+    assert str(refused("rights", store.rename, sam.person_id, "Sam L.", sam)) == NOT_MENTOR
+    store.set_position(sam.person_id, "mentor", JETSON)
+    store.rename(rivera.person_id, "Ms. R", store.caller(sam.laptop_id))   # a mentor renames someone else
+    store.rename(rivera.person_id, "Ms. Rivera", JETSON)
+    assert store.caller(rivera.laptop_id).name == "Ms. Rivera"
+
+
+def test_seen_is_written_at_most_once_a_minute(store):
+    vlad, rivera, sam = make_team(store)   # joined at NOW: seen then
+
+    def seen_at():
+        return person(store, sam.person_id)["laptops"][0]["seen_at"]
+
+    store.seen(sam.laptop_id, NOW + timedelta(seconds=59))
+    assert seen_at() == "2026-12-19T10:00:00+00:00"
+    store.seen(sam.laptop_id, NOW + timedelta(seconds=60))
+    assert seen_at() == "2026-12-19T10:01:00+00:00"
+    store.seen(sam.laptop_id, NOW + timedelta(seconds=90))
+    assert seen_at() == "2026-12-19T10:01:00+00:00"
+    store.seen(sam.laptop_id, NOW)   # the clock went back: written again
+    assert seen_at() == "2026-12-19T10:00:00+00:00"
