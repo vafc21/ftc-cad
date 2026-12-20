@@ -3,6 +3,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import "../App.css";
+import type { Joined } from "../state/workspace";
 import { JoinDialog } from "./JoinDialog";
 
 type Props = ComponentProps<typeof JoinDialog>;
@@ -19,7 +20,7 @@ const WRONG_CODE = "This code isn't right. Check it, or ask a mentor for a new o
 beforeEach(() => {
   check.mockReset().mockResolvedValue({ name: "Sam Lee", position: "builder" });
   leaves.mockReset().mockResolvedValue(null);
-  join.mockReset().mockResolvedValue(null);
+  join.mockReset().mockResolvedValue({ name: "Sam Lee", position: "builder", laptopName: "Sam's laptop" });
   joined.mockReset();
   close.mockReset();
 });
@@ -80,6 +81,7 @@ test("the laptop's name can be changed before joining, and goes with the join", 
   await address.fill("100.104.22.23");
   await code.fill("KD7F-QX3M-PW9T");
   await checkButton.click();
+  join.mockResolvedValue({ name: "Sam Lee", position: "builder", laptopName: "Sam's desktop" });
   await joinButton.click();
   expect(join).toHaveBeenCalledExactlyOnceWith("100.104.22.23", "KD7F-QX3M-PW9T", "Sam's desktop");
   expect(joined).toHaveBeenCalledExactlyOnceWith("You joined as Sam Lee, Builder, on Sam's desktop.");
@@ -95,13 +97,21 @@ test("a laptop that joined before keeps its name: there is nothing to change", a
 test("Join says who joined and closes", async () => {
   await checked();
   await joinButton.click();
-  expect(join).toHaveBeenCalledExactlyOnceWith("100.104.22.23", "KD7F-QX3M-PW9T", "Sam's laptop");
+  // Not changed here: the workspace picks the name, so that one from another server never goes along.
+  expect(join).toHaveBeenCalledExactlyOnceWith("100.104.22.23", "KD7F-QX3M-PW9T", undefined);
   expect(joined).toHaveBeenCalledExactlyOnceWith("You joined as Sam Lee, Builder, on Sam's laptop.");
   await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
 });
 
+test("who joined is said as the server answered, also when it named the laptop otherwise", async () => {
+  join.mockResolvedValue({ name: "Sam Lee", position: "lead", laptopName: "Sam's laptop 2" });
+  await checked();
+  await joinButton.click();
+  expect(joined).toHaveBeenCalledExactlyOnceWith("You joined as Sam Lee, Mechanical lead, on Sam's laptop 2.");
+});
+
 test("Join reads Joining… while the join is out, and a second press starts nothing", async () => {
-  let answer!: (problem: null) => void;
+  let answer!: (joined: Joined) => void;
   join.mockReturnValue(new Promise((resolve) => (answer = resolve)));
   await checked();
   await joinButton.click();
@@ -111,7 +121,7 @@ test("Join reads Joining… while the join is out, and a second press starts not
   await joining.click({ force: true }); // greyed out, but it can still be pressed
   await userEvent.keyboard("{Enter}");
   expect(join).toHaveBeenCalledOnce();
-  answer(null);
+  answer({ name: "Sam Lee", position: "builder", laptopName: "Sam's laptop" });
   await vi.waitFor(() => expect(joined).toHaveBeenCalledOnce());
 });
 

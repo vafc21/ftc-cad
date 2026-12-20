@@ -448,6 +448,49 @@ test("Not now leaves the laptop working alone, and the panel offers the code aga
   expect(page.getByRole("dialog", { name: "Settings" }).query()).toBeNull();
 });
 
+test("closing the join dialog that came from Settings gives the focus to the Settings button", async () => {
+  settings = { ...settings, url: null, key: null };
+  await render(<App />);
+  const settingsButton = page.getByRole("button", { name: "Settings", exact: true });
+  await settingsButton.click();
+  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Join with a code" }).click();
+  await expect.element(joinDialog).toBeVisible();
+  await page.getByRole("button", { name: "Not now" }).click();
+  await expect.element(settingsButton).toHaveFocus();
+  await settingsButton.click();
+  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Join with a code" }).click();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(joinDialog).not.toBeInTheDocument();
+  await expect.element(settingsButton).toHaveFocus();
+});
+
+test("closing the join dialog of the first start gives the focus to the project button", async () => {
+  settings = { ...settings, url: null, key: null, name: null };
+  await render(<App />);
+  await expect.element(page.getByRole("textbox", { name: "What's your name?" })).toHaveFocus();
+  await userEvent.keyboard("Sam{Enter}");
+  await expect.element(joinDialog).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(joinDialog).not.toBeInTheDocument();
+  await expect.element(projectButton).toHaveFocus();
+});
+
+test("after joining, the status line says what the server answered", async () => {
+  settings = { ...settings, url: null, key: null };
+  server.codes[CODE] = { name: "Sam Lee", position: "builder" };
+  const answer = { name: "Sam Lee", position: "builder", ai: false, is_owner: false, laptop_name: "Vlad's laptop 2" };
+  // The first request is the check; the second, the join, is answered with a name the server picked.
+  let joins = 0;
+  server.intercept = (request) => (request === "POST /join" && ++joins === 2 ? json(200, answer) : null);
+  await render(<App />);
+  await page.getByRole("complementary").getByRole("button", { name: "Join with a code" }).click();
+  await page.getByRole("textbox", { name: "Server address" }).fill(server.address);
+  await page.getByRole("textbox", { name: "Code" }).fill(CODE);
+  await page.getByRole("button", { name: "Check the code" }).click();
+  await page.getByRole("button", { name: "Join", exact: true }).click();
+  await expect.element(page.getByRole("status").filter({ hasText: "You joined as Sam Lee, Builder, on Vlad's laptop 2." })).toBeVisible();
+});
+
 test("Remove this laptop asks first, and then the laptop works alone with its name", async () => {
   await opened();
   await page.getByRole("button", { name: "Settings", exact: true }).click();

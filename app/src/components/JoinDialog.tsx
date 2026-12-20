@@ -1,13 +1,13 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
-import { POSITION_WORDS, type Position, laptopNameFor, normalizeCode } from "../lib/team";
-import type { CodeCheck, JoinProblem } from "../state/workspace";
+import { POSITION_WORDS, type Position, normalizeCode } from "../lib/team";
+import type { CodeCheck, JoinProblem, Joined } from "../state/workspace";
 
 interface Props {
   /** To start from, as `shownAddress` writes it. */
   address: string;
   /** The name typed at the first start. */
   name: string | null;
-  /** The name this laptop gets, or keeps on the server it joined before. */
+  /** The name this laptop gets, or keeps on the server it joined before, as far as the app can tell. */
   laptopName: string;
   /** Until the laptop has joined, its name can be changed here. */
   canRename: boolean;
@@ -15,7 +15,11 @@ interface Props {
   onCheck: (address: string, code: string) => Promise<CodeCheck>;
   /** The question to ask before joining there, or `null`. */
   onLeaves: (address: string) => Promise<string | null>;
-  onJoin: (address: string, code: string, laptopName: string) => Promise<JoinProblem | null>;
+  /**
+   * `laptopName` only when the user changed it here; otherwise the workspace picks it, so that a name
+   * from one server never goes to another one.
+   */
+  onJoin: (address: string, code: string, laptopName?: string) => Promise<Joined | JoinProblem>;
   /** After the join, with the sentence that says who joined, for the status line. */
   onJoined: (said: string) => void;
   onClose: () => void;
@@ -107,12 +111,11 @@ export function JoinDialog(props: Props) {
         const asked = await onLeaves(address);
         if (asked !== null) return setQuestion(asked);
       }
-      const named = laptopName.trim();
-      const found = await onJoin(address, code, named);
-      if (found !== null) return show(found);
-      const person = who!;
+      const answer = await onJoin(address, code, isRenaming ? laptopName.trim() : undefined);
+      if ("problem" in answer) return show(answer);
       dialog.current?.close();
-      onJoined(`You joined as ${person.name}, ${POSITION_WORDS[person.position]}, on ${named || laptopNameFor(person.name)}.`);
+      // As the server answered: it may have named the laptop otherwise, as "Sam's laptop 2".
+      onJoined(`You joined as ${answer.name}, ${POSITION_WORDS[answer.position]}, on ${answer.laptopName}.`);
     });
   }
 

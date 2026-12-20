@@ -21,7 +21,7 @@ import {
   savedSettings,
 } from "../testingServer";
 import { shownSource } from "./session";
-import { REMOVED_HERE, Workspace, openSession, whyNotSend } from "./workspace";
+import { type JoinProblem, REMOVED_HERE, Workspace, openSession, whyNotSend } from "./workspace";
 
 const CALL = "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36";
 const ODD = 'Say "hi"\nto the café 🤖 </script>';
@@ -1249,7 +1249,7 @@ test("another address asks first if something would leave the screen, and then s
   expect(workspace.getState().sessions[CLAW]).toMatchObject({ draft: "my long message", proposal: {} });
   expect(settings.url).not.toBe(OTHER);
 
-  expect(await joinAgain(OTHER)).toBeNull();
+  expect(await joinAgain(OTHER)).not.toHaveProperty("problem");
   expect(workspace.getState().sessions).toEqual({});
   await seconds(0);
   expect(server.openSockets).toBe(1);
@@ -1260,7 +1260,7 @@ test("another address needs no question if nothing is lost", async () => {
   await started();
   server.address = OTHER;
   expect(await workspace.leavesScreen(OTHER)).toBeNull();
-  expect(await joinAgain(OTHER)).toBeNull();
+  expect(await joinAgain(OTHER)).not.toHaveProperty("problem");
   await seconds(0);
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
 });
@@ -1269,7 +1269,7 @@ test("a new key keeps the open change and the typed message, and Keep does not n
   await proposed();
   workspace.type("my long message");
   server.close(1008); // the laptop was removed
-  expect(await joinAgain()).toBeNull();
+  expect(await joinAgain()).not.toHaveProperty("problem");
   await seconds(60); // the server has nothing for the new key
   expect(session()).toMatchObject({ draft: "my long message", proposal: { source: "claw new" } });
   await workspace.keep();
@@ -1326,7 +1326,7 @@ test("a removed laptop connects again after joining with a code", async () => {
   server.isRemoved = true;
   await started();
   expect(workspace.getState().connection).toBe("bad_key");
-  expect(await joinAgain()).toBeNull();
+  expect(await joinAgain()).not.toHaveProperty("problem");
   await seconds(0);
   expect(workspace.getState()).toMatchObject({ connection: "on", openId: CLAW });
 });
@@ -1360,7 +1360,7 @@ test("a project that was still opening does not open on another server", async (
   server.address = OTHER;
   const joining = joinAgain(OTHER);
   await seconds(0);
-  expect(await joining).toBeNull();
+  expect(await joining).not.toHaveProperty("problem");
   answer();
   await seconds(0);
   expect(workspace.getState().openId).toBeNull();
@@ -1368,7 +1368,7 @@ test("a project that was still opening does not open on another server", async (
 
 test("joining the same server again keeps an open change", async () => {
   await proposed();
-  expect(await joinAgain()).toBeNull();
+  expect(await joinAgain()).not.toHaveProperty("problem");
   await seconds(0);
   expect(workspace.getState().connection).toBe("on");
   expect(server.openSockets).toBe(1);
@@ -1426,7 +1426,7 @@ test("joining makes the key in Rust and the key is never in the state", async ()
   server.codes[CODE] = { name: "Sam Lee", position: "builder" };
   await started();
   expect(await workspace.checkCode(server.address, "kd7f qx3m pw9t")).toEqual({ name: "Sam Lee", position: "builder" });
-  expect(await workspace.join(server.address, "kd7f qx3m pw9t")).toBeNull();
+  expect(await workspace.join(server.address, "kd7f qx3m pw9t")).not.toHaveProperty("problem");
   expect(joinLog()).toEqual(["POST /join", "begin_join", "POST /join", "finish_join"]);
   const [check, join] = server.joins;
   expect(check).toEqual({ code: "kd7f qx3m pw9t", check: true });
@@ -1448,7 +1448,7 @@ test("a cut-off join is sent again with the same hash", async () => {
   expect(laptop.pending).not.toBeNull();
   expect(settings.key).toBeNull();
   server.intercept = () => null;
-  expect(await workspace.join(server.address, "KD7F-QX3M-PW9T")).toBeNull();
+  expect(await workspace.join(server.address, "KD7F-QX3M-PW9T")).not.toHaveProperty("problem");
   const [first, again] = server.joins;
   expect(again.key_hash).toBe(first.key_hash);
   expect(joinLog()).toEqual(["begin_join", "POST /join", "begin_join", "POST /join", "finish_join"]);
@@ -1460,7 +1460,7 @@ test("a laptop that had a key sends it as old_key", async () => {
   const oldKey = server.key;
   server.codes[CODE] = { name: "Sam Lee", position: "builder" };
   await started();
-  expect(await workspace.join(server.address, CODE)).toBeNull();
+  expect(await workspace.join(server.address, CODE)).not.toHaveProperty("problem");
   expect(server.joins[0]).toMatchObject({ laptop_name: "Vlad's laptop", old_key: oldKey });
   await seconds(0);
   expect(workspace.getState()).toMatchObject({ connection: "on", me: { name: "Sam Lee" } });
@@ -1470,9 +1470,35 @@ test("a laptop that had a key sends it as old_key", async () => {
   server.address = "http://100.101.102.103:8787";
   server.codes.ABCD1234EFGH = { name: "Sam Lee", position: "builder" };
   const keyNow = settings.key;
-  expect(await workspace.join(server.address, "ABCD-1234-EFGH")).toBeNull();
+  expect(await workspace.join(server.address, "ABCD-1234-EFGH")).not.toHaveProperty("problem");
   expect(server.joins[1]).not.toHaveProperty("old_key");
   expect(JSON.stringify(server.joins[1])).not.toContain(keyNow);
+});
+
+test("a join gives who joined as the server answered, with the laptop name it picked", async () => {
+  settings = { ...settings, url: null, key: null, name: "Sam" };
+  await started();
+  const answer = { name: "Sam Lee", position: "builder", ai: false, is_owner: false, laptop_name: "Sam's laptop 2" };
+  server.intercept = (request) => (request === "POST /join" ? json(200, answer) : null);
+  expect(await workspace.join(server.address, CODE)).toEqual({ name: "Sam Lee", position: "builder", laptopName: "Sam's laptop 2" });
+  expect(JSON.parse(server.lastRequest!.body).laptop_name).toBe("Sam's laptop"); // what was asked for
+});
+
+test("this laptop's name on one server never goes to another one", async () => {
+  settings = { ...settings, name: "Vlad" };
+  server.person = { ...server.person, laptop_name: "Vlad's laptop 2" };
+  await started();
+  expect(workspace.getState().me?.laptopName).toBe("Vlad's laptop 2");
+  server.codes[CODE] = { name: "Vlad", position: "mentor" };
+  expect(await workspace.join(server.address, CODE)).not.toHaveProperty("problem");
+  expect(server.joins.at(-1).laptop_name).toBe("Vlad's laptop 2"); // the same server keeps it
+
+  server.address = OTHER;
+  server.codes.ABCD1234EFGH = { name: "Vlad", position: "mentor" };
+  expect(await workspace.join(OTHER, "ABCD-1234-EFGH")).not.toHaveProperty("problem");
+  expect(server.joins.at(-1).laptop_name).toBe("Vlad's laptop"); // made from the name, as on a first join
+  server.codes.ABCD1234EFGJ = { name: "Vlad", position: "mentor" };
+  expect(await workspace.join(OTHER, "ABCD-1234-EFGJ", " Shop laptop ")).toMatchObject({ laptopName: "Shop laptop" }); // chosen
 });
 
 test("an unreachable server is a problem of the address, not a wrong code", async () => {
@@ -1519,7 +1545,7 @@ test("a wait or a refused address keeps the join's key for the same code", async
   ] as const) {
     server.intercept = (request) => (request === "POST /join" ? json(status, body) : null);
     const answer = await workspace.join(server.address, CODE);
-    expect(answer?.field, String(status)).toBe({ 429: "code", 403: "address", 503: undefined }[status]);
+    expect((answer as JoinProblem).field, String(status)).toBe({ 429: "code", 403: "address", 503: undefined }[status]);
     expect(laptop.pending, String(status)).not.toBeNull();
     hashes.add(JSON.parse(server.lastRequest!.body).key_hash);
   }
@@ -1533,8 +1559,8 @@ test("a second press while a join is out does nothing", async () => {
   await started();
   const first = workspace.join(server.address, CODE);
   const second = workspace.join(server.address, CODE);
-  expect(await second).toBeNull();
-  expect(await first).toBeNull();
+  expect(await second).not.toHaveProperty("problem");
+  expect(await first).not.toHaveProperty("problem");
   expect(joinLog()).toEqual(["begin_join", "POST /join", "finish_join"]);
 });
 

@@ -78,6 +78,13 @@ export interface JoinProblem {
   field?: "address" | "code";
 }
 
+/** Who this laptop joined as, by the server's answer: it may give the laptop another name. */
+export interface Joined {
+  name: string;
+  position: Position;
+  laptopName: string;
+}
+
 /** Whose code it is, or why it can't be used. */
 export type CodeCheck = { name: string; position: Position } | JoinProblem;
 
@@ -188,7 +195,7 @@ export class Workspace {
   /** The last job that ended, until the usage was read after it. `cli` is the program that ran it. */
   #lastEnd: { at: number; cli?: string } | null = null;
   /** The join that is on its way. There is one at a time. */
-  #joining: Promise<JoinProblem | null> | null = null;
+  #joining: Promise<Joined | JoinProblem> | null = null;
 
   constructor(tools: Pick<ToolDeps, "runDesign" | "takePictures"> = { runDesign, takePictures }) {
     this.#tools = { ...tools, lastRuns: new Map() };
@@ -296,13 +303,17 @@ export class Workspace {
    * Joins with a code: this laptop makes its key in Rust, the server ties its SHA-256 to the code's
    * person, and the key becomes this laptop's. A second press while a join is on its way does nothing.
    */
-  join(address: string, code: string, laptopName?: string): Promise<JoinProblem | null> {
+  join(address: string, code: string, laptopName?: string): Promise<Joined | JoinProblem> {
     this.#joining ??= this.#join(address, code, laptopName?.trim()).finally(() => (this.#joining = null));
     return this.#joining;
   }
 
-  /** `chosenName`: the laptop's name as the user changed it before joining. */
-  async #join(address: string, code: string, chosenName?: string): Promise<JoinProblem | null> {
+  /**
+   * `chosenName`: the laptop's name as the user changed it before joining. Without it, the name this
+   * laptop has on the same server, or else one made from the user's name: a name from another server
+   * never goes to a new one.
+   */
+  async #join(address: string, code: string, chosenName?: string): Promise<Joined | JoinProblem> {
     let url: string;
     try {
       url = await checkServer(address);
@@ -321,8 +332,11 @@ export class Workspace {
     const oldKey = isSameServer ? this.#key : null;
     const laptopName =
       chosenName || ((isSameServer ? me?.laptopName : undefined) ?? (name === null ? "" : laptopNameFor(name)));
+    let joined: Joined;
     try {
-      await joinTeam(url, { code, laptop_name: laptopName, key_hash: keyHash, ...(oldKey === null ? {} : { old_key: oldKey }) });
+      const body = { code, laptop_name: laptopName, key_hash: keyHash, ...(oldKey === null ? {} : { old_key: oldKey }) };
+      const { name: person, position, laptopName: named } = await joinTeam(url, body);
+      joined = { name: person, position, laptopName: named };
     } catch (error) {
       if (!(error instanceof JoinError)) return { problem: APP_PROBLEM };
       // A definite no: that key will never be used. Without an answer, after a wait, or from an address
@@ -337,7 +351,7 @@ export class Workspace {
       return { problem: typeof error === "string" ? error : APP_PROBLEM }; // the pending key stays for another try
     }
     this.#switchTo(settings);
-    return null;
+    return joined;
   }
 
   // ---- the team; a returned text is the server's sentence ----

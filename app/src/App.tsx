@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import "./App.css";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { Design, type ExportState, type View } from "./components/Design";
@@ -33,6 +33,17 @@ export function App() {
   const { newer } = useSyncExternalStore(updates.subscribe, updates.getState);
   /** The dialog that is open. The name at the first start comes before any of them. */
   const [dialog, setDialog] = useState<"settings" | "join" | null>(null);
+  /**
+   * Where the join dialog was opened from. Settings and the name at the first start are gone by the time
+   * it closes, so the focus would be lost: it goes to the Settings button, or to the project button.
+   * From the panel, the dialog gives it back to the panel's button itself.
+   */
+  const joinFrom = useRef<"settings" | "start" | "panel">("panel");
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const openJoin = (from: "settings" | "start" | "panel") => {
+    joinFrom.current = from;
+    setDialog("join");
+  };
   /** Who joined last, for the status line. */
   const [joined, setJoined] = useState<string | null>(null);
   const [exported, setExported] = useState<ExportState | null>(null);
@@ -86,7 +97,12 @@ export function App() {
           {newer && <UpdateLine version={newer} onDownload={download} />}
         </p>
         <p className="quiet">Server: {SERVER[state.connection]}</p>
-        <button type="button" disabled={state.url === undefined} onClick={() => setDialog("settings")}>
+        <button
+          type="button"
+          ref={settingsButton}
+          disabled={state.url === undefined}
+          onClick={() => setDialog("settings")}
+        >
           Settings
         </button>
       </header>
@@ -114,7 +130,7 @@ export function App() {
         state={state}
         workspace={workspace}
         view={view}
-        onJoin={() => setDialog("join")}
+        onJoin={() => openJoin("panel")}
         onProjects={openProjects}
       />
 
@@ -123,7 +139,7 @@ export function App() {
           name={state.me?.name ?? ""}
           onSave={(name) => workspace.saveName(name)}
           // A laptop that has a key from before is already on the team.
-          onDone={() => setDialog(workspace.getState().hasKey ? null : "join")}
+          onDone={() => (workspace.getState().hasKey ? setDialog(null) : openJoin("start"))}
         />
       ) : dialog === "join" ? (
         <JoinDialog
@@ -138,14 +154,18 @@ export function App() {
             setJoined(said);
             setTimeout(() => openProjects(false)); // once the dialog is closed
           }}
-          onClose={() => setDialog(null)}
+          onClose={() => {
+            setDialog(null);
+            if (joinFrom.current === "settings") settingsButton.current?.focus();
+            if (joinFrom.current === "start") document.querySelector<HTMLElement>("h1 .project")?.focus();
+          }}
         />
       ) : (
         dialog === "settings" && (
           <SettingsDialog
             state={state}
             onSaveName={(name) => workspace.saveName(name)}
-            onJoin={() => setDialog("join")}
+            onJoin={() => openJoin("settings")}
             onMyCode={() => workspace.myCode()}
             onCancelMyCode={() => workspace.cancelMyCode()}
             onRemoveMyLaptop={(laptopId) => workspace.removeMyLaptop(laptopId)}
