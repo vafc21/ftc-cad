@@ -100,10 +100,12 @@ export function App() {
         <p className="quiet joined" role="status">
           {state.hasKey && joined}
         </p>
-        <p className="quiet release" role="status">
-          {newer && <UpdateLine version={newer} onDownload={download} />}
-        </p>
-        <p className="server" data-connection={state.connection}>Server: {SERVER[state.connection]}</p>
+        <div className="notices">
+          <p className="quiet release" role="status">
+            {newer && <UpdateLine version={newer} onDownload={download} />}
+          </p>
+          <p className="server" data-connection={state.connection}>Server: {SERVER[state.connection]}</p>
+        </div>
         {/* Over the 3D view. When it closes, the focus comes back to this button. */}
         <button type="button" className="tool" aria-disabled={loading || undefined}
           aria-describedby={loading ? "opening" : undefined} onClick={() => !loading && setDialog("team")}>

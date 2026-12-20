@@ -1,7 +1,7 @@
 import { type KeyboardEvent, useRef } from "react";
 import { flushSync } from "react-dom";
 import type { FailureText } from "../lib/failure";
-import { type Job, type SessionState, isBusy, isFinal } from "../state/session";
+import { type Job, type SessionState, isFinal } from "../state/session";
 import {
   NOT_JOINED,
   REMOVED_HERE,
@@ -180,8 +180,6 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
   else if (whyNoAi !== null) sendWhy = "ai-why";
   else if (hint !== null) sendWhy = "send-hint";
   else if (isUnavailable) sendWhy = "send-why";
-  // Like the hint, a reason waits for text, unless the message itself is still on its way.
-  const sendWhyText = (hasText || isBusy(session) ? blocked : null) ?? PLACEHOLDER;
 
   function sendWithEnter(event: KeyboardEvent) {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -256,10 +254,10 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
         >
           Send<Icon name="send" />
         </button>
-        {/* Not on screen: the reason that waits for text, or the box's own words while it is empty. */}
+        {/* Use the placeholder only when the empty draft is the sole reason Send is unavailable. */}
         {sendWhy === "send-why" && (
           <span hidden id="send-why">
-            {sendWhyText}
+            {blocked ?? PLACEHOLDER}
           </span>
         )}
       </div>

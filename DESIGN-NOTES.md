@@ -38,10 +38,12 @@ on grouped controls and 12 px on panels. Floating menus and sheets cast short sh
 ## Workspace
 
 - The 54 px top bar holds identity, project and version, pending work, updates, server,
-  Team, Settings and STEP export. The joined message yields space first.
-- The upper left disclosure shows the current assembly and measured part names. Wide
-  windows also show each part's dimensions. The list tracks the file drawn by the viewer.
-  It scrolls independently and folds away for close inspection. Fit stays opposite it.
+  Team, Settings and STEP export. The joined message yields space first. On narrow
+  screens, concurrent notices stack and the version can sit below the project name.
+- The upper left disclosure lists parts in the model on screen. Wide windows show
+  dimensions alongside the names. In compact windows, tabbing to the open disclosure
+  reveals all dimensions. Tab again to scroll the list with the arrow keys. Fit stays
+  opposite the list. Mouse instructions sit flat against the grid until the first turn.
 - The right panel takes 27% of the width, bounded at 280 and 430 px. The conversation
   scrolls above the composer. User prompts align right. Steps and helper reports fold
   into their own lines. The decision area groups changes, measured facts and actions.

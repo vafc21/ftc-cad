@@ -262,7 +262,8 @@ test("without a model nothing can be sent, and it says so once there is a messag
   settings = { ...settings, model: null };
   await opened();
   const hint = page.getByText("Pick a model.", { exact: true });
-  expect(hint.query()).toBeNull();
+  await isGreyed(sendButton, "Pick a model.");
+  await expect.element(hint).not.toBeVisible();
   await expect.element(page.getByText("Usage shows when you pick a model")).toBeVisible();
   await message.fill("hello");
   await expect.element(hint).toBeVisible();
@@ -371,6 +372,16 @@ test("without the report of the version before, only the new size is told", asyn
   server.send(state("running"), proposed(reports.plate), state("done"));
   await expect.element(page.getByText("60 x 40 x 6 mm")).toBeVisible();
   expect(document.querySelectorAll(".facts > dt")).toHaveLength(1);
+});
+
+test("Send explains the pending change even with an empty draft", async () => {
+  await opened();
+  server.send(state("running"), proposed(reports.plate), state("done"));
+  await expect.element(keep).toBeVisible();
+  await expect.element(message).toHaveValue("");
+  await isGreyed(sendButton, "Keep or undo the change first.");
+  await undo.click();
+  await isGreyed(sendButton, "Describe a part or a change");
 });
 
 test("many changes are cut short", async () => {
@@ -1264,9 +1275,11 @@ test("a position change from the server changes the buttons without a restart", 
   expect(page.getByText(NO_KEEP).query()).toBeNull();
   server.sendMe({ ai: true });
   await expect.element(page.getByText(AI_OFF)).not.toBeInTheDocument();
-  await expect.element(sendButton).toHaveAccessibleDescription("Describe a part or a change"); // only the empty box
+  await isGreyed(sendButton, "Keep or undo the change first."); // permission restored, proposal still open
   await keepAnyway.click();
   await expect.element(page.getByText(KEEP_MINE_WARNING)).toBeVisible();
+  await keepMine.click();
+  await expect.element(sendButton).toHaveAccessibleDescription("Describe a part or a change"); // only the empty box
 });
 
 test("with no project open, New project says why for No position yet", async () => {

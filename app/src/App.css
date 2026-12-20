@@ -89,7 +89,7 @@ strong, b { font-weight: 650; }
   scrollbar-width: thin;
 }
 
-.for-readers, #job-state:empty {
+.for-readers, #job-state:empty, .dialog .buttons [role="status"]:empty {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -188,7 +188,7 @@ details[open] > summary .i-next { rotate: 90deg; }
     / minmax(0, 1fr) calc(var(--side) - var(--export)) var(--export);
   height: 100vh;
 }
-.top, .export, .bottom, .brand, .server, .bottom p {
+.top, .export, .bottom, .brand, .notices, .server, .bottom p {
   display: flex;
   align-items: center;
 }
@@ -250,10 +250,14 @@ details[open] > summary .i-next { rotate: 90deg; }
   border-radius: 50%;
   background: currentColor;
 }
-.server {
-  gap: 8px;
+.notices {
+  flex: none;
+  gap: inherit;
   padding-right: 16px;
   border-right: 1px solid var(--frame);
+}
+.server {
+  gap: 8px;
   font-size: 12px;
   color: var(--quiet);
 }
@@ -356,7 +360,7 @@ details[open] > summary .i-next { rotate: 90deg; }
   border-radius: inherit;
 }
 .view canvas:focus-visible, .chat:focus-visible { outline-offset: -3px; }
-.fit, .view-help, .view-note, .parts {
+.fit, .view-note, .parts {
   position: absolute;
   background: var(--raised);
   box-shadow: var(--floating);
@@ -373,12 +377,14 @@ details[open] > summary .i-next { rotate: 90deg; }
         intersect, linear-gradient(black 5px, transparent 5px 9px, black 9px);
 }
 .view-help {
-  bottom: 12px;
-  left: 12px;
-  max-width: calc(100% - 24px);
-  padding: 5px 10px;
-  border: 1px solid var(--frame);
-  border-radius: 7px;
+  position: absolute;
+  bottom: 4px;
+  left: 4px;
+  max-width: calc(100% - 8px);
+  padding: 14px 32px calc(var(--pad) - 2px) calc(var(--pad) - 2px);
+  /* Fade only the padding into the grid so text stays legible over any model. */
+  background: var(--view);
+  mask: linear-gradient(transparent, black 14px) intersect, linear-gradient(to left, transparent, black 32px);
   color: var(--quiet);
   font-size: 12px;
   pointer-events: none;
@@ -946,7 +952,6 @@ details[open] > summary .i-next { rotate: 90deg; }
 .dialog .buttons button.danger { flex-shrink: 1; }
 .dialog .buttons .copy { margin-right: auto; }
 .dialog .buttons [role="status"] { font-size: 12px; }
-.dialog .buttons [role="status"]:empty { display: none; }
 .dialog .question {
   padding: 9px 12px;
   border-left: 2px solid var(--low);
@@ -1217,11 +1222,43 @@ p.code-shown { text-align: center; }
 }
 
 /* Laptop layout. Keep the decision row, editor and footer reachable at 150%. */
+@media (max-width: 1359px) {
+  /* Share a column when an update coincides with another notice. Keep Download in tab order. */
+  .top:has(.elsewhere, .joined:not(:empty), .server:not([data-connection="on"])) .notices:has(.release:not(:empty)) {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0;
+    font-size: 12px;
+    line-height: 1.25;
+  }
+  .notices .link:focus-visible { outline-offset: 1px; }
+}
 @media (max-width: 1239px) {
   :root { --pad: 10px; --gap: 8px; }
-  .dimensions { display: none; }
+  /* The version gets its own line before it can crowd out the project name. */
+  .top:has(.elsewhere):has(.release:not(:empty)) .project:has(.quiet) {
+    display: inline-grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 6px;
+    padding-block: 0;
+    text-align: left;
+    line-height: 1.25;
+    vertical-align: middle;
+    .i-folder { display: none; }
+    .i-down { grid-area: 1 / 2 / 3; }
+    .quiet { padding: 0; background: none; line-height: 1.25; }
+  }
   .parts { max-width: 24%; }
   .parts[open] { min-width: 146px; }
+  /* A single tab stop for scrolling the list. Reveal all measurements together. */
+  .parts[open]:focus-within { max-width: min(46%, 300px); }
+  .parts:not(:focus-within) .dimensions {
+    position: absolute;
+    inset: 0;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
   .parts li { padding-block: 3px; }
   .team .picked { max-height: 45%; }
   .bottom p + p:not(.state) { padding-left: 10px; margin-left: 10px; }
@@ -1233,7 +1270,8 @@ p.code-shown { text-align: center; }
   .top { gap: 4px; padding-left: 10px; }
   .top .tool { padding-inline: 6px; }
   .top .gear { padding: 0; }
-  .server { padding-right: 8px; gap: 5px; }
+  .notices { padding-right: 8px; }
+  .server { gap: 5px; }
   .top .project { gap: 5px; }
   .top .project .quiet { font-family: inherit; }
   .project .i-folder { display: none; }
@@ -1266,7 +1304,6 @@ p.code-shown { text-align: center; }
   .job + .job { margin-top: 10px; padding-top: 10px; }
   .mine { padding: 6px 9px; }
   .answer { line-height: 1.45; }
-  .view-help { bottom: 8px; left: 8px; padding: 3px 7px; }
   .fit { min-height: 28px; padding: 3px 8px; }
   .parts ul { max-height: 20vh; }
   .chat { min-height: 44px; }
