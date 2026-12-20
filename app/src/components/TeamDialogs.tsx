@@ -140,13 +140,20 @@ export function ChangePosition({
   );
 }
 
+/** Said before removing the laptop in use, or oneself: it stops at once. */
+export const IN_USE = "This is the laptop you're using. It will stop working at once.";
+export const YOURSELF = "This is you. The laptop you're using will stop working at once.";
+
 /** Each laptop with when it was last seen, and Remove, which asks first. */
 export function Laptops({
   person,
+  thisLaptop,
   onRemove,
   onClose,
 }: {
   person: Member;
+  /** The laptop in use, which is marked. */
+  thisLaptop?: string;
   onRemove: (laptopId: string) => Promise<string | null>;
   onClose: () => void;
 }) {
@@ -189,7 +196,8 @@ export function Laptops({
           {laptops.map(({ id, name, seenAt }) => (
             <li key={id}>
               <span>
-                {name}, {seenText(seenAt, Date.now())}
+                {name}
+                {id === thisLaptop && " (this laptop)"}, {seenText(seenAt, Date.now())}
               </span>
               <button type="button" id={`laptop-remove-${id}`} aria-label={`Remove ${name}`} onClick={() => setAsked({ id, name })}>
                 Remove
@@ -215,7 +223,9 @@ export function Laptops({
               </button>
             </>
           }
-        />
+        >
+          {asked.id === thisLaptop && <p>{IN_USE}</p>}
+        </Step>
       )}
     </Step>
   );
@@ -233,11 +243,14 @@ function whatStops(person: Member): string {
 /** Asks first, with the focus on Cancel, and says what stays. */
 export function RemovePerson({
   person,
+  isMe,
   onRemove,
   onDone,
   onClose,
 }: {
   person: Member;
+  /** This laptop's own person: their laptop in use stops too. */
+  isMe: boolean;
   onRemove: () => Promise<string | null>;
   onDone: (said: string) => void;
   onClose: () => void;
@@ -274,6 +287,7 @@ export function RemovePerson({
         {whatStops(person)}
         {firstName(person.name)}'s versions, requests and approvals stay in History.
       </p>
+      {isMe && <p>{YOURSELF}</p>}
     </Step>
   );
 }

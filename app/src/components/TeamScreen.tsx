@@ -64,6 +64,8 @@ export function TeamScreen({ state, actions, onClose }: Props) {
   const busy = useRef(false);
   /** Where the focus goes after this render, by id. */
   const focusTo = useRef<string | null>(null);
+  /** The last refusal in the open step. */
+  const stepRefusal = useRef<string | null>(null);
   /** The focus starts on the picked person, once the list is there. */
   const startsOnList = useRef(true);
   const [isAsked, setIsAsked] = useState(false);
@@ -81,6 +83,12 @@ export function TeamScreen({ state, actions, onClose }: Props) {
   const picked: Member | null = people[index] ?? null;
   if (found >= 0) pickedAt.current = found;
   const rowId = (member: Member) => `team-row-${member.id}`;
+  // The picked person left the list: the one now in their place is picked, and gets the focus, so that
+  // no button of the strip is pressed for someone else by mistake.
+  if (pickedId !== null && found < 0 && picked) {
+    setPickedId(picked.id);
+    focusTo.current = rowId(picked);
+  }
 
   useLayoutEffect(() => {
     opener.current ??= document.activeElement; // React's strict mode runs this twice
@@ -107,9 +115,15 @@ export function TeamScreen({ state, actions, onClose }: Props) {
   });
 
   // A step about someone who is no longer on the team, or no longer to be changed, ends.
-  if (open && (!isMentor || ("id" in open && !people.some(({ id }) => id === open.id)))) setOpen(null);
+  if (open && (!isMentor || ("id" in open && !people.some(({ id }) => id === open.id)))) {
+    setOpen(null);
+    // The step's last refusal said why; it stays said when the step goes.
+    if (stepRefusal.current !== null) setProblem(stepRefusal.current);
+    stepRefusal.current = null;
+  }
 
   function pick(member: Member) {
+    if (member.id !== picked?.id) setProblem(null); // it was about the one picked before
     setPickedId(member.id);
     focusTo.current = rowId(member);
   }
@@ -125,6 +139,7 @@ export function TeamScreen({ state, actions, onClose }: Props) {
   /** Ends a step; the focus goes back to the button that opened it. */
   function end(focusOn: string, message?: string) {
     setOpen(null);
+    stepRefusal.current = null;
     focusTo.current = focusOn;
     if (message) say(message);
   }
@@ -151,23 +166,33 @@ export function TeamScreen({ state, actions, onClose }: Props) {
   }
 
   const person = (id: string) => people.find((member) => member.id === id)!;
+  /** A step's request; a refusal is kept, see above. */
+  const asked = async (work: Promise<string | null>) => (stepRefusal.current = await work);
   let step = null;
   if (open?.kind === "position") {
     step = (
       <ChangePosition
         person={person(open.id)}
-        onChange={(position) => actions.setPosition(open.id, position)}
+        onChange={(position) => asked(actions.setPosition(open.id, position))}
         onDone={(message) => end("team-position", message)}
         onClose={() => end("team-position")}
       />
     );
   } else if (open?.kind === "laptops") {
-    step = <Laptops person={person(open.id)} onRemove={(laptopId) => actions.removeLaptop(laptopId)} onClose={() => end("team-laptops")} />;
+    step = (
+      <Laptops
+        person={person(open.id)}
+        thisLaptop={me?.laptopId}
+        onRemove={(laptopId) => asked(actions.removeLaptop(laptopId))}
+        onClose={() => end("team-laptops")}
+      />
+    );
   } else if (open?.kind === "remove") {
     step = (
       <RemovePerson
         person={person(open.id)}
-        onRemove={() => actions.removePerson(open.id)}
+        isMe={open.id === me?.personId}
+        onRemove={() => asked(actions.removePerson(open.id))}
         onDone={(message) => end("", message)} // the next person is picked, and gets the focus
         onClose={() => end("team-remove")}
       />
@@ -176,7 +201,7 @@ export function TeamScreen({ state, actions, onClose }: Props) {
     step = (
       <Rename
         person={person(open.id)}
-        onRename={(name) => actions.rename(open.id, name)}
+        onRename={(name) => asked(actions.rename(open.id, name))}
         onDone={(message) => end("team-rename", message)}
         onClose={() => end("team-rename")}
       />

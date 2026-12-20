@@ -1615,6 +1615,20 @@ test("the team's changes give the server's sentence, or null", async () => {
   expect(workspace.getState().connection).toBe("on");
 });
 
+test("a refused team change loads the team again, if it was loaded, so the list is not left out of date", async () => {
+  await started();
+  await workspace.refreshTeam();
+  expect(workspace.getState().team?.people).toHaveLength(1);
+  // Another mentor removed this person a moment ago.
+  server.team = { is_mentor: true, people: [] };
+  server.intercept = (request) => (request.startsWith("POST") ? json(404, { error: "Nobody like that is on the team." }) : null);
+  expect(await workspace.newCode("p1")).toBe("Nobody like that is on the team.");
+  await vi.waitFor(() => expect(workspace.getState().team?.people).toEqual([]));
+  server.team = { is_mentor: true, people: [{ id: LAPTOP, name: "Vlad", position: "mentor", is_owner: true }] };
+  expect(await workspace.setPosition("p1", "lead")).toBe("Nobody like that is on the team.");
+  await vi.waitFor(() => expect(workspace.getState().team?.people).toHaveLength(1));
+});
+
 test("a removed laptop hears that it was removed", async () => {
   await started();
   server.isRemoved = true;

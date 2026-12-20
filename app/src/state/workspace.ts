@@ -441,6 +441,7 @@ export class Workspace {
       if (this.#state.team) void this.refreshTeam();
       return code;
     } catch (error) {
+      this.#refreshAfterRefusal();
       return sentenceOf(error);
     }
   }
@@ -449,10 +450,20 @@ export class Workspace {
     try {
       await this.#ask(ask);
     } catch (error) {
+      this.#refreshAfterRefusal();
       return sentenceOf(error);
     }
     if (this.#state.team) void this.refreshTeam();
     return null;
+  }
+
+  /**
+   * A refusal often means the list on screen was out of date: someone was removed or renamed, or a
+   * position changed elsewhere. So the list is read again, as after a change. Not once this laptop
+   * was removed: its key is no good any more.
+   */
+  #refreshAfterRefusal(): void {
+    if (this.#state.team && this.#state.connection !== "bad_key") void this.refreshTeam();
   }
 
   /**

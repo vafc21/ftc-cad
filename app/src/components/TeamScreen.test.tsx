@@ -425,6 +425,9 @@ test("an invite waiting shows when it runs out and Cancel invite; one that ran o
   await picked("Sam Lee");
   await strip.getByRole("button", { name: "New code for another laptop" }).click();
   await expect.element(screen.getByRole("alert")).toHaveTextContent("Only Jo Diaz or the Jetson can make a code for another laptop of Jo Diaz.");
+  // The sentence was about Sam: it goes when someone else is picked.
+  await picked("Kim Park");
+  expect(screen.getByRole("alert").query()).toBeNull();
 });
 
 test("a person with the AI on gets a new code only from themselves or the Jetson, and it says so", async () => {
@@ -506,6 +509,91 @@ test("Laptops lists each laptop with when it was seen, and removing one asks fir
   expect(actions.removeLaptop).toHaveBeenCalledExactlyOnceWith(SAM_DESKTOP);
   await expect.element(sure).not.toBeInTheDocument();
   await expect.element(step.getByRole("button", { name: "Done" })).toHaveFocus();
+});
+
+test("removing the laptop in use, or oneself, says so first, with the focus on Cancel", async () => {
+  const me = { ...meOf(rivera), laptopId: RIVERA_LAPTOP };
+  await opened({ url: URL, hasKey: true, me, team: { isMentor: true, people: [vlad, rivera, sam] } });
+  const warned = page.getByText("This is the laptop you're using. It will stop working at once.");
+  await picked("Ms. Rivera");
+  await strip.getByRole("button", { name: "Laptops..." }).click();
+  const step = page.getByRole("dialog", { name: "Laptops of Ms. Rivera" });
+  await expect.element(step.getByText(/Ms\. Rivera's laptop/)).toHaveTextContent(/^Ms\. Rivera's laptop \(this laptop\), seen /);
+  await step.getByRole("button", { name: "Remove Ms. Rivera's laptop" }).click();
+  const sure = page.getByRole("dialog", { name: "Remove Ms. Rivera's laptop? It will need a new code to join again." });
+  await expect.element(sure.getByText("This is the laptop you're using. It will stop working at once.")).toBeVisible();
+  await expect.element(sure.getByRole("button", { name: "Cancel" })).toHaveFocus();
+  await userEvent.keyboard("{Escape}{Escape}");
+  await expect.element(step).not.toBeInTheDocument();
+
+  await strip.getByRole("button", { name: "Remove Ms. Rivera from the team" }).click();
+  const removing = page.getByRole("dialog", { name: "Remove Ms. Rivera from the team?" });
+  await expect.element(removing.getByText("This is you. The laptop you're using will stop working at once.")).toBeVisible();
+  await expect.element(removing.getByRole("button", { name: "Cancel" })).toHaveFocus();
+  await userEvent.keyboard("{Escape}");
+  expect(actions.removePerson).not.toHaveBeenCalled();
+  expect(actions.removeLaptop).not.toHaveBeenCalled();
+
+  // Someone else's laptops: no such words.
+  await picked("Sam Lee");
+  await strip.getByRole("button", { name: "Laptops..." }).click();
+  expect(page.getByText(/this laptop/).query()).toBeNull();
+  await page.getByRole("button", { name: "Remove Sam's desktop" }).click();
+  expect(warned.query()).toBeNull();
+  await userEvent.keyboard("{Escape}{Escape}");
+  await strip.getByRole("button", { name: "Remove Sam from the team" }).click();
+  expect(page.getByText(/This is you/).query()).toBeNull();
+});
+
+/** A real workspace and a fake server, with this laptop's person a mentor next to Vlad. */
+async function realTeam(people: Member[]) {
+  const server = new FakeServer();
+  server.projects = [{ id: CLAW, name: "Claw", versions: ["claw 1"] }];
+  Object.assign(server.person, { person_id: RIVERA, name: "Ms. Rivera", is_owner: false, ai: false });
+  const person = (member: Member) => ({
+    id: member.id,
+    name: member.name,
+    position: member.position,
+    is_owner: member.isOwner,
+    ai: member.ai,
+    seen_at: member.seenAt,
+    laptops: member.laptops!.map(({ id, name, seenAt }) => ({ id, name, seen_at: seenAt })),
+    code: null,
+    ran_out: false,
+  });
+  server.team = { is_mentor: true, people: people.map(person) };
+  const settings = { ...savedSettings(server), name: "Ms. Rivera" };
+  server.install((command) => (command === "load_settings" ? settings : null));
+  const workspace = new Workspace({
+    runDesign: vi.fn().mockResolvedValue({ report: reports.plate, glb: new ArrayBuffer() }),
+    takePictures: vi.fn(),
+  });
+  workspace.start();
+  await vi.waitFor(() => expect(workspace.getState().me?.position).toBe("mentor"));
+  function Screen() {
+    const state = useSyncExternalStore(workspace.subscribe, workspace.getState);
+    return <TeamScreen state={state} actions={workspace} onClose={close} />;
+  }
+  await render(<Screen />);
+  return { server, workspace, person };
+}
+
+test("a press refused because the list was out of date shows the new list", async () => {
+  const { server, workspace, person } = await realTeam([vlad, rivera, sam]);
+  try {
+    await picked("Sam Lee");
+    // Another mentor removed Sam a moment ago.
+    server.team = { is_mentor: true, people: [vlad, rivera].map(person) };
+    server.intercept = (request) => (request.startsWith("POST /team/") ? json(404, { error: "Nobody like that is on the team." }) : null);
+    await strip.getByRole("button", { name: "New code for another laptop" }).click();
+    await expect.element(screen.getByRole("alert")).toHaveTextContent("Nobody like that is on the team.");
+    await expect.element(row("Sam Lee")).not.toBeInTheDocument();
+    expect(page.getByRole("option").all()).toHaveLength(2);
+    await expect.element(page.getByRole("option", { selected: true })).toHaveFocus();
+  } finally {
+    workspace.stop();
+    clearMocks();
+  }
 });
 
 test("a mentor who stops being one sees the plain list at once", async () => {
