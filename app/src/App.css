@@ -24,8 +24,8 @@
   --failed: #ad293a;
   --fault: #fff1f1;
   --shade: rgb(15 23 39 / 36%);
-  --floating: 0 2px 5px rgb(22 40 62 / 8%), 0 8px 20px rgb(22 40 62 / 7%);
-  --shadow: 0 2px 5px rgb(15 23 39 / 12%), 0 18px 64px rgb(15 23 39 / 21%);
+  --floating: 0 2px 5px rgb(22 40 62 / 8%), 0 4px 12px rgb(22 40 62 / 6%);
+  --shadow: 0 2px 5px rgb(15 23 39 / 10%), 0 8px 24px rgb(15 23 39 / 14%);
   --mono: "Cascadia Mono", ui-monospace, Consolas, monospace;
   --radius: 12px;
   --button: 7px;
@@ -89,7 +89,7 @@ strong, b { font-weight: 650; }
   scrollbar-width: thin;
 }
 
-.for-readers {
+.for-readers, #job-state:empty {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -140,22 +140,21 @@ button.link {
   text-underline-offset: 3px;
 }
 .link:hover { text-decoration-thickness: 2px; }
-button.primary, .export button {
+button.primary {
   font-weight: 650;
   color: var(--on-accent);
   background: var(--accent);
   border-color: transparent;
 }
-button.primary:hover, .export button:hover { background: var(--hot); }
-button.primary:active, .export button:active { background: var(--deep); }
+button.primary:hover { background: var(--hot); }
+button.primary:active { background: var(--deep); }
 button.primary .icon { color: inherit; }
 button.primary.danger { background: var(--failed); }
 button.primary.danger:hover { box-shadow: inset 0 0 0 2px var(--on-accent); }
 button.primary.danger:active { box-shadow: inset 0 0 0 3px var(--on-accent); }
 /* Keep a readable label and an edge even when the control can't act. */
 :is(button, input)[aria-disabled="true"],
-button.primary[aria-disabled="true"],
-.export button[aria-disabled="true"] {
+button.primary[aria-disabled="true"] {
   background: var(--wash);
   border-color: var(--edge);
   color: var(--quiet);
@@ -213,8 +212,10 @@ details[open] > summary .i-next { rotate: 90deg; }
 .brand .mark { width: 24px; height: 26px; }
 .top h1 { flex: 1 1 auto; min-width: 0; }
 .top p { flex: none; }
+/* Give the project its natural width before allocating space for the join announcement. */
+.top:has(.joined:not(:empty)) h1 { flex: 0 1 max-content; }
 .top .joined {
-  flex: 0 1000 auto;
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -513,7 +514,14 @@ details[open] > summary .i-next { rotate: 90deg; }
   padding-block: 10px;
 }
 .assistant > .intro { flex: 1; padding: var(--pad); }
-.chat:has(> .intro:only-child) { display: grid; }
+.chat:has(> .intro:only-child) {
+  display: grid;
+  container: intro / size;
+}
+/* Connection notices and share limits can leave less room than the window height suggests. */
+@container intro (max-height: 224px) {
+  .intro .sketch { display: none; }
+}
 .intro p { max-width: 290px; text-wrap: pretty; }
 .intro strong {
   display: block;
@@ -639,9 +647,9 @@ details[open] > summary .i-next { rotate: 90deg; }
   border-radius: 10px;
   border: 1px solid var(--edge);
 }
-.dock:has(textarea:focus) { border-color: var(--accent); }
 .dock > :not(.strip) { flex: none; }
-.strip.empty, .strip.empty .line { display: contents; }
+/* The live region stays mounted and visually hidden while empty, without a row or grid gap. */
+.strip.empty, .strip .line:has(> #job-state:only-child:empty) { display: contents; }
 .strip:not(.empty) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -654,11 +662,9 @@ details[open] > summary .i-next { rotate: 90deg; }
   background: var(--wash);
   animation: appear 120ms;
 }
-.strip[data-ready] { box-shadow: inset 0 2px var(--accent); }
 .strip:has(.failure, .trouble) { background: var(--fault); box-shadow: inset 0 2px var(--failed); }
-.strip .line:empty, .strip:not(.empty) .line:has(> p:only-child:empty) { display: none; }
 .strip .line { flex-wrap: wrap; }
-.strip .line > p { flex: 1 1 100px; }
+.strip .line > p:not(:empty) { flex: 1 1 100px; min-width: 0; }
 #job-state .icon { color: var(--accent); margin-right: 7px; vertical-align: -3px; }
 #job-state .i-alert, .failure strong, .trouble strong { color: var(--failed); }
 .strip .minutes { font-variant-numeric: tabular-nums; }
@@ -699,9 +705,21 @@ details[open] > summary .i-next { rotate: 90deg; }
   border: 0;
   border-radius: 9px;
 }
-.dock textarea:focus-visible { outline-offset: -2px; }
+.dock textarea:focus-visible { outline-offset: -4px; }
 .hint { padding: 0 10px 6px; color: var(--quiet); font-size: 12px; }
-.hint.above { padding-top: 9px; border-bottom: 1px solid var(--rule); }
+.permission {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--wash);
+  border-bottom: 1px solid var(--frame);
+  border-radius: 9px 9px 0 0;
+  font-size: 12px;
+  font-weight: 500;
+}
+.permission .icon { color: var(--low); margin-top: 1px; }
+.strip:not(.empty) + .permission { border-radius: 0; }
 .send {
   display: flex;
   align-items: end;
@@ -1042,7 +1060,7 @@ p.code-shown { text-align: center; }
   column-gap: 10px;
   align-items: center;
   padding: 8px 12px;
-  border: 1px solid var(--frame);
+  border: 1px solid var(--edge);
   border-radius: var(--button);
 }
 .choice:hover { background: var(--hover); }
@@ -1254,16 +1272,20 @@ p.code-shown { text-align: center; }
   .chat { min-height: 44px; }
   .dock textarea { height: calc(1lh + 16px); padding: 8px; }
   .strip:not(.empty) { gap: 5px; padding: 7px; max-height: 49vh; }
-  .strip:has(#keep-why) { gap: 4px; padding-block: 6px; line-height: 1.32; }
+  /* Leave the original request in view above a short change review. */
+  .assistant:has(.strip[data-ready]) .chat { padding-block: 5px; }
+  .assistant:has(.strip[data-ready]) .job { gap: 4px; }
+  .assistant:has(.strip[data-ready]) .mine { padding-block: 4px; }
+  .strip[data-ready] { gap: 4px; padding: 5px 7px; line-height: 1.32; }
   .strip .failure p { max-height: 4lh; }
   .strip .line { gap: 4px; }
   .strip button, .connection button, .send > button { padding: 4px 8px; min-height: 27px; }
-  .decide button { min-height: 32px; }
+  .decide button { min-height: 29px; }
   .decide { gap: 5px; }
   .decide.wrap button { padding-inline: 6px; }
-  .facts { gap: 1px 6px; padding: 4px 6px; }
+  .facts { gap: 0 6px; padding: 3px 6px; }
   .hint { padding: 0 8px 4px; }
-  .hint.above { padding-top: 5px; }
+  .permission { gap: 6px; padding: 6px 8px; }
   .send { padding: 1px 4px 4px; }
   .send .model { padding-inline: 4px; }
   .dialog { --inset: 15px; }
@@ -1283,15 +1305,15 @@ p.code-shown { text-align: center; }
   .choice .help { grid-column: 3; }
   .choice input { grid-row: 1; }
   .field + .choices { margin-block: 10px; }
-  .team[open] { gap: 6px; font-size: 12px; }
-  .team .head { padding-block: 7px; gap: 5px; }
+  .team[open] { gap: 6px; padding-bottom: 6px; font-size: 12px; }
+  .team .head { padding-block: 5px; gap: 5px; }
   .team .head h2 { font-size: 15px; gap: 7px; }
   .team .head [role="status"] { max-height: 2lh; }
   .team :is(.head, .picked) button { min-height: 27px; padding: 4px 8px; gap: 5px; }
   .team .close { width: 30px; }
-  .people [role="option"] { padding: 4px 8px; min-height: 30px; gap: 6px; }
-  .member .icon { width: 20px; height: 20px; padding: 2px; }
-  .picked { gap: 5px; padding: 8px 10px; max-height: calc(100% - 212px); }
+  .people [role="option"] { padding: 3px 8px; min-height: 26px; gap: 6px; }
+  .member .icon { width: 18px; height: 18px; padding: 2px; }
+  .picked { gap: 4px; padding: 6px 10px; max-height: calc(100% - 212px); }
   .picked h3 { font-size: 13px; }
   .team-line { gap: 5px; }
   .team > .problem { max-height: 2lh; }

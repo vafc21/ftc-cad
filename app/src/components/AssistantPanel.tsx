@@ -171,12 +171,13 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
   const isShare = blocked !== null && blocked === shareHint(state, now);
   // Only when somebody wants to send. Without a connection the reason is above the block.
   const hint = (hasText || isShare) && !isSending && isOn && blocked !== whyNoAi ? blocked : null;
-  const describedBy = [whyNoAi && "ai-why", hint && "send-hint"].filter(Boolean).join(" ") || undefined;
+  const connectionWhy = isOn ? undefined : isTrouble(state.connection) ? TROUBLE_WHY : "connection-why";
+  const describedBy = [connectionWhy, whyNoAi && "ai-why", hint && "send-hint"].filter(Boolean).join(" ") || undefined;
   // Send is greyed out, but keeps the focus, with the reason that the panel already gives.
   const isUnavailable = whyNoAi !== null || blocked !== null || !hasText;
   let sendWhy: string | undefined;
-  if (whyNoAi !== null) sendWhy = "ai-why";
-  else if (isTrouble(state.connection)) sendWhy = TROUBLE_WHY;
+  if (connectionWhy) sendWhy = connectionWhy;
+  else if (whyNoAi !== null) sendWhy = "ai-why";
   else if (hint !== null) sendWhy = "send-hint";
   else if (isUnavailable) sendWhy = "send-why";
   // Like the hint, a reason waits for text, unless the message itself is still on its way.
@@ -215,8 +216,8 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
         whyNoKeep={whyNotHere(state, "keep")}
       />
       {whyNoAi && (
-        <p className="hint above" id="ai-why">
-          {whyNoAi}
+        <p className="permission" id="ai-why">
+          <Icon name="lock" />{whyNoAi}
         </p>
       )}
       <textarea

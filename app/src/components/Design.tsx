@@ -136,6 +136,7 @@ export const Design = memo(function Design({
       <div className="export">
         <button
           type="button"
+          className={isUnsaved ? undefined : "primary"}
           aria-disabled={cannotExport || undefined}
           aria-describedby={cannotExport ? (progress ? "design-progress" : "design-problem") : undefined}
           onClick={() => !cannotExport && shown && exportShown(shown)}
