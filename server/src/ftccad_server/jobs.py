@@ -72,6 +72,11 @@ class Refused(Exception):
         self.refusal = refusal
 
 
+def no_person_rules(laptop_id: str) -> None:
+    """Jobs' `caller` when jobs are not held to people (older tests): passing any other function turns the rules on."""
+    return None
+
+
 def why_no_ai(caller: Caller | None) -> str | None:
     """Why this person may not use the AI now, or None. A caller of None: no person rules."""
     if caller is None:
@@ -217,7 +222,6 @@ class _Job:
     stopped: bool = False       # because the laptop asked for it: then it ends as `stopped`
     over: bool = False          # how it ends is decided; it only has to be saved and told
     counted: bool = False       # FTC CAD's share was told it started, and is still to be told it ended
-    has_person: bool = False    # its laptop had a person when it was asked for: one gone since was removed
     unsaved_chat: Callable[[], None] | None = None   # the store call that remembers or forgets its chat
     visible: _Visible = field(default_factory=_Visible)
     helpers: dict[str, _Helper] = field(default_factory=dict)   # by the program's id of the helper
@@ -232,9 +236,10 @@ class Jobs:
     def __init__(self, store: Store, hub: Hub, tools: ToolServer, adapters: Mapping[str, Adapter],
                  launch: Launcher, *, max_jobs: int, laptop_wait_s: float,
                  on_end: Callable[[str], None] = lambda cli: None, share: Share | None = None,
-                 caller: Callable[[str], Caller | None] = lambda laptop_id: None):
+                 caller: Callable[[str], Caller | None] = no_person_rules):
         self._store, self._hub, self._tools = store, hub, tools
-        self._caller = caller   # a laptop's person as they are now (store.caller); None: no person rules
+        self._caller = caller   # a laptop's person as they are now (store.caller); None: removed
+        self._person_rules = caller is not no_person_rules
         self._adapters, self._launch = adapters, launch
         self._max_jobs, self._laptop_wait_s = max_jobs, laptop_wait_s
         self._on_end = on_end   # gets the job's `cli` when it has ended; must not block
@@ -252,8 +257,7 @@ class Jobs:
         """Queues a job and returns its id. Raises Refused."""
         if self._closing:
             raise Refused(STOPPING)
-        caller = self._caller(laptop_id)
-        if (why := why_no_ai(caller)) is not None:
+        if (why := self._why_no_ai_now(laptop_id)) is not None:
             raise Refused(why)
         if not msg.message.strip():
             raise Refused("Write a message first.")
@@ -280,8 +284,7 @@ class Jobs:
 
         job = _Job(msg, self._adapters[model.cli], JobContext(
             job_id=str(uuid.uuid4()), project_id=msg.project_id, laptop_id=laptop_id,
-            base_source=base, draft=base, verified_source=None, report=None, on_wait=on_wait),
-            has_person=caller is not None)
+            base_source=base, draft=base, verified_source=None, report=None, on_wait=on_wait))
         self._store.add_job(job.id, msg.project_id, laptop_id)
         self._jobs[job.id] = job
         self._tell(job, "queued")   # before anything else, or the hub keeps nothing for a reconnect
@@ -516,12 +519,18 @@ class Jobs:
                 log.warning("job %s: that it started could not be saved for FTC CAD's share", job.id)
         return refusal
 
+    def _why_no_ai_now(self, laptop_id: str) -> str | None:
+        """Why the laptop's person may not use the AI now, as the store has them; None also without person rules.
+        With them, a laptop without a person was removed, or its person was."""
+        if not self._person_rules:
+            return None
+        caller = self._caller(laptop_id)
+        return REMOVED_LAPTOP if caller is None else why_no_ai(caller)
+
     def _still_may_use_ai(self, job: _Job) -> None:
         """Asks again who the job's laptop belongs to: their AI may have been switched off, their position
         dropped, or they were removed, while the job waited."""
-        caller = self._caller(job.ctx.laptop_id)
-        why = REMOVED_LAPTOP if caller is None and job.has_person else why_no_ai(caller)
-        if why is not None:
+        if (why := self._why_no_ai_now(job.ctx.laptop_id)) is not None:
             raise _JobFailed(why)
 
     def _not_counted(self, job: _Job) -> None:

@@ -30,6 +30,7 @@ from ftccad_server.protocol import (
     ErrorMsg, JobDismiss, JobProposal, JobStart, JobStateMsg, JobStop, JobText, MeMsg, Refusal, ToolCall, dump,
     parse_server,
 )
+from ftccad_server.people import AI_OFF
 from ftccad_server.store import JETSON, Busy, Store
 from ftccad_server.usage import Limit
 from test_jobs import Launches, Messages, good, locked, report_for, running
@@ -332,6 +333,16 @@ async def test_two_peoples_jobs_count_toward_the_one_share_and_are_refused_alike
         assert errors[0] == errors[1] == ErrorMsg(message="FTC CAD may not use Claude (share set to 0).",
                                                   refusal=Refusal(kind="share_used", cli="claude", share=0))
         assert share._plans["claude"].running == 0
+
+
+async def test_a_laptop_whose_person_has_the_ai_off_is_refused_over_the_socket(server):
+    server.store.set_ai(server.store.caller_for_key(server.keys["desk"]).person_id, False, JETSON)
+    async with server.ws() as desk:
+        await desk.send(server.ask())
+        error = await desk.got.until(lambda m: isinstance(m, ErrorMsg))
+    assert error == ErrorMsg(message=AI_OFF, refusal=None)
+    assert desk.got == [error]   # never queued
+    assert [p for p in server.launches if "app-server" not in p.argv] == []
 
 
 # ---- the HTTP routes ----

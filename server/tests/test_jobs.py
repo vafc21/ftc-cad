@@ -1297,6 +1297,17 @@ async def test_a_job_whose_ai_is_switched_off_while_its_share_is_checked_is_refu
     assert srig.launches == [] and srig.share.paired()
 
 
+async def test_a_laptop_whose_person_was_removed_cannot_start_a_job(rig):
+    """Before the server's next check of its laptops has closed its connection."""
+    rig.mode("answer_only", people=True)
+    sam = await member(rig, "Sam Lee")
+    rig.store.remove_person(sam.person_id, JETSON)
+    with pytest.raises(Refused) as refused:
+        await rig.start(laptop=sam)
+    assert (str(refused.value), refused.value.refusal) == (REMOVED_LAPTOP, None)
+    assert sam.got == [] and rig.launches == []   # never queued
+
+
 async def test_a_running_job_finishes_after_the_ai_was_switched_off(rig, tmp_path):
     rig.mode("gate", people=True)
     sam = await member(rig, "Sam Lee")
