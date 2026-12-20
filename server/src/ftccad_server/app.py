@@ -216,7 +216,8 @@ def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
     usage = Usage(adapters, load_models(), launch, on_answer=lambda *answer: share.answer(*answer))
     share = Share(store, usage)   # called inside the running loop (admin.run_server), which its timers need
     jobs = Jobs(store, hub, tools, adapters, launch, max_jobs=settings.max_jobs,
-                laptop_wait_s=settings.laptop_wait_s, on_end=usage.job_ended, share=share)
+                laptop_wait_s=settings.laptop_wait_s, on_end=usage.job_ended, share=share,
+                caller=store.caller)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.hub, app.state.tools, app.state.jobs, app.state.usage = store, hub, tools, jobs, usage
     app.state.share = share

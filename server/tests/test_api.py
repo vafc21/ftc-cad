@@ -1,8 +1,10 @@
 """The whole server over real sockets: HTTP, WebSocket and the MCP port, with fake_cli.py as the AI."""
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
+import secrets
 import signal
 import socket
 import sqlite3
@@ -28,7 +30,7 @@ from ftccad_server.protocol import (
     ErrorMsg, JobDismiss, JobProposal, JobStart, JobStateMsg, JobStop, JobText, MeMsg, Refusal, ToolCall, dump,
     parse_server,
 )
-from ftccad_server.store import Busy, Store
+from ftccad_server.store import JETSON, Busy, Store
 from ftccad_server.usage import Limit
 from test_jobs import Launches, Messages, good, locked, report_for, running
 
@@ -96,6 +98,7 @@ class Server:
         self.keys = before.keys if before else {}
         if before is None:
             self.add_laptop("desk")
+            ai_on(self.store, self.keys["desk"])
         self.project = before.project if before else self.store.create_project("claw", "subsystem")
 
     def add_laptop(self, name):
@@ -124,6 +127,11 @@ class Server:
     def ask(self, message="make a plate", project=None, **changes):
         return JobStart(**{"project_id": project or self.project, "base_version": 1, "message": message,
                            "model": "opus", "effort": "high", **changes})
+
+
+def ai_on(store, key):
+    """A new Jetson's owner starts with the AI off. These tests' jobs are theirs, as if Vlad had switched it on."""
+    store.set_ai(store.caller_for_key(key).person_id, True, JETSON)
 
 
 async def job_of(app):
@@ -297,6 +305,33 @@ async def test_at_the_default_share_a_job_is_checked_runs_counts_and_then_is_ref
             assert error == ErrorMsg(message="FTC CAD has used its 10% of Claude this week.", refusal=Refusal(
                 kind="share_used", cli="claude", share=10, window="week", model=None, used=10))
         assert [message for message in desk.got if getattr(message, "job_id", job) != job] == []   # never queued
+
+
+async def test_two_peoples_jobs_count_toward_the_one_share_and_are_refused_alike(tmp_path):
+    async with serving(tmp_path) as server:
+        share = server.app.state.share
+        started, count = [], share.job_started
+        share.job_started = lambda cli: (started.append(cli), count(cli))[-1]
+        now = datetime.now(UTC)
+        made = server.store.invite("Sam Lee", "builder", JETSON, now)
+        server.store.set_ai(made.person_id, True, JETSON)
+        server.keys["sam"] = secrets.token_hex(32)
+        server.store.join(made.code, "Sam's laptop", hashlib.sha256(server.keys["sam"].encode()).hexdigest(), None,
+                          "127.0.0.1", now)
+        arm = server.store.create_project("arm", "subsystem")
+        async with server.ws() as desk, server.ws("sam") as sam:
+            await desk.send(server.ask())
+            await sam.send(server.ask(project=arm))
+            for app in (desk, sam):
+                assert (await app.got.end(await job_of(app))).state == "done"
+            assert started == ["claude", "claude"]   # Vlad's and Sam's, on the one plan
+            server.store.set_share("claude", 0)   # as `ftccad-server limit claude 0` does
+            await desk.send(server.ask(message="and a hole"))
+            await sam.send(server.ask(message="and a hole", project=arm))
+            errors = [await app.got.until(lambda m: isinstance(m, ErrorMsg)) for app in (desk, sam)]
+        assert errors[0] == errors[1] == ErrorMsg(message="FTC CAD may not use Claude (share set to 0).",
+                                                  refusal=Refusal(kind="share_used", cli="claude", share=0))
+        assert share._plans["claude"].running == 0
 
 
 # ---- the HTTP routes ----
@@ -850,6 +885,7 @@ class Command:
                     "FTCCAD_MCP_PORT": str(self.settings.mcp_port)}
         self.store = Store(self.settings.db_path)
         self.key = self.store.add_laptop("desk")
+        ai_on(self.store, self.key)
         self.project = self.store.create_project("claw", "subsystem")
         for cli in ("claude", "codex"):   # as before shares
             self.store.set_share(cli, 100)

@@ -21,7 +21,7 @@ A Windows CAD app for designing FTC robots and their subsystems (claw, arm, inta
 3. Work on several laptops at once without losing anything.
 4. Catch the mistakes that hurt earlier robots: made-up part sizes, parts that aren't attached, things that don't fit the size limit.
 
-**Non-goals for now:** a full Fusion-style sketcher, stress analysis, match simulation, designing a whole robot in one prompt, live Onshape sync, accounts for teammates, public release.
+**Non-goals for now:** a full Fusion-style sketcher, stress analysis, match simulation, designing a whole robot in one prompt, live Onshape sync, accounts with passwords (teammates are people with positions, see the 2026-12-19 design), public release.
 
 **It has failed if, even though it runs:**
 - a made-up vendor part gets into a design without being flagged
@@ -33,7 +33,7 @@ A Windows CAD app for designing FTC robots and their subsystems (claw, arm, inta
 
 - **Jetson:** 8 GB RAM, assumed to be an Orin Nano on a current system image (Ubuntu 20.04 or newer, which Claude Code requires). [Call] It must not do heavy geometry. In Vlad's notes, one full robot export took 15 to 20 minutes and CAD jobs overheated the server. [Notes]
 - **Laptops:** target is Windows 11, Intel or AMD chip, 16 GB RAM, built-in graphics, and Vlad is allowed to install software on them. [Call] The CAD engine has no package for Windows on ARM (Snapdragon).
-- **Logins:** Anthropic's published rules don't allow routing other people's requests through one person's Claude plan. They don't directly cover an app only its owner uses. OpenAI's terms forbid sharing an account and don't mention this setup; its Codex docs recommend API keys for automated jobs such as CI. So this stays single-user. If teammates join, they need their own logins or API keys.
+- **Logins:** Anthropic's published rules don't allow routing other people's requests through one person's Claude plan. They don't directly cover an app only its owner uses. OpenAI's terms forbid sharing an account and don't mention this setup; its Codex docs recommend API keys for automated jobs such as CI. So this stays single-user unless Vlad switches the AI on for someone on the Jetson (`sudo ftccad-server ai NAME on`, which warns first). If teammates join, they need their own logins or API keys.
 - **If Codex can't be used** (rules, or it can't be locked down), the app runs with Claude only. Paid API keys are never switched on without asking Vlad. [Call]
 - **Usage:** jobs count against Vlad's normal Claude and ChatGPT plan limits, and against FTC CAD's share of each limit (`sudo ftccad-server limit`, see the 2026-12-18 design).
 - **Vendor files:** no written CAD licence was found for goBILDA or REV. Download for own use, at least 10 seconds between requests per site, never republish. [Notes]

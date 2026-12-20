@@ -2,7 +2,9 @@
 process that calls the real MCP endpoint; only the laptop's socket is replaced."""
 import asyncio
 import contextlib
+import hashlib
 import os
+import secrets
 import sqlite3
 import time
 import uuid
@@ -16,10 +18,12 @@ from fake_cli import BAD_PLATE, LIMIT_TEXT, MODEL_TEXT, PLATE, fake_adapters
 from ftccad_server.hub import Hub
 from ftccad_server.jobs import Jobs, Refused, _short, _Visible, refusal_text
 from ftccad_server.launch import local_launcher
+from ftccad_server.people import AI_OFF
 from ftccad_server.protocol import (
     JobProposal, JobStart, JobStateMsg, JobText, Refusal, Report, ToolCall, ToolError, ToolResult,
 )
 from ftccad_server.share import Share
+from ftccad_server.store import JETSON, REMOVED_LAPTOP
 from ftccad_server.tools import ToolServer
 from ftccad_server.usage import Limit, read_claude
 
@@ -196,8 +200,14 @@ class Rig:
         return row[0] if row else None
 
 
-def make_jobs(rig, max_jobs=2):
-    return Jobs(rig.store, rig.hub, rig.tools, rig.adapters, rig.launches, max_jobs=max_jobs, laptop_wait_s=1800)
+def people_rules(rig, people):
+    """With `people`, each job is held to its person's position and AI switch, as in the app."""
+    return {"caller": rig.store.caller} if people else {}
+
+
+def make_jobs(rig, max_jobs=2, people=False):
+    return Jobs(rig.store, rig.hub, rig.tools, rig.adapters, rig.launches, max_jobs=max_jobs, laptop_wait_s=1800,
+                **people_rules(rig, people))
 
 
 @pytest.fixture
@@ -987,9 +997,9 @@ class SpiedShare(Share):
                 and all(plan.running == 0 for plan in self._plans.values()))
 
 
-def make_jobs_with_share(rig, max_jobs=2):
+def make_jobs_with_share(rig, max_jobs=2, people=False):
     return Jobs(rig.store, rig.hub, rig.tools, rig.adapters, rig.launches, max_jobs=max_jobs,
-                laptop_wait_s=1800, share=rig.share)
+                laptop_wait_s=1800, share=rig.share, **people_rules(rig, people))
 
 
 @pytest.fixture
@@ -1194,6 +1204,111 @@ async def test_a_job_cut_off_when_the_server_stops_still_ends_once_for_the_share
     await srig.jobs.close()
     assert time.monotonic() - began < 3
     assert srig.share.paired("claude")
+
+
+# ---- the AI switch per person ----
+
+NO_POSITION = "Builders and up can use the AI. Your position: No position yet."
+
+
+async def member(rig, name, position="builder", ai=True):
+    """Someone invited on the Jetson, with their AI as `ai` and one laptop that has joined and is connected."""
+    now = datetime.now(UTC)
+    made = rig.store.invite(name, "builder" if position == "none" else position, JETSON, now)
+    if position == "none":
+        rig.store.set_position(made.person_id, "none", JETSON)
+    rig.store.set_ai(made.person_id, ai, JETSON)
+    key_hash = hashlib.sha256(secrets.token_hex(32).encode()).hexdigest()
+    joined = rig.store.join(made.code, f"{name}'s laptop", key_hash, None, "127.0.0.1", now)
+    laptop = Laptop(rig.hub, joined.laptop_id)
+    laptop.person_id = made.person_id
+    return await laptop.join()
+
+
+async def test_a_person_with_the_ai_off_cannot_start_a_job(rig):
+    rig.mode("answer_only", people=True)
+    sam = await member(rig, "Sam Lee", ai=False)
+    with pytest.raises(Refused) as refused:
+        await rig.start(laptop=sam)
+    assert (str(refused.value), refused.value.refusal) == (AI_OFF, None)
+    assert sam.got == [] and rig.launches == []   # never queued
+    ana = await member(rig, "Ana Cruz")   # with the AI on, the same job runs
+    assert (await ana.got.end(await rig.start(laptop=ana))).state == "done"
+
+
+async def test_no_position_yet_cannot_start_a_job(rig):
+    rig.mode("answer_only", people=True)
+    sam = await member(rig, "Sam Lee", position="none", ai=True)
+    with pytest.raises(Refused) as refused:
+        await rig.start(laptop=sam)
+    assert (str(refused.value), refused.value.refusal) == (NO_POSITION, None)
+    rig.store.set_ai(sam.person_id, False, JETSON)   # the position is said first
+    with pytest.raises(Refused, match=r"^Builders and up can use the AI\. Your position: No position yet\.$"):
+        await rig.start(laptop=sam)
+    assert sam.got == [] and rig.launches == []
+
+
+async def turn_comes_after(srig, tmp_path, change) -> tuple:
+    """Ana's job runs while Sam's waits in line; `change(sam)` happens, then Ana's job ends and Sam's gets its turn."""
+    srig.mode("gate", max_jobs=1, people=True)
+    ana, sam = await member(srig, "Ana Cruz"), await member(srig, "Sam Lee")
+    first = await srig.start(str(tmp_path / "go"), laptop=ana)
+    await ana.got.state(first, "running")
+    queued = await srig.start(project=srig.store.create_project("arm", "subsystem"), laptop=sam)
+    await sam.got.state(queued, "queued")
+    change(sam)
+    (tmp_path / "go").touch()
+    assert (await ana.got.end(first)).state == "done"
+    end = await sam.got.end(queued)
+    assert sam.got.states(queued) == ["queued", "failed"]
+    assert [p.job_id for p in srig.launches] == [first]
+    assert srig.share.paired("claude")   # Ana's job only: the refused one was never counted
+    return end, srig.store.get_job(queued)["reason"]
+
+
+async def test_a_queued_job_is_refused_when_its_turn_comes_after_the_ai_was_switched_off(srig, tmp_path):
+    end, saved = await turn_comes_after(srig, tmp_path, lambda sam: srig.store.set_ai(sam.person_id, False, JETSON))
+    assert (end.state, end.reason, end.refusal, saved) == ("failed", AI_OFF, None, AI_OFF)
+
+
+async def test_a_queued_job_is_refused_when_its_turn_comes_after_the_position_dropped(srig, tmp_path):
+    end, saved = await turn_comes_after(
+        srig, tmp_path, lambda sam: srig.store.set_position(sam.person_id, "none", JETSON))
+    assert (end.state, end.reason, end.refusal, saved) == ("failed", NO_POSITION, None, NO_POSITION)
+
+
+async def test_a_queued_job_is_refused_when_its_turn_comes_after_its_person_was_removed(srig, tmp_path):
+    """Before the server's next check of its laptops has stopped it."""
+    end, saved = await turn_comes_after(srig, tmp_path, lambda sam: srig.store.remove_person(sam.person_id, JETSON))
+    assert (end.state, end.reason, saved) == ("failed", REMOVED_LAPTOP, REMOVED_LAPTOP)
+
+
+async def test_a_job_whose_ai_is_switched_off_while_its_share_is_checked_is_refused_and_never_counted(srig):
+    srig.readings.gate.clear()
+    srig.mode("answer_only", people=True)
+    sam = await member(srig, "Sam Lee")
+    job = await srig.start(laptop=sam)
+    await sam.got.state(job, "checking")
+    srig.store.set_ai(sam.person_id, False, JETSON)
+    srig.readings.gate.set()
+    end = await sam.got.end(job)
+    assert (end.state, end.reason) == ("failed", AI_OFF)
+    assert sam.got.states(job) == ["queued", "checking", "failed"]
+    assert srig.launches == [] and srig.share.paired()
+
+
+async def test_a_running_job_finishes_after_the_ai_was_switched_off(rig, tmp_path):
+    rig.mode("gate", people=True)
+    sam = await member(rig, "Sam Lee")
+    job = await rig.start(str(tmp_path / "go"), laptop=sam)
+    await sam.got.state(job, "running")
+    rig.store.set_ai(sam.person_id, False, JETSON)
+    (tmp_path / "go").touch()
+    end = await sam.got.end(job)
+    assert (end.state, end.reason) == ("done", None)
+    assert sam.got.states(job) == ["queued", "running", "done"]
+    with pytest.raises(Refused, match=r"^The AI is off for you\. A mentor can tell you why\.$"):
+        await rig.start(laptop=sam)   # only the next one is refused
 
 
 # ---- tidy text ----

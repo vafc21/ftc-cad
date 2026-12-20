@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from . import people
 from .adapters import (
     Adapter, Failed, Finished, HelperEnded, HelperStarted, HelperText, HelperTool, Session, Text, Trouble, classify,
     is_session_id, stdin_text,
@@ -34,7 +35,7 @@ from .protocol import (
     MAX_HELPER_TASK, MAX_HELPER_TEXT, MAX_HELPER_TOOLS, JobHelper, JobProposal, JobStart, JobState, JobStateMsg,
     JobText, Refusal, Report, ServerMessage,
 )
-from .store import NotFound, Store
+from .store import REMOVED_LAPTOP, Caller, NotFound, Store
 from .tools import JobContext, ToolServer
 from .usage import LABELS
 from .words import moment, used_up
@@ -69,6 +70,17 @@ class Refused(Exception):
     def __init__(self, text: str, refusal: Refusal | None = None):
         super().__init__(text)
         self.refusal = refusal
+
+
+def why_no_ai(caller: Caller | None) -> str | None:
+    """Why this person may not use the AI now, or None. A caller of None: no person rules."""
+    if caller is None:
+        return None
+    if not people.may(caller.position, "use_ai"):
+        return people.refusal(caller.position, "use_ai")
+    if not caller.ai:
+        return people.AI_OFF
+    return None
 
 
 def refusal_text(refusal: Refusal, labels: Mapping[str, str], now: datetime | None = None) -> str:
@@ -205,6 +217,7 @@ class _Job:
     stopped: bool = False       # because the laptop asked for it: then it ends as `stopped`
     over: bool = False          # how it ends is decided; it only has to be saved and told
     counted: bool = False       # FTC CAD's share was told it started, and is still to be told it ended
+    has_person: bool = False    # its laptop had a person when it was asked for: one gone since was removed
     unsaved_chat: Callable[[], None] | None = None   # the store call that remembers or forgets its chat
     visible: _Visible = field(default_factory=_Visible)
     helpers: dict[str, _Helper] = field(default_factory=dict)   # by the program's id of the helper
@@ -218,8 +231,10 @@ class _Job:
 class Jobs:
     def __init__(self, store: Store, hub: Hub, tools: ToolServer, adapters: Mapping[str, Adapter],
                  launch: Launcher, *, max_jobs: int, laptop_wait_s: float,
-                 on_end: Callable[[str], None] = lambda cli: None, share: Share | None = None):
+                 on_end: Callable[[str], None] = lambda cli: None, share: Share | None = None,
+                 caller: Callable[[str], Caller | None] = lambda laptop_id: None):
         self._store, self._hub, self._tools = store, hub, tools
+        self._caller = caller   # a laptop's person as they are now (store.caller); None: no person rules
         self._adapters, self._launch = adapters, launch
         self._max_jobs, self._laptop_wait_s = max_jobs, laptop_wait_s
         self._on_end = on_end   # gets the job's `cli` when it has ended; must not block
@@ -237,6 +252,9 @@ class Jobs:
         """Queues a job and returns its id. Raises Refused."""
         if self._closing:
             raise Refused(STOPPING)
+        caller = self._caller(laptop_id)
+        if (why := why_no_ai(caller)) is not None:
+            raise Refused(why)
         if not msg.message.strip():
             raise Refused("Write a message first.")
         if len(msg.message) > MAX_MESSAGE:
@@ -262,7 +280,8 @@ class Jobs:
 
         job = _Job(msg, self._adapters[model.cli], JobContext(
             job_id=str(uuid.uuid4()), project_id=msg.project_id, laptop_id=laptop_id,
-            base_source=base, draft=base, verified_source=None, report=None, on_wait=on_wait))
+            base_source=base, draft=base, verified_source=None, report=None, on_wait=on_wait),
+            has_person=caller is not None)
         self._store.add_job(job.id, msg.project_id, laptop_id)
         self._jobs[job.id] = job
         self._tell(job, "queued")   # before anything else, or the hub keeps nothing for a reconnect
@@ -472,8 +491,10 @@ class Jobs:
             return _End("failed", BROKEN)
 
     async def _may_start(self, job: _Job) -> Refusal | None:
-        """FTC CAD's share, now that the job has its turn: why it may not start, or None, and then it
-        counts as started. While a reading of its plan is waited for, the job is `checking`."""
+        """Its person and FTC CAD's share, now that the job has its turn: why it may not start, or None,
+        and then it counts as started. While a reading of its plan is waited for, the job is `checking`.
+        Raises _JobFailed if its person may not use the AI now; it never counts then."""
+        self._still_may_use_ai(job)
         if self._share is None:
             return None
         cli = job.adapter.cli
@@ -487,12 +508,21 @@ class Jobs:
             self._set_state(job, "checking")
         refusal = await self._unless_stopped(job, checking)
         if refusal is None:
+            self._still_may_use_ai(job)   # the reading may have taken a while
             job.counted = True   # first: job_started counts it even if saving that fails
             try:
                 self._share.job_started(cli)
             except sqlite3.Error:   # it counts; only a restart now would forget that it ran
                 log.warning("job %s: that it started could not be saved for FTC CAD's share", job.id)
         return refusal
+
+    def _still_may_use_ai(self, job: _Job) -> None:
+        """Asks again who the job's laptop belongs to: their AI may have been switched off, their position
+        dropped, or they were removed, while the job waited."""
+        caller = self._caller(job.ctx.laptop_id)
+        why = REMOVED_LAPTOP if caller is None and job.has_person else why_no_ai(caller)
+        if why is not None:
+            raise _JobFailed(why)
 
     def _not_counted(self, job: _Job) -> None:
         """Tells FTC CAD's share that a job it was told of has ended: once, however it ended."""
