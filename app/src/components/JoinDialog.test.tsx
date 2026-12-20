@@ -72,6 +72,51 @@ test("Check the code shows who it is for, and the 'You typed' line only when the
   expect(page.getByText(/You typed/).query()).toBeNull();
 });
 
+test("on 'This code is for', the focus is on Join, which reads who it is for, so Enter joins", async () => {
+  await checked();
+  await expect.element(joinButton).toHaveFocus();
+  await expect.element(joinButton).toHaveClass("primary");
+  await expect.element(joinButton).toHaveAccessibleDescription(/This code is for: Sam Lee · Builder/);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(join).toHaveBeenCalledOnce());
+  expect(joined).toHaveBeenCalledExactlyOnceWith("You joined as Sam Lee, Builder, on Sam's laptop.");
+});
+
+test("a code for someone whose name shares no word with the typed one warns, and Back is the main button", async () => {
+  check.mockResolvedValue({ name: "Ana Cruz", position: "builder" });
+  await opened({ name: "Sam" });
+  await address.fill("100.104.22.23");
+  await code.fill("KD7F-QX3M-PW9T");
+  await checkButton.click();
+  const warning = page.getByText("This code is for Ana Cruz. Is that you?");
+  await expect.element(warning).toBeVisible();
+  expect(page.getByText(/You typed/).query()).toBeNull();
+  const back = page.getByRole("button", { name: "Back" });
+  await expect.element(back).toHaveFocus();
+  await expect.element(back).toHaveClass("primary");
+  await expect.element(joinButton).not.toHaveClass("primary");
+  await expect.element(back).toHaveAccessibleDescription(/This code is for Ana Cruz\. Is that you\?/);
+  await userEvent.keyboard("{Enter}"); // goes back, never joins
+  await expect.element(code).toHaveFocus();
+  expect(join).not.toHaveBeenCalled();
+
+  // Ana herself can still join: Join is there, only not the main button.
+  await checkButton.click();
+  await joinButton.click();
+  await vi.waitFor(() => expect(join).toHaveBeenCalledOnce());
+});
+
+test("a name that shares a word with the code's, in any case, gets the calm line", async () => {
+  check.mockResolvedValue({ name: "Sam Lee", position: "builder" });
+  await opened({ name: "sam l." });
+  await address.fill("100.104.22.23");
+  await code.fill("KD7F-QX3M-PW9T");
+  await checkButton.click();
+  await expect.element(page.getByText('You typed "sam l." at the start. The team will call you Sam Lee.')).toBeVisible();
+  expect(page.getByText(/Is that you\?/).query()).toBeNull();
+  await expect.element(joinButton).toHaveFocus();
+});
+
 test("the laptop's name can be changed before joining, and goes with the join", async () => {
   await opened();
   await page.getByRole("button", { name: "Change" }).click();

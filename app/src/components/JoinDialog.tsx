@@ -31,7 +31,16 @@ export function shownAddress(url: string | null | undefined): string {
   return url.replace(/^http:\/\//, "").replace(/:8787$/, "");
 }
 
-type Field = "address" | "code" | "laptop" | "who";
+type Field = "address" | "code" | "laptop" | "join" | "back";
+
+/** The words of a name, in small letters: "Sam Lee" and "sam l." share "sam". */
+const words = (name: string) => new Set(name.toLocaleLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+
+/** Whether the name typed at the start may well be this code's person: they share a word. */
+export function mayBeThem(typed: string, invited: string): boolean {
+  const invitedWords = words(invited);
+  return [...words(typed)].some((word) => invitedWords.has(word));
+}
 
 /**
  * Joining with a code, in two steps: the code is checked first, and the person says whether it is
@@ -40,7 +49,13 @@ type Field = "address" | "code" | "laptop" | "who";
 export function JoinDialog(props: Props) {
   const { name, canRename, onCheck, onLeaves, onJoin, onJoined, onClose } = props;
   const dialog = useRef<HTMLDialogElement>(null);
-  const fields = { address: useRef<HTMLInputElement>(null), code: useRef<HTMLInputElement>(null), laptop: useRef<HTMLInputElement>(null), who: useRef<HTMLDivElement>(null) };
+  const fields = {
+    address: useRef<HTMLInputElement>(null),
+    code: useRef<HTMLInputElement>(null),
+    laptop: useRef<HTMLInputElement>(null),
+    join: useRef<HTMLButtonElement>(null),
+    back: useRef<HTMLButtonElement>(null),
+  };
   const [address, setAddress] = useState(props.address);
   const [code, setCode] = useState("");
   const [laptopName, setLaptopName] = useState(props.laptopName);
@@ -106,7 +121,8 @@ export function JoinDialog(props: Props) {
       setQuestion(null);
       setIsSure(false);
       setWho(answer);
-      setFocus({ to: "who" });
+      // Enter joins. For someone else's code, Enter goes back instead.
+      setFocus({ to: name !== null && !mayBeThem(name, answer.name) ? "back" : "join" });
     });
   }
 
@@ -151,6 +167,8 @@ export function JoinDialog(props: Props) {
       </p>
     ) : null;
   const said = question ?? (problem && !problem.field ? problem.problem : null);
+  /** The code is for someone whose name shares no word with the one typed at the start. */
+  const isSomeoneElse = who !== null && name !== null && !mayBeThem(name, who.name);
 
   return (
     <dialog className="dialog" ref={dialog} aria-labelledby="join" onClose={onClose}>
@@ -158,15 +176,20 @@ export function JoinDialog(props: Props) {
         <h2 id="join">Join your team</h2>
         <div className="scroll">
           {who ? (
-            <div className="who" ref={fields.who} tabIndex={-1}>
+            <div className="who" id="join-who">
               <p>This code is for:</p>
               <p className="person">
                 {who.name} · {POSITION_WORDS[who.position]}
               </p>
-              {name !== null && name !== who.name && (
-                <p>
-                  You typed "{name}" at the start. The team will call you {who.name}.
-                </p>
+              {isSomeoneElse ? (
+                <p className="question">This code is for {who.name}. Is that you?</p>
+              ) : (
+                name !== null &&
+                name !== who.name && (
+                  <p>
+                    You typed "{name}" at the start. The team will call you {who.name}.
+                  </p>
+                )
               )}
               <p>Not you? Don't join. Ask the mentor.</p>
             </div>
@@ -244,10 +267,22 @@ export function JoinDialog(props: Props) {
         <div className="buttons">
           {who ? (
             <>
-              <button type="button" onClick={back}>
+              <button
+                type="button"
+                ref={fields.back}
+                className={isSomeoneElse ? "primary" : undefined}
+                aria-describedby={isSomeoneElse ? "join-who" : undefined}
+                onClick={back}
+              >
                 Back
               </button>
-              <button type="submit" className="primary" aria-disabled={isBusy}>
+              <button
+                type="submit"
+                ref={fields.join}
+                className={isSomeoneElse ? undefined : "primary"}
+                aria-describedby="join-who"
+                aria-disabled={isBusy}
+              >
                 {isBusy ? "Joining…" : question === null ? "Join" : "Join anyway"}
               </button>
             </>
