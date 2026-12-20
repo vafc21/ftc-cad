@@ -24,7 +24,7 @@ const SERVER = {
   on: "on",
   off: "off",
   no_tailscale: "Tailscale is off",
-  bad_key: "wrong key",
+  bad_key: "laptop removed",
 };
 
 export function App() {

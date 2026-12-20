@@ -1,7 +1,7 @@
 import { type KeyboardEvent, useRef } from "react";
 import { flushSync } from "react-dom";
 import type { FailureText } from "../lib/failure";
-import { type Job, type SessionState, isFinal } from "../state/session";
+import { type Job, type SessionState, isBusy, isFinal } from "../state/session";
 import {
   NOT_JOINED,
   REMOVED_HERE,
@@ -18,7 +18,7 @@ import { planLabel, refusalText } from "../lib/usage";
 import { Chat } from "./Chat";
 import type { View } from "./Design";
 import { ModelPicker } from "./ModelPicker";
-import { Strip } from "./Strip";
+import { Strip, TROUBLE_WHY } from "./Strip";
 import { Trouble } from "./Trouble";
 import { UsageLine } from "./UsageLine";
 import { useMinutes } from "./useMinutes";
@@ -106,6 +106,9 @@ export function AssistantPanel({ state, workspace, view = null, onJoin, onProjec
   );
 }
 
+/** What the message box says while it is empty. */
+const PLACEHOLDER = "Describe a part or a change";
+
 const isTrouble = (connection: WorkspaceState["connection"]) => connection === "off" || connection === "no_tailscale";
 
 /** Why there is no assistant right now. With a project open, the block tells it. */
@@ -165,6 +168,15 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
   // Only when somebody wants to send. Without a connection the reason is above the block.
   const hint = (hasText || isShare) && !isSending && isOn && blocked !== whyNoAi ? blocked : null;
   const describedBy = [whyNoAi && "ai-why", hint && "send-hint"].filter(Boolean).join(" ") || undefined;
+  // Send is greyed out, but keeps the focus, with the reason that the panel already gives.
+  const isUnavailable = whyNoAi !== null || blocked !== null || !hasText;
+  let sendWhy: string | undefined;
+  if (whyNoAi !== null) sendWhy = "ai-why";
+  else if (isTrouble(state.connection)) sendWhy = TROUBLE_WHY;
+  else if (hint !== null) sendWhy = "send-hint";
+  else if (isUnavailable) sendWhy = "send-why";
+  // Like the hint, a reason waits for text, unless the message itself is still on its way.
+  const sendWhyText = (hasText || isBusy(session) ? blocked : null) ?? PLACEHOLDER;
 
   function sendWithEnter(event: KeyboardEvent) {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -199,7 +211,7 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
         whyNoKeep={whyNotHere(state, "keep")}
       />
       {whyNoAi && (
-        <p className="hint" id="ai-why">
+        <p className="hint above" id="ai-why">
           {whyNoAi}
         </p>
       )}
@@ -207,7 +219,7 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
         ref={message}
         aria-label="Message"
         aria-describedby={describedBy}
-        placeholder="Describe a part or a change"
+        placeholder={PLACEHOLDER}
         value={draft}
         readOnly={isSending}
         onChange={(event) => workspace.type(event.target.value)}
@@ -230,17 +242,21 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
           dock={dock}
           message={message}
         />
-        {/* Greyed out by the position or the switch, it keeps the focus and says why. */}
         <button
           type="button"
           className={proposal ? undefined : "primary"}
-          disabled={whyNoAi === null && (blocked !== null || !hasText)}
-          aria-disabled={whyNoAi !== null || undefined}
-          aria-describedby={whyNoAi === null ? undefined : "ai-why"}
-          onClick={() => workspace.send()}
+          aria-disabled={isUnavailable || undefined}
+          aria-describedby={sendWhy}
+          onClick={() => !isUnavailable && workspace.send()}
         >
           Send
         </button>
+        {/* Not on screen: the reason that waits for text, or the box's own words while it is empty. */}
+        {sendWhy === "send-why" && (
+          <span hidden id="send-why">
+            {sendWhyText}
+          </span>
+        )}
       </div>
     </div>
   );

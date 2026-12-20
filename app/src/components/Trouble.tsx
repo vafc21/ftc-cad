@@ -9,17 +9,19 @@ interface Props {
   /** A job of the open project is not over. */
   isRunning: boolean;
   onTryNow: () => void;
+  /** For the line that says why, so that a greyed-out control can point to it. */
+  id?: string;
 }
 
 /** Why the server can't be reached, where the user looks: at the top of the block. */
-export function Trouble({ connection, nextTry, isRunning, onTryNow }: Props) {
+export function Trouble({ connection, nextTry, isRunning, onTryNow, id }: Props) {
   const isOff = connection === "off";
   return (
     <>
       <div className="trouble line">
         <FailedIcon />
         <p>
-          <span role="status">
+          <span role="status" id={id}>
             {isOff ? (
               <strong>Can't reach the server.</strong>
             ) : (

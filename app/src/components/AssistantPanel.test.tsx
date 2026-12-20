@@ -1264,7 +1264,7 @@ test("a position change from the server changes the buttons without a restart", 
   expect(page.getByText(NO_KEEP).query()).toBeNull();
   server.sendMe({ ai: true });
   await expect.element(page.getByText(AI_OFF)).not.toBeInTheDocument();
-  await expect.element(sendButton).not.toHaveAttribute("aria-disabled", "true");
+  await expect.element(sendButton).toHaveAccessibleDescription("Describe a part or a change"); // only the empty box
   await keepAnyway.click();
   await expect.element(page.getByText(KEEP_MINE_WARNING)).toBeVisible();
 });
@@ -1279,4 +1279,50 @@ test("with no project open, New project says why for No position yet", async () 
   await userEvent.keyboard("{Enter}");
   expect(openProjects).not.toHaveBeenCalled();
   await isFree(page.getByRole("button", { name: "Open project" })); // looking is for everyone
+});
+
+test.for(["light", "dark"] as const)("at 911 x 480 in %s the position's reasons fit beside a change and can be read", async (theme) => {
+  await commands.setTheme(theme);
+  try {
+    await page.viewport(911, 480);
+    server.person.position = "none";
+    await opened();
+    workspace.measured(CLAW, "claw 1", reports.claw as unknown as Report);
+    server.send(state("running"), proposed(reports.clawWiderHoles), state("done"));
+    await isGreyed(keep, NO_KEEP);
+    await expect.element(page.getByText(NO_AI)).toBeVisible();
+    const isInside = (element: Element) => {
+      const { left, right, top, bottom } = element.getBoundingClientRect();
+      return left >= 0 && right <= 911 && top >= 0 && bottom <= 480;
+    };
+    const readable = (element: Element) =>
+      expect(contrast(getComputedStyle(element).color, backgroundOf(element)), element.textContent!).toBeGreaterThanOrEqual(4.5);
+    const reasons = [page.getByText(NO_KEEP).element(), page.getByText(NO_AI).element()];
+    for (const element of reasons) readable(element);
+    for (const element of [...reasons, keep.element(), message.element(), sendButton.element()]) {
+      expect(isInside(element), element.textContent!).toBe(true);
+    }
+    expect(document.querySelector(".assistant")!.scrollWidth).toBe(document.querySelector(".assistant")!.clientWidth);
+  } finally {
+    await commands.setTheme("light");
+  }
+});
+
+test("Send stays focusable while a job runs, and says why", async () => {
+  await opened();
+  await isGreyed(sendButton, "Describe a part or a change"); // nothing typed yet
+  await send("make a plate");
+  server.send(state("running"));
+  await expect.element(stopButton).toBeVisible();
+  await isGreyed(sendButton, "You can send the next message when this one is done.");
+  await message.fill("and then");
+  await isGreyed(sendButton, "You can send the next message when this one is done.");
+  await sendButton.click({ force: true });
+  expect(server.receivedOf("job.start")).toHaveLength(1);
+  await expect.element(message).toHaveValue("and then");
+
+  // Without the server, Send points to the line that says so.
+  server.isUp = false;
+  server.drop();
+  await isGreyed(sendButton, "Can't reach the server.");
 });

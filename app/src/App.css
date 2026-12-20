@@ -1094,6 +1094,11 @@ input[aria-invalid="true"] {
   color: var(--quiet);
 }
 
+/* The position or the AI switch, above the message box: clear of the block's edge. */
+.hint.above {
+  padding-top: 6px;
+}
+
 /* FTC CAD's share, for screen readers until the message box has the focus. */
 .hint.for-readers {
   padding: 0;

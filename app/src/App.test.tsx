@@ -507,6 +507,7 @@ test("a removed laptop hears that it was removed and how to come back", async ()
   server.drop();
   await page.getByRole("button", { name: "Try now" }).click();
   await expect.element(page.getByRole("complementary").getByRole("status").filter({ hasText: REMOVED })).toBeVisible();
+  await expect.element(page.getByText("Server: laptop removed")).toBeVisible();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
   await expect.element(dialog.getByText(REMOVED)).toBeVisible();

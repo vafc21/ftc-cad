@@ -85,6 +85,7 @@ export function Strip(props: Props) {
           nextTry={nextTry}
           isRunning={isRunning}
           onTryNow={() => workspace.tryNow()}
+          id={TROUBLE_WHY}
         />
       )}
       <div className="line">
@@ -284,6 +285,8 @@ function Conflict({
 }
 
 const KEEP_WHY = "keep-why";
+/** The line that says why the server can't be reached, which Send points to. */
+export const TROUBLE_WHY = "trouble-why";
 
 /** Keep, greyed out by the position: it keeps the focus, and its reason is its description. */
 const greyed = (why: string | null) =>
