@@ -105,7 +105,11 @@ export function AssistantPanel({ state, workspace, view = null, onJoin, onProjec
           />
         )}
       </aside>
-      {session && <UsageLine usage={usage} model={models.find(({ id }) => id === model)} />}
+      {session && (
+        <section className="usage-line" aria-labelledby="assistant">
+          <UsageLine usage={usage} model={models.find(({ id }) => id === model)} />
+        </section>
+      )}
     </>
   );
 }

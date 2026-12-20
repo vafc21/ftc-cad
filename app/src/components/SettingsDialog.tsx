@@ -125,7 +125,7 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
       <>
         <PendingButton
           type="button"
-          pending={isBusy} reason="Cancelling…"
+          pending={isBusy}
           onClick={() => void once(() => done(ask.onCancelMyCode), () => go("main", "settings-add"))}
         >
           Cancel this code
@@ -195,7 +195,7 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
         <PendingButton
           type="button"
           className="primary danger"
-          pending={isBusy} reason="Removing…"
+          pending={isBusy}
           onClick={() => void once(() => done(() => ask.onRemoveMyLaptop(other.id)), () => go("laptops", "settings-done"))}
         >
           Remove
@@ -220,7 +220,7 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
         <PendingButton
           type="button"
           className="primary danger"
-          pending={isBusy} reason="Removing…"
+          pending={isBusy}
           onClick={() => void once(() => done(ask.onRemoveThisLaptop), () => {})}
         >
           Remove this laptop
@@ -240,7 +240,7 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
               <PendingButton
                 type="button"
                 id="settings-add"
-                pending={isBusy} reason="Making a code…"
+                pending={isBusy}
                 onClick={() =>
                   void once(ask.onMyCode, (made) => {
                     setCode(made);

@@ -80,7 +80,6 @@ export function Strip(props: Props) {
 
   return (
     <div className={isEmpty ? "strip empty" : "strip"} data-ready={isReady || undefined}>
-      {proposal?.isKeeping && <span hidden id="keeping">Saving…</span>}
       {trouble && (
         <Trouble
           connection={trouble}
@@ -292,9 +291,10 @@ const KEEP_WHY = "keep-why";
 /** The line that says why the server can't be reached, which Send points to. */
 export const TROUBLE_WHY = "trouble-why";
 
-/** Keep, greyed out by the position: it keeps the focus, and its reason is its description. */
+/** Greyed out while busy, or for Keep by the position: it keeps the focus. The position's reason is its
+ *  description; while busy the buttons say nothing more, as before. */
 const greyed = (busy: boolean, why: string | null = null) =>
-  busy || why ? { "aria-disabled": true, "aria-describedby": why ? KEEP_WHY : "keeping" } : {};
+  busy || why ? { "aria-disabled": true, "aria-describedby": why ? KEEP_WHY : undefined } : {};
 
 /** The reason, said once below the buttons that it greys out. */
 const Why = ({ why }: { why: string | null }) =>

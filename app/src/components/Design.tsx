@@ -272,7 +272,7 @@ function PartList({ name, report }: { name: string; report: Report }) {
       <summary title={name}>
         <Icon name="layers" /><span>{name}</span><Icon name="down" size={14} />
       </summary>
-      <ul tabIndex={0} aria-label={name}>
+      <ul tabIndex={0} aria-label={count(report.parts.length, "part")}>
         {report.parts.map((part, i) => (
           <li key={i} title={`${part.name} · ${sides(part.size)} mm`}>
             <Icon name="cube" size={15} />

@@ -34,6 +34,11 @@ export function ProjectMenu(props: Props) {
   const [problem, setProblem] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const blocked = !canUse || why !== null;
+  const listSaid = !isSetUp
+    ? "Set up the server in Settings to see your projects."
+    : canUse
+      ? "There are no projects yet."
+      : "The list of projects is on the server, which can't be reached.";
   const reason = why ? "new-project-why" : !canUse ? "projects-offline" : null;
   const cannotCreate = blocked || isCreating || !name.trim();
 
@@ -93,7 +98,7 @@ export function ProjectMenu(props: Props) {
           onRefresh();
         }}
       >
-        {projects.length > 0 ? (
+        {projects.length > 0 && (
           <ul>
             {projects.map(({ id, name, note }) => (
               <li key={id}>
@@ -106,17 +111,12 @@ export function ProjectMenu(props: Props) {
               </li>
             ))}
           </ul>
-        ) : (
-          <p className="quiet" id="projects-offline">
-            {!isSetUp
-              ? "Set up the server in Settings to see your projects."
-              : canUse
-                ? "There are no projects yet."
-                : "The list of projects is on the server, which can't be reached."}
-          </p>
         )}
-        {projects.length > 0 && !canUse && (
-          <p className="quiet" id="projects-offline">The list of projects is on the server, which can't be reached.</p>
+        {/* With projects from before, only a list that can't be refreshed is told about. */}
+        {(projects.length === 0 || !canUse) && (
+          <p className="quiet" id="projects-offline">
+            {listSaid}
+          </p>
         )}
         <form onSubmit={create}>
           <label>
@@ -132,10 +132,9 @@ export function ProjectMenu(props: Props) {
             />
           </label>
           <button type="submit" className="primary" aria-disabled={cannotCreate || undefined}
-            aria-describedby={cannotCreate ? reason ?? "create-why" : undefined}>
+            aria-describedby={(cannotCreate && reason) || undefined}>
             <Icon name="plus" />Create
           </button>
-          {cannotCreate && !reason && <span hidden id="create-why">{isCreating ? "Working" : "Name, for example Intake bracket"}</span>}
         </form>
         {why && (
           <p className="quiet" id="new-project-why">

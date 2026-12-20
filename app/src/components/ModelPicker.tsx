@@ -244,7 +244,7 @@ function Plans({ usage, models }: { usage: Usage; models: Model[] }) {
           {plans && (
             <>
               {checked && " "}
-              <span className="command" tabIndex={0} title={CHANGE_SHARE.command}>
+              <span className="command" title={CHANGE_SHARE.command}>
                 {CHANGE_SHARE.text}
               </span>
             </>

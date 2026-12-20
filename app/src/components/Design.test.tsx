@@ -8,6 +8,12 @@ import type { EngineError, Report } from "../lib/engine";
 import { answer, changed, copies, frames, inRows, plateGlb } from "../testing";
 import { Design } from "./Design";
 
+declare module "vitest/browser" {
+  interface BrowserCommands {
+    setForcedColors: (forcedColors: "active" | "none") => Promise<void>;
+  }
+}
+
 /** The Rust side of the app. */
 const runDesign = vi.fn();
 const exportStep = vi.fn();
@@ -243,6 +249,65 @@ test("a failed export says why, and only one runs at a time", async () => {
   await expect.element(page.getByRole("alert")).toHaveTextContent(message);
   await expect.element(exportButton).toBeEnabled();
   await expect.element(page.getByText("Size: 60 x 40 x 6.5 mm")).toBeVisible();
+});
+
+/** Greyed out with its reason, and still reached by the keyboard. */
+async function isGreyed(control: ReturnType<typeof page.getByRole>, why: string | RegExp) {
+  await expect.element(control).toHaveAttribute("aria-disabled", "true");
+  await expect.element(control).toHaveAccessibleDescription(why);
+  await expect.element(control).not.toHaveAttribute("disabled"); // which would take it out of the keyboard's way
+  control.element().focus();
+  expect(document.activeElement).toBe(control.element());
+}
+
+test("Export STEP stays focusable while the engine starts or a file is saved, and says why", async () => {
+  const run = Promise.withResolvers<ArrayBuffer>();
+  runDesign.mockReturnValueOnce(run.promise);
+  save.mockResolvedValue("/no/a.step");
+  const writing = Promise.withResolvers<null>();
+  exportStep.mockReturnValue(writing.promise);
+  await render(<Design {...plate} />);
+  await isGreyed(exportButton, "Starting the CAD engine");
+  await exportButton.click({ force: true });
+  expect(save).not.toHaveBeenCalled();
+  run.resolve(plateAnswer(await plateGlb()));
+  await expect.element(exportButton).not.toHaveAttribute("aria-disabled");
+  await expect.element(exportButton).toHaveAccessibleDescription("");
+  await exportButton.click();
+  await isGreyed(exportButton, "Saving the STEP file");
+  await exportButton.click({ force: true });
+  expect(save).toHaveBeenCalledOnce();
+  writing.resolve(null);
+  await expect.element(page.getByText("Saved to /no/a.step")).toBeVisible();
+  await expect.element(exportButton).not.toHaveAttribute("aria-disabled");
+});
+
+test("after a first run that failed, Export STEP points to what went wrong", async () => {
+  runDesign.mockRejectedValueOnce({ kind: "start", message: "The CAD engine couldn't start.", line: null });
+  await render(<Design {...plate} />);
+  await isGreyed(exportButton, /^The CAD engine couldn't start\./);
+});
+
+test("in a Windows contrast theme, a greyed-out button looks unavailable, as a disabled one does", async () => {
+  runDesign.mockReturnValue(new Promise(() => {})); // the engine keeps starting
+  await render(<Design {...plate} />);
+  await expect.element(exportButton).toHaveAttribute("aria-disabled", "true");
+  const disabled = Object.assign(document.createElement("button"), { disabled: true, textContent: "Disabled" });
+  const working = Object.assign(document.createElement("button"), { textContent: "Working" });
+  document.querySelector(".export")!.append(disabled, working);
+  await commands.setForcedColors("active");
+  try {
+    const grey = getComputedStyle(disabled).color;
+    expect(getComputedStyle(working).color).not.toBe(grey); // the theme has a colour of its own for it
+    const greyed = exportButton.element();
+    expect(getComputedStyle(greyed).color).toBe(grey);
+    expect(getComputedStyle(greyed).borderTopColor).toBe(grey);
+    expect(getComputedStyle(greyed.querySelector(".icon")!).color).toBe(grey);
+  } finally {
+    await commands.setForcedColors("none");
+    disabled.remove();
+    working.remove();
+  }
 });
 
 test.for([

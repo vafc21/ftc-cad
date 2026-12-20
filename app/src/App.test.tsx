@@ -21,6 +21,8 @@ const checkUpdates = vi.fn<() => Promise<UpdateCheck>>();
 const openReleasePage = vi.fn();
 let choices: unknown[];
 let titles: string[];
+/** The settings come from the disk once this is over. */
+let settingsRead: Promise<void> | null;
 
 /** The width on screen says which design it is. */
 const WIDTHS: Record<string, number> = { "claw 1": 11, "claw new": 22, "claw from elsewhere": 33, "arm 1": 44, "start design": 55 };
@@ -38,6 +40,7 @@ beforeEach(async () => {
   const laptop = new FakeLaptop(server, { get: () => settings, set: (next) => (settings = next) });
   choices = [];
   titles = [];
+  settingsRead = null;
   const glb = await plateGlb();
   save.mockReset().mockResolvedValue(null);
   exportStep.mockReset().mockResolvedValue(null);
@@ -48,7 +51,7 @@ beforeEach(async () => {
     return answer(JSON.stringify(report), glb);
   });
   server.install((command, args) => {
-    if (command === "load_settings") return settings;
+    if (command === "load_settings") return settingsRead ? settingsRead.then(() => settings) : settings;
     if (command === "save_choices") return void choices.push(args.choices);
     if (command === "run_design") return runDesign(args);
     if (command === "plugin:dialog|save") return save(args);
@@ -142,8 +145,11 @@ test("a server that is off leaves the example, until it is back", async () => {
   await render(<App />);
   await expect.element(size("the plate")).toBeVisible();
   await expect.element(page.getByText("Server: off")).toBeVisible();
-  server.hasTailscale = false; // the laptop's side
-  await page.getByRole("button", { name: "Try now" }).click();
+  // The laptop's side. Pressed in the same moment: the app's own next try, 1 s after the first, would
+  // otherwise find Tailscale off first and take the button away while the click waits for it.
+  const tryNow = page.getByRole("button", { name: "Try now" }).element() as HTMLElement;
+  server.hasTailscale = false;
+  tryNow.click();
   await expect.element(page.getByText("Server: Tailscale is off")).toBeVisible();
   server.hasTailscale = true;
   server.isUp = true;
@@ -584,6 +590,34 @@ test("Team, before Settings, opens over the 3D view, and Escape gives the focus 
   await expect.element(team).toHaveFocus();
 });
 
+/** Greyed out with its reason, and still reached by the keyboard. */
+async function isGreyed(control: ReturnType<typeof page.getByRole>, why: string | RegExp) {
+  await expect.element(control).toHaveAttribute("aria-disabled", "true");
+  await expect.element(control).toHaveAccessibleDescription(why);
+  await expect.element(control).not.toHaveAttribute("disabled"); // which would take it out of the keyboard's way
+  control.element().focus();
+  expect(document.activeElement).toBe(control.element());
+}
+
+test("while the last project opens, Team and Settings stay focusable and say why", async () => {
+  const read = Promise.withResolvers<void>();
+  settingsRead = read.promise;
+  await render(<App />);
+  const team = page.getByRole("button", { name: "Team", exact: true });
+  const settingsButton = page.getByRole("button", { name: "Settings", exact: true });
+  for (const button of [team, settingsButton]) {
+    await isGreyed(button, "Opening the last project");
+    await button.click({ force: true });
+  }
+  expect(page.getByRole("dialog").query()).toBeNull();
+  read.resolve();
+  await expect.element(size("claw 1")).toBeVisible();
+  for (const button of [team, settingsButton]) {
+    await expect.element(button).not.toHaveAttribute("aria-disabled");
+    await expect.element(button).not.toHaveAccessibleDescription("Opening the last project");
+  }
+});
+
 test("the assistant's text does not redraw the 3D view", async () => {
   await opened();
   server.send(running);
@@ -697,6 +731,28 @@ test("the keyboard reaches everything, with a visible focus", async () => {
   names.push(document.activeElement!.textContent!);
   const top = ["Claw version 1, changed", "Team", "Settings", "Export STEP", "3D view", "Fit"];
   expect(names).toEqual([...top, "Chat", "Keep", "Undo", "Message", "Model and speed: Claude Opus 5.5 Normal"]);
+});
+
+test("the list of parts comes after Fit, and is named by how many parts there are", async () => {
+  const glb = await plateGlb();
+  const parts: Report["parts"] = ["left finger", "right finger"].map((name) => ({ name, size: [10, 20, 6], volume: 1200, valid: true }));
+  runDesign.mockImplementation(({ source }) => {
+    const report: Report = { ...REPORT, total_size: [WIDTHS[source] ?? 60, 40, 6], parts };
+    return answer(JSON.stringify(report), glb);
+  });
+  await opened();
+  const list = page.getByRole("list", { name: "2 parts" });
+  await expect.element(list).toBeVisible();
+  await expect.element(list.getByText("right finger")).toBeVisible();
+  await expect.element(page.getByRole("contentinfo").getByText("2 parts", { exact: true })).toBeVisible(); // the same words
+  page.getByRole("button", { name: "Fit" }).element().focus();
+  const names: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    await userEvent.keyboard("{Tab}");
+    const focused = document.activeElement!;
+    names.push(focused.getAttribute("aria-label") ?? focused.textContent!);
+  }
+  expect(names).toEqual(["Claw", "2 parts", "Chat"]);
 });
 
 test("once after opening, the app checks for a newer version, and shows it in the top bar", async () => {

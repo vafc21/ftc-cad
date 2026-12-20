@@ -43,6 +43,8 @@ export default defineConfig({
             commands: {
               /** Switches the system setting for light or dark. */
               setTheme: ({ page }, colorScheme: "light" | "dark") => page.emulateMedia({ colorScheme }),
+              /** Switches a Windows contrast theme on or off. */
+              setForcedColors: ({ page }, forcedColors: "active" | "none") => page.emulateMedia({ forcedColors }),
             },
           },
         },

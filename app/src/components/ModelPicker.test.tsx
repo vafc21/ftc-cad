@@ -218,6 +218,7 @@ test("the tooltip of 'Change the share on the Jetson.' has the command", async (
   const change = list.getByText("Change the share on the Jetson.");
   await expect.element(change).toBeVisible();
   expect(change.element().getAttribute("title")).toBe(COMMAND);
+  expect(change.element().tabIndex).toBe(-1); // a tab stop that does nothing would only be in the way
   expect(change.element().parentElement!.textContent).toBe("Checked 4 min ago. Change the share on the Jetson.");
   expect(list.element().textContent).not.toContain("sudo"); // only Vlad can use it, on the Jetson
   expect(list.getByText(/Anything else you do/).query()).toBeNull();

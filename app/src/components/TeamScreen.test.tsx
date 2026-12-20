@@ -410,6 +410,7 @@ test("removing asks first, with what stays", async () => {
   await sure.click();
   await expect.element(sure).toHaveTextContent("Removing…");
   await expect.element(sure).toHaveAttribute("aria-disabled", "true");
+  await expect.element(sure).toHaveAccessibleDescription(""); // its label says it
   expect(actions.removePerson).toHaveBeenCalledExactlyOnceWith(SAM);
   answer.answer(null);
   await expect.element(step).not.toBeInTheDocument();
@@ -441,6 +442,7 @@ test("an invite waiting shows when it runs out and Cancel invite; one that ran o
   await newCode.click();
   await expect.element(newCode).toHaveTextContent("Making a code…");
   await expect.element(newCode).toHaveAttribute("aria-disabled", "true");
+  await expect.element(newCode).toHaveAccessibleDescription(""); // its label says it
   made.answer(madeCode);
   const code = page.getByRole("dialog", { name: "Invite for Kim Park" });
   await expect.element(code).toBeVisible();

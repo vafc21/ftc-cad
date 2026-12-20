@@ -84,7 +84,7 @@ strong, b { font-weight: 650; }
 ::selection { color: var(--on-accent); background: var(--accent); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 :where(button, input, textarea, summary, [tabindex]) { scroll-margin: 5px; }
-:where(.chat, .strip, .scroll, .people, .parts ul, .models, .menu, .menu ul, textarea) {
+:where(.assistant, .chat, .strip, .scroll, .people, .parts ul, .models, .menu, .menu ul, textarea) {
   scrollbar-color: var(--edge) transparent;
   scrollbar-width: thin;
 }
@@ -844,8 +844,9 @@ details[open] > summary .i-next { rotate: 90deg; }
   color: var(--quiet);
   overflow-wrap: anywhere;
 }
-.app > .usage {
-  grid-area: usage;
+/* A region of the Assistant, for those who move by landmarks; on screen it is only the line. */
+.app > .usage-line { grid-area: usage; display: grid; min-width: 0; }
+.usage-line > .usage {
   padding-inline: 4px calc(var(--gap) + 4px);
   justify-content: center;
   line-height: 1.25;
@@ -879,16 +880,6 @@ details[open] > summary .i-next { rotate: 90deg; }
 .plans .usage .detail { grid-column: 1 / -1; padding-left: 12px; }
 .plans .line { display: block; }
 .command { text-decoration: underline dotted; text-underline-offset: 2px; cursor: help; }
-.command:focus-visible { display: block; }
-.command:focus-visible::after {
-  content: attr(title);
-  display: block;
-  margin-top: 4px;
-  padding: 5px;
-  background: var(--field);
-  color: var(--text);
-  font: 12px/1.4 var(--mono);
-}
 
 /* Modal sheets. The title and action row stay put while the middle scrolls. */
 .dialog {
@@ -1282,8 +1273,8 @@ p.code-shown { text-align: center; }
   .menu { left: 105px; }
   .top:has(.release:not(:empty), .elsewhere, .joined:not(:empty)) .menu { left: 46px; }
   .bottom { font-size: 12px; }
-  .app > .usage { justify-content: start; padding-inline: 0 var(--gap); gap: 5px; }
-  .app > .usage .bar { width: 27px; }
+  .usage-line > .usage { justify-content: start; padding-inline: 0 var(--gap); gap: 5px; }
+  .usage-line > .usage .bar { width: 27px; }
   .parts { font-size: 12px; }
   .parts[open] { min-width: 134px; }
   .parts summary { font-size: 12px; padding: 6px 9px; }
@@ -1368,4 +1359,8 @@ p.code-shown { text-align: center; }
   .people [aria-selected="true"], .speed label:has(:checked), .row:has(:checked) {
     border: 2px solid Highlight;
   }
+  /* Greyed out but focusable: the theme's colour for what can't be used, as for :disabled. Over the
+     greyed and primary rules above, whose own colours the theme takes away. */
+  [aria-disabled="true"], [aria-disabled="true"] .icon { color: GrayText !important; }
+  [aria-disabled="true"] { border-color: GrayText !important; }
 }

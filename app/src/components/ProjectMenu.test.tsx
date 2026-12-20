@@ -81,6 +81,39 @@ test("without a server it says so, and nothing can be made", async () => {
   await expect.element(menu.getByRole("textbox", { name: "New project" })).toBeDisabled();
 });
 
+test.for([
+  [true, "The list of projects is on the server, which can't be reached."],
+  [false, "Set up the server in Settings to see your projects."],
+] as const)("with projects from before and no server (set up: %s), it says %j", async ([isSetUp, said]) => {
+  await render(<ProjectMenu {...props} canUse={false} isSetUp={isSetUp} />);
+  await button.click();
+  await expect.element(menu.getByRole("button", { name: "Claw" })).toBeVisible();
+  await expect.element(menu.getByText(said)).toBeVisible();
+  expect(menu.element().querySelectorAll("p.quiet")).toHaveLength(1);
+  const name = menu.getByRole("textbox", { name: "New project" });
+  await expect.element(name).toHaveAttribute("aria-disabled", "true");
+  await expect.element(name).toHaveAccessibleDescription(said);
+});
+
+test("Create waits for a name, and while it makes the project, with no words of its own", async () => {
+  const made = Promise.withResolvers<string | null>();
+  create.mockReturnValue(made.promise);
+  await render(<ProjectMenu {...props} />);
+  await button.click();
+  const createButton = menu.getByRole("button", { name: "Create" });
+  await expect.element(createButton).toHaveAttribute("aria-disabled", "true");
+  await expect.element(createButton).toHaveAccessibleDescription(""); // the field's placeholder says it
+  await menu.getByRole("textbox", { name: "New project" }).fill("Intake");
+  await expect.element(createButton).not.toHaveAttribute("aria-disabled");
+  await createButton.click();
+  await expect.element(createButton).toHaveAttribute("aria-disabled", "true");
+  await expect.element(createButton).toHaveAccessibleDescription("");
+  await createButton.click({ force: true });
+  expect(create).toHaveBeenCalledOnce();
+  made.resolve(null);
+  await expect.element(menu).not.toBeInTheDocument();
+});
+
 test("the name field shows what a name looks like, which is not a project of the list", async () => {
   await render(<ProjectMenu {...props} />);
   await button.click();

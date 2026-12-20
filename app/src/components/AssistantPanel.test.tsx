@@ -258,12 +258,18 @@ test("the minutes of a job count on, and screen readers are not told each of the
   }
 });
 
-test("without a model nothing can be sent, and it says so once there is a message", async () => {
+test("without a model nothing can be sent: Send says why from the start, the visible hint waits for a message", async () => {
   settings = { ...settings, model: null };
   await opened();
   const hint = page.getByText("Pick a model.", { exact: true });
+  // The reason is Send's description before anything is typed. Its text sits in a hidden span that
+  // aria-describedby points to; nothing about it is on screen yet.
   await isGreyed(sendButton, "Pick a model.");
-  await expect.element(hint).not.toBeVisible();
+  const reason = document.getElementById(sendButton.element().getAttribute("aria-describedby")!)!;
+  expect(reason.hidden).toBe(true);
+  expect(hint.elements()).toEqual([reason]);
+  expect(document.querySelector("#send-hint")).toBeNull();
+  await expect.element(message).not.toHaveAccessibleDescription(/Pick a model/);
   await expect.element(page.getByText("Usage shows when you pick a model")).toBeVisible();
   await message.fill("hello");
   await expect.element(hint).toBeVisible();
@@ -374,14 +380,30 @@ test("without the report of the version before, only the new size is told", asyn
   expect(document.querySelectorAll(".facts > dt")).toHaveLength(1);
 });
 
-test("Send explains the pending change even with an empty draft", async () => {
+test("with an empty message box, Send names what blocks it; only when nothing does, it asks for a message", async () => {
   await opened();
   server.send(state("running"), proposed(reports.plate), state("done"));
   await expect.element(keep).toBeVisible();
   await expect.element(message).toHaveValue("");
-  await isGreyed(sendButton, "Keep or undo the change first.");
+  await isGreyed(sendButton, "Keep or undo the change first."); // not the placeholder, though the box is empty
   await undo.click();
-  await isGreyed(sendButton, "Describe a part or a change");
+  await isGreyed(sendButton, "Describe a part or a change"); // the empty box is all that is left
+});
+
+test("Keep and Undo stay focusable while the change is saved, and gain no words", async () => {
+  await opened();
+  server.send(state("running"), proposed(reports.plate), state("done"));
+  await expect.element(keep).toBeVisible();
+  const saving = Promise.withResolvers<void>();
+  server.holdBack = saving.promise;
+  await keep.click();
+  for (const button of [keep, undo]) {
+    await isGreyed(button, ""); // the old buttons had no reason either; the labels stay
+    await button.click({ force: true });
+  }
+  saving.resolve();
+  await expect.element(chat.getByText("Kept as version 2")).toBeVisible();
+  expect(server.projects[0].versions).toHaveLength(2);
 });
 
 test("many changes are cut short", async () => {
@@ -1185,7 +1207,7 @@ const keepMine = page.getByRole("button", { name: "Keep mine", exact: true });
 const KEEP_MINE_WARNING = "Version 2 stays saved, but yours becomes the newest and leaves out its changes.";
 
 /** Greyed out with its reason, and still reached by the keyboard. */
-async function isGreyed(control: ReturnType<typeof page.getByRole>, why: string) {
+async function isGreyed(control: ReturnType<typeof page.getByRole>, why: string | RegExp) {
   await expect.element(control).toHaveAttribute("aria-disabled", "true");
   await expect.element(control).toHaveAccessibleDescription(why);
   await expect.element(control).not.toHaveAttribute("disabled"); // which would take it out of the keyboard's way
@@ -1275,11 +1297,13 @@ test("a position change from the server changes the buttons without a restart", 
   expect(page.getByText(NO_KEEP).query()).toBeNull();
   server.sendMe({ ai: true });
   await expect.element(page.getByText(AI_OFF)).not.toBeInTheDocument();
-  await isGreyed(sendButton, "Keep or undo the change first."); // permission restored, proposal still open
+  // The AI is back, but the change still waits: Send names that, though the message box is empty.
+  await isGreyed(sendButton, "Keep or undo the change first.");
   await keepAnyway.click();
   await expect.element(page.getByText(KEEP_MINE_WARNING)).toBeVisible();
   await keepMine.click();
-  await expect.element(sendButton).toHaveAccessibleDescription("Describe a part or a change"); // only the empty box
+  // Kept: now only the empty box holds Send back, and the placeholder says what to do.
+  await expect.element(sendButton).toHaveAccessibleDescription("Describe a part or a change");
 });
 
 test("with no project open, New project says why for No position yet", async () => {
@@ -1319,6 +1343,29 @@ test.for(["light", "dark"] as const)("at 911 x 480 in %s the position's reasons 
   } finally {
     await commands.setTheme("light");
   }
+});
+
+test("Stop stays focusable while the job stops or the server is away, and says why", async () => {
+  await opened();
+  await send("make a plate");
+  server.send(state("running"));
+  await isFree(stopButton);
+  await stopButton.click();
+  await isGreyed(stopButton, "Stopping");
+  await stopButton.click({ force: true });
+  expect(server.receivedOf("job.stop")).toHaveLength(1);
+  server.isUp = false;
+  server.drop(); // the job goes on without this laptop
+  await isGreyed(stopButton, "Can't reach the server.");
+  await stopButton.click({ force: true });
+  expect(server.receivedOf("job.stop")).toHaveLength(1);
+});
+
+test("the usage line is found in the Assistant region", async () => {
+  settings = { ...settings, model: null };
+  await opened();
+  const region = page.getByRole("region", { name: "Assistant" });
+  await expect.element(region.getByText("Usage shows when you pick a model")).toBeVisible();
 });
 
 test("Send stays focusable while a job runs, and says why", async () => {
