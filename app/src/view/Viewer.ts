@@ -3,8 +3,8 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { type Model, addLights, readModel } from "./scene";
 
 const THEMES = {
-  light: { background: "#e8ebee", grid: "#8d98a3" },
-  dark: { background: "#1c1f23", grid: "#707a85" },
+  light: { background: "#edf1f6", grid: "#8698b1" },
+  dark: { background: "#171c25", grid: "#607895" },
 };
 /** Looks from the front right above. */
 const FIRST_DIRECTION = new THREE.Vector3(0.55, -1, 0.8).normalize();

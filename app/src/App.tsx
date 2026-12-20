@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import "./App.css";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { Design, type ExportState, type View } from "./components/Design";
+import { Icon, Mark } from "./components/Icons";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { JoinDialog, shownAddress } from "./components/JoinDialog";
 import { CHANGE_READY, ProjectMenu } from "./components/ProjectMenu";
@@ -65,6 +66,7 @@ export function App() {
   const design = source === null ? EXAMPLE : { ...session!.project, source };
   const title = titleOf(Object.values(state.sessions));
   const isUnsaved = !!session?.proposal && source === session.proposal.source;
+  const loading = state.url === undefined;
 
   // For the taskbar, while the user is in another program.
   useEffect(() => {
@@ -79,6 +81,7 @@ export function App() {
   return (
     <div className="app">
       <header className="top">
+        <div className="brand"><Mark /><span>FTC CAD</span></div>
         <ProjectMenu
           title={design.name}
           version={session && shownVersion(session)}
@@ -97,21 +100,26 @@ export function App() {
         <p className="quiet joined" role="status">
           {state.hasKey && joined}
         </p>
-        <p className="quiet" role="status">
+        <p className="quiet release" role="status">
           {newer && <UpdateLine version={newer} onDownload={download} />}
         </p>
-        <p className="quiet">Server: {SERVER[state.connection]}</p>
+        <p className="server" data-connection={state.connection}>Server: {SERVER[state.connection]}</p>
         {/* Over the 3D view. When it closes, the focus comes back to this button. */}
-        <button type="button" disabled={state.url === undefined} onClick={() => setDialog("team")}>
-          Team
+        <button type="button" className="tool" aria-disabled={loading || undefined}
+          aria-describedby={loading ? "opening" : undefined} onClick={() => !loading && setDialog("team")}>
+          <Icon name="team" size={18} />Team
         </button>
         <button
           type="button"
           ref={settingsButton}
-          disabled={state.url === undefined}
-          onClick={() => setDialog("settings")}
+          className="tool gear"
+          title="Settings"
+          aria-label="Settings"
+          aria-disabled={loading || undefined}
+          aria-describedby={loading ? "opening" : undefined}
+          onClick={() => !loading && setDialog("settings")}
         >
-          Settings
+          <Icon name="settings" size={18} />
         </button>
       </header>
 
@@ -242,7 +250,8 @@ function Opening() {
     <>
       <div className="export" />
       <main className="middle">
-        <p className="starting" role="status">
+        <p className="starting" role="status" id="opening">
+          <Mark />
           Opening the last project
         </p>
       </main>

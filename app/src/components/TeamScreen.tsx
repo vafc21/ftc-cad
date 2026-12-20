@@ -5,6 +5,8 @@ import { InviteDialog, firstName, onlyOwnerSwitchesOn } from "./InviteDialog";
 import { shownAddress } from "./JoinDialog";
 import { AiOff, ChangePosition, Laptops, RemovePerson, Rename, WhatChanged, isOwn } from "./TeamDialogs";
 import { useMinutes } from "./useMinutes";
+import { Icon, type IconName } from "./Icons";
+import { PendingButton } from "./PendingButton";
 
 /** What the Team screen asks of the workspace. Each change gives the server's sentence, or `null`. */
 export type TeamActions = Pick<
@@ -32,6 +34,15 @@ type Open =
 
 /** The strip's own presses. */
 type Press = "cancel" | "code";
+
+const actionIcons: Record<string, IconName> = {
+  "team-code": "key",
+  "team-rename": "edit",
+  "team-position": "person",
+  "team-laptops": "laptop",
+  "team-remove": "trash",
+  "team-cancel": "close",
+};
 
 /** Where a person stands, at the end of their row: when seen, or their invite. */
 function standing(member: Member, now: number): string {
@@ -247,7 +258,7 @@ export function TeamScreen({ state, actions, onClose }: Props) {
       }}
     >
       <div className="head">
-        <h2 id="team-title">Team</h2>
+        <h2 id="team-title"><Icon name="team" size={21} />Team</h2>
         {/* Always there, so that screen readers read out what comes into it. */}
         <p className="quiet" role="status">
           {said}
@@ -255,15 +266,15 @@ export function TeamScreen({ state, actions, onClose }: Props) {
         {isMentor && (
           <>
             <button type="button" id="team-changes" onClick={() => setOpen({ kind: "changes" })}>
-              What changed
+              <Icon name="history" />What changed
             </button>
-            <button type="button" id="team-invite" onClick={() => setOpen({ kind: "invite" })}>
-              Invite someone
+            <button type="button" className="primary" id="team-invite" onClick={() => setOpen({ kind: "invite" })}>
+              <Icon name="invite" />Invite someone
             </button>
           </>
         )}
-        <button type="button" className="close" aria-label="Close" onClick={() => dialog.current!.close()}>
-          ×
+        <button type="button" className="tool close" aria-label="Close" title="Close" onClick={() => dialog.current!.close()}>
+          <Icon name="close" size={18} />
         </button>
       </div>
       {!isMentor && team && <p className="who-approves">Mentors and mechanical leads approve what goes into the robot.</p>}
@@ -280,12 +291,19 @@ export function TeamScreen({ state, actions, onClose }: Props) {
               tabIndex={member.id === picked?.id ? 0 : -1}
               onClick={() => pick(member)}
             >
-              <span>{member.isOwner ? `${member.name} (owner)` : member.name}</span>
+              <span className="member">
+                <Icon name={member.id === picked?.id ? "check" : "person"} />
+                {member.isOwner ? `${member.name} (owner)` : member.name}
+              </span>
               <span>{POSITION_WORDS[member.position]}</span>
               {isMentor && (
                 <>
-                  <span>{member.ai ? "AI on" : "AI off"}</span>
-                  <span>{standing(member, now)}</span>
+                  <span className={member.ai ? "ai-on" : "ai-off"}>{member.ai ? "AI on" : "AI off"}</span>
+                  <span className="standing">
+                    {!(member.laptops ?? []).length && (member.code || member.ranOut) &&
+                      <Icon name={member.code ? "mail" : "clock"} size={14} />}
+                    {standing(member, now)}
+                  </span>
                 </>
               )}
             </div>
@@ -361,15 +379,17 @@ function Strip({
     if (reason !== null && !reasons.includes(reason)) reasons.push(reason);
     const describedBy = reason === null ? undefined : reason === OWNER_ON_JETSON ? "team-owner" : `team-why-${reasons.indexOf(reason)}`;
     return (
-      <button
+      <PendingButton
         type="button"
         id={id}
-        aria-disabled={reason !== null || isBusy || undefined}
+        pending={isBusy}
+        aria-disabled={reason !== null || undefined}
         aria-describedby={describedBy}
         onClick={() => reason === null && onClick()}
       >
+        {reason ? <Icon name="lock" size={15} /> : actionIcons[id] && <Icon name={actionIcons[id]} size={15} />}
         {label}
-      </button>
+      </PendingButton>
     );
   };
   const codeButton = (label: string) =>
@@ -452,7 +472,7 @@ function Strip({
         {changeButton}
         {ai}
       </div>
-      <p>{laptopLine}</p>
+      <p className="devices"><Icon name={laptops.length ? "laptop" : "mail"} />{laptopLine}</p>
       {isOwner ? (
         <p id="team-owner">{OWNER_ON_JETSON}</p>
       ) : (

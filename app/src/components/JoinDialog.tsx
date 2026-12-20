@@ -1,6 +1,8 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
 import { NOT_A_CODE, POSITION_WORDS, type Position, normalizeCode, readInvite } from "../lib/team";
 import type { CodeCheck, JoinProblem, Joined } from "../state/workspace";
+import { Icon } from "./Icons";
+import { PendingButton } from "./PendingButton";
 
 interface Props {
   /** To start from, as `shownAddress` writes it. */
@@ -173,12 +175,13 @@ export function JoinDialog(props: Props) {
   return (
     <dialog className="dialog" ref={dialog} aria-labelledby="join" onClose={onClose}>
       <form onSubmit={who ? join : check} onInput={() => setProblem(null)} noValidate>
-        <h2 id="join">Join your team</h2>
+        <h2 id="join"><Icon name="team" size={21} />Join your team</h2>
         <div className="scroll">
           {who ? (
             <div className="who" id="join-who">
               <p>This code is for:</p>
               <p className="person">
+                <Icon name="person" size={19} />
                 {who.name} · {POSITION_WORDS[who.position]}
               </p>
               {isSomeoneElse ? (
@@ -199,6 +202,7 @@ export function JoinDialog(props: Props) {
                 Server address
                 <input
                   ref={fields.address}
+                  className="address-field"
                   value={address}
                   onChange={(event) => typed("address", event.target.value)}
                   autoFocus
@@ -242,6 +246,7 @@ export function JoinDialog(props: Props) {
                 </label>
               ) : (
                 <p className="laptop-name">
+                  <Icon name="laptop" size={18} />
                   <span>Laptop name: {laptopName}</span>
                   {canRename && (
                     <button
@@ -276,24 +281,24 @@ export function JoinDialog(props: Props) {
               >
                 Back
               </button>
-              <button
+              <PendingButton
                 type="submit"
                 ref={fields.join}
                 className={isSomeoneElse ? undefined : "primary"}
                 aria-describedby="join-who"
-                aria-disabled={isBusy}
+                pending={isBusy}
               >
                 {isBusy ? "Joining…" : question === null ? "Join" : "Join anyway"}
-              </button>
+              </PendingButton>
             </>
           ) : (
             <>
               <button type="button" onClick={() => dialog.current!.close()}>
                 Not now
               </button>
-              <button type="submit" className="primary" aria-disabled={isBusy}>
-                {isBusy ? "Checking…" : "Check the code"}
-              </button>
+              <PendingButton type="submit" className="primary" pending={isBusy}>
+                {isBusy ? "Checking…" : "Check the code"}<Icon name="forward" />
+              </PendingButton>
             </>
           )}
         </div>

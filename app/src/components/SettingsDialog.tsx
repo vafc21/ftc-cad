@@ -4,6 +4,8 @@ import type { UpdateCheck } from "../lib/updates";
 import { REMOVED_HERE, type WorkspaceState } from "../state/workspace";
 import { shownAddress } from "./JoinDialog";
 import { UpdateLine } from "./UpdateLine";
+import { Icon } from "./Icons";
+import { PendingButton } from "./PendingButton";
 
 interface Props {
   state: Pick<WorkspaceState, "url" | "hasKey" | "name" | "me"> & Partial<Pick<WorkspaceState, "connection">>;
@@ -121,13 +123,13 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
     );
     buttons = (
       <>
-        <button
+        <PendingButton
           type="button"
-          aria-disabled={isBusy}
+          pending={isBusy} reason="Cancelling…"
           onClick={() => void once(() => done(ask.onCancelMyCode), () => go("main", "settings-add"))}
         >
           Cancel this code
-        </button>
+        </PendingButton>
         <button type="button" className="primary" onClick={() => go("main", "settings-add")}>
           Done
         </button>
@@ -142,6 +144,7 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
         <ul className="laptops">
           {(me.laptops ?? []).map(({ id, name, seenAt }) => (
             <li key={id}>
+              <Icon name="laptop" size={18} />
               <span>
                 {name}
                 {id === me.laptopId && " (this laptop)"}, {seenText(seenAt, Date.now())}
@@ -189,14 +192,14 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
         <button type="button" id="settings-cancel" onClick={() => go("laptops", `settings-remove-${other.id}`)}>
           Cancel
         </button>
-        <button
+        <PendingButton
           type="button"
-          className="primary"
-          aria-disabled={isBusy}
+          className="primary danger"
+          pending={isBusy} reason="Removing…"
           onClick={() => void once(() => done(() => ask.onRemoveMyLaptop(other.id)), () => go("laptops", "settings-done"))}
         >
           Remove
-        </button>
+        </PendingButton>
       </>
     );
   } else if (step === "remove") {
@@ -214,14 +217,14 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
         <button type="button" onClick={() => go("main", "settings-remove")}>
           Cancel
         </button>
-        <button
+        <PendingButton
           type="button"
-          className="primary"
-          aria-disabled={isBusy}
+          className="primary danger"
+          pending={isBusy} reason="Removing…"
           onClick={() => void once(() => done(ask.onRemoveThisLaptop), () => {})}
         >
           Remove this laptop
-        </button>
+        </PendingButton>
       </>
     );
   } else {
@@ -229,12 +232,15 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
       <>
         {hasKey ? (
           <>
-            <p>{me ? `Joined as ${me.name} · ${POSITION_WORDS[me.position]}, on ${me.laptopName}` : "Joined"}</p>
+            <p className="identity">
+              <Icon name="person" size={20} />
+              {me ? `Joined as ${me.name} · ${POSITION_WORDS[me.position]}, on ${me.laptopName}` : "Joined"}
+            </p>
             <div className="actions">
-              <button
+              <PendingButton
                 type="button"
                 id="settings-add"
-                aria-disabled={isBusy}
+                pending={isBusy} reason="Making a code…"
                 onClick={() =>
                   void once(ask.onMyCode, (made) => {
                     setCode(made);
@@ -242,10 +248,10 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
                   })
                 }
               >
-                Add another laptop of mine
-              </button>
+                <Icon name="plus" />Add another laptop of mine<Icon name="next" />
+              </PendingButton>
               <button type="button" id="settings-laptops" onClick={() => go("laptops", "settings-step")}>
-                My laptops
+                <Icon name="laptop" />My laptops<Icon name="next" />
               </button>
               <button
                 type="button"
@@ -253,7 +259,7 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
                 {...ownersOnly("settings-owner")}
                 onClick={() => !isOwner && go("remove", "settings-step")}
               >
-                Remove this laptop from the team
+                <Icon name="trash" />Remove this laptop from the team<Icon name={isOwner ? "lock" : "next"} />
               </button>
             </div>
             {isOwner && (
@@ -268,13 +274,13 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
             {isRemoved && <p>{REMOVED_HERE}</p>}
             <NameForm name={state.name ?? ""} onSave={ask.onSaveName} />
             <button type="button" id="settings-join" onClick={ask.onJoin}>
-              Join with a code
+              <Icon name="key" />Join with a code
             </button>
           </>
         )}
         <div className="updates">
           <button type="button" onClick={() => void checkUpdates()}>
-            Check for updates
+            <Icon name="refresh" />Check for updates
           </button>
           {/* Always there, so that screen readers read out what comes into it. */}
           <p role="status">
@@ -295,7 +301,7 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
 
   return (
     <dialog className="dialog" ref={dialog} aria-labelledby="settings" onClose={onClose}>
-      <h2 id="settings">Settings</h2>
+      <h2 id="settings"><Icon name="settings" size={20} />Settings</h2>
       <div className="scroll">{middle}</div>
       <div className="buttons">{buttons}</div>
     </dialog>

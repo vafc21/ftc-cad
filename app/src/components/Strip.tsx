@@ -8,6 +8,7 @@ import { type Job, type Proposal, type SessionState, baseReport, isFinal, isStil
 import type { Workspace, WorkspaceState } from "../state/workspace";
 import type { View } from "./Design";
 import { FailedIcon } from "./FailedIcon";
+import { Icon } from "./Icons";
 import { Trouble } from "./Trouble";
 import { useMinutes } from "./useMinutes";
 
@@ -28,8 +29,8 @@ interface Props {
   refused: (refusal: Refusal) => string;
   /** The plan that a job runs on, such as "Claude". `null` if it is not known. */
   planOf: (job: Job) => string | null;
-  /** A message can be sent now. */
-  canSend: boolean;
+  /** Same description as Send when a retry is blocked. */
+  retryWhy?: string;
   /** Why this person's position can't keep a change, or `null`. */
   whyNoKeep: string | null;
 }
@@ -61,7 +62,7 @@ const SEEN = {
 export function Strip(props: Props) {
   const { session, connection, nextTry, workspace, seen, onDecided, onToMessage, failure, refused, planOf } =
     props;
-  const { canSend, whyNoKeep } = props;
+  const { retryWhy, whyNoKeep } = props;
   const { isSending, job, proposal, newer, draft, canRetry, refusal } = session;
   // Drawn again each minute, so that a refusal whose time has passed says that its share started again.
   useMinutes(refusal ?? job?.refusal);
@@ -78,7 +79,8 @@ export function Strip(props: Props) {
   const state = isSending ? "Sending" : isRunning ? runningText(job, planOf) : null;
 
   return (
-    <div className={isEmpty ? "strip empty" : "strip"}>
+    <div className={isEmpty ? "strip empty" : "strip"} data-ready={isReady || undefined}>
+      {proposal?.isKeeping && <span hidden id="keeping">Saving…</span>}
       {trouble && (
         <Trouble
           connection={trouble}
@@ -90,8 +92,9 @@ export function Strip(props: Props) {
       )}
       <div className="line">
         {/* It is always there, so that screen readers notice what changes in it. */}
-        <p role="status">
-          {state && <strong>{state}</strong>}
+        <p role="status" id="job-state">
+          {state && <><Icon name="clock" /><strong>{state}</strong></>}
+          {isReady && <Icon name={seen === "failed" ? "alert" : "layers"} />}
           {isReady && seen !== "failed" && (
             <>
               <strong>Change ready.</strong> {SEEN[seen]} It isn't saved yet.
@@ -108,13 +111,15 @@ export function Strip(props: Props) {
             <Minutes job={job} />
             <button
               type="button"
-              disabled={!isOn || job.isStopping}
+              aria-disabled={!isOn || job.isStopping || undefined}
+              aria-describedby={trouble ? TROUBLE_WHY : !isOn ? "connection-why" : job.isStopping ? "job-state" : undefined}
               onClick={() => {
+                if (!isOn || job.isStopping) return;
                 workspace.stopJob();
                 onToMessage(); // the button is disabled now
               }}
             >
-              Stop
+              <Icon name="stop" size={14} />Stop
             </button>
           </>
         )}
@@ -145,18 +150,17 @@ export function Strip(props: Props) {
           <button
             type="button"
             className="primary"
-            disabled={proposal.isKeeping}
-            {...greyed(whyNoKeep)}
-            onClick={() => whyNoKeep === null && void workspace.keep().then(onDecided)}
+            {...greyed(proposal.isKeeping, whyNoKeep)}
+            onClick={() => !proposal.isKeeping && whyNoKeep === null && void workspace.keep().then(onDecided)}
           >
-            Keep
+            <Icon name="check" />Keep
           </button>
           <button
             type="button"
-            disabled={proposal.isKeeping}
-            onClick={() => void workspace.undo().then(onDecided)}
+            {...greyed(proposal.isKeeping)}
+            onClick={() => !proposal.isKeeping && void workspace.undo().then(onDecided)}
           >
-            Undo
+            <Icon name="undo" />Undo
           </button>
         </div>
       )}
@@ -170,13 +174,15 @@ export function Strip(props: Props) {
       {canRetry && !isSending && !isRunning && (
         <button
           type="button"
-          disabled={!canSend}
+          aria-disabled={!!retryWhy || undefined}
+          aria-describedby={retryWhy}
           onClick={() => {
+            if (retryWhy) return;
             workspace.send();
             onToMessage(); // the button is gone
           }}
         >
-          Try again
+          <Icon name="refresh" />Try again
         </button>
       )}
       {hasFailed && job.message !== undefined && !draft && (
@@ -187,7 +193,7 @@ export function Strip(props: Props) {
             onToMessage();
           }}
         >
-          Use this message again
+          <Icon name="undo" />Use this message again
         </button>
       )}
       {isUnchecked && (
@@ -245,16 +251,15 @@ function Conflict({
               type="button"
               className="primary"
               ref={mine}
-              disabled={isBusy}
-              {...greyed(whyNoKeep)}
-              onClick={() => whyNoKeep === null && then(workspace.keepMine())}
+              {...greyed(isBusy, whyNoKeep)}
+              onClick={() => !isBusy && whyNoKeep === null && then(workspace.keepMine())}
             >
               Keep mine
             </button>
             <button
               type="button"
-              disabled={isBusy}
-              onClick={() => ask(false)}
+              {...greyed(isBusy)}
+              onClick={() => !isBusy && ask(false)}
             >
               Cancel
             </button>
@@ -262,19 +267,18 @@ function Conflict({
         </>
       ) : (
         <div className="decide wrap">
-          <button type="button" className="primary" disabled={isBusy} onClick={() => then(workspace.askAgain())}>
+          <button type="button" className="primary" {...greyed(isBusy)} onClick={() => !isBusy && then(workspace.askAgain())}>
             Ask again on version {n}
           </button>
           <button
             type="button"
             ref={anyway}
-            disabled={isBusy}
-            {...greyed(whyNoKeep)}
-            onClick={() => whyNoKeep === null && ask(true)}
+            {...greyed(isBusy, whyNoKeep)}
+            onClick={() => !isBusy && whyNoKeep === null && ask(true)}
           >
             Keep mine anyway
           </button>
-          <button type="button" disabled={isBusy} onClick={() => then(workspace.useTheirs())}>
+          <button type="button" {...greyed(isBusy)} onClick={() => !isBusy && then(workspace.useTheirs())}>
             Use theirs
           </button>
         </div>
@@ -289,8 +293,8 @@ const KEEP_WHY = "keep-why";
 export const TROUBLE_WHY = "trouble-why";
 
 /** Keep, greyed out by the position: it keeps the focus, and its reason is its description. */
-const greyed = (why: string | null) =>
-  why === null ? {} : { "aria-disabled": true, "aria-describedby": KEEP_WHY };
+const greyed = (busy: boolean, why: string | null = null) =>
+  busy || why ? { "aria-disabled": true, "aria-describedby": why ? KEEP_WHY : "keeping" } : {};
 
 /** The reason, said once below the buttons that it greys out. */
 const Why = ({ why }: { why: string | null }) =>

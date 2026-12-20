@@ -4,6 +4,7 @@ import { type EngineError, type Report, exportStep, runDesign, toEngineError } f
 import { count, sides } from "../lib/format";
 import { ModelView } from "../view/ModelView";
 import { FailedIcon } from "./FailedIcon";
+import { Icon, Mark } from "./Icons";
 
 interface Props {
   /** Of the project. Another one needs another React `key` too. */
@@ -129,15 +130,17 @@ export const Design = memo(function Design({
       ? "Saving the STEP file"
       : null;
 
+  const cannotExport = !shown || exported?.step === "saving";
   return (
     <>
       <div className="export">
         <button
           type="button"
-          disabled={!shown || exported?.step === "saving"}
-          onClick={() => shown && exportShown(shown)}
+          aria-disabled={cannotExport || undefined}
+          aria-describedby={cannotExport ? (progress ? "design-progress" : "design-problem") : undefined}
+          onClick={() => !cannotExport && shown && exportShown(shown)}
         >
-          Export STEP
+          <Icon name="export" />Export STEP
         </button>
       </div>
 
@@ -151,9 +154,13 @@ export const Design = memo(function Design({
           onTurned={onViewTurned}
         />
         {progress && !shown && (
-          <p className="starting" role="status">
+          <p className="starting" role="status" id="design-progress">
+            <Mark />
             {progress}
           </p>
+        )}
+        {shown && inView === shown.glb && shown.report.parts.length > 0 && (
+          <PartList name={name} report={shown.report} />
         )}
         {problem && !isRunning && (
           <DesignProblem
@@ -173,6 +180,7 @@ export const Design = memo(function Design({
         )}
         {exported?.step === "saved" && (
           <div className="message" role="status">
+            <Icon name="check" />
             <p>
               Saved to {exported.path}
               {exported.isUnsaved && " (with the change that isn't kept yet)"}
@@ -185,7 +193,7 @@ export const Design = memo(function Design({
       <footer className="bottom">
         {shown && <Numbers report={shown.report} />}
         {progress && shown && (
-          <p className="state" role="status">
+          <p className="state" role="status" id="design-progress">
             {progress}
           </p>
         )}
@@ -210,7 +218,7 @@ function DesignProblem({ problem, isUnsaved, still, onTryAgain, onAskFix }: Prob
   const isDesign = !isEngine && !problem.isView;
   const said = isUnsaved ? "The assistant's change has an error" : "This design has an error";
   return (
-    <div className="message" role="alert">
+    <div className="message" role="alert" id="design-problem">
       <FailedIcon />
       <div className="said">
         <p>
@@ -250,18 +258,38 @@ function fileName(name: string): string {
 
 function CloseButton({ onClick }: { onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick}>
-      Close
+    <button type="button" className="tool close" aria-label="Close" title="Close" onClick={onClick}>
+      <Icon name="close" />
     </button>
+  );
+}
+
+/** Only the parts actually shown. Native disclosure leaves the camera controls alone. */
+function PartList({ name, report }: { name: string; report: Report }) {
+  return (
+    <details className="parts" open>
+      <summary title={name}>
+        <Icon name="layers" /><span>{name}</span><Icon name="down" size={14} />
+      </summary>
+      <ul>
+        {report.parts.map((part, i) => (
+          <li key={i} title={`${part.name} · ${sides(part.size)} mm`}>
+            <Icon name="cube" size={15} />
+            <span>{part.name}</span>
+            <span className="dimensions">{sides(part.size)} mm</span>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
 function Numbers({ report }: { report: Report }) {
   return (
     <>
-      <p>Size: {sides(report.total_size)} mm</p>
-      <p>{count(report.parts.length, "part")}</p>
-      <p>{count(report.holes.length, "hole")}</p>
+      <p><Icon name="ruler" />Size: {sides(report.total_size)} mm</p>
+      <p><Icon name="layers" />{count(report.parts.length, "part")}</p>
+      <p><Icon name="bore" />{count(report.holes.length, "hole")}</p>
     </>
   );
 }

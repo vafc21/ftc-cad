@@ -1,6 +1,8 @@
 import { type ReactNode, type RefObject, type SyntheticEvent, useEffect, useId, useRef, useState } from "react";
 import { type Member, POSITIONS, POSITION_HELP, POSITION_WORDS, type Position, dayTime, seenText } from "../lib/team";
 import { firstName } from "./InviteDialog";
+import { Icon, type IconName } from "./Icons";
+import { PendingButton } from "./PendingButton";
 
 /**
  * React passes a dialog's close event on to the dialogs around it, which the browser doesn't: only
@@ -28,6 +30,7 @@ function useOnce(): [boolean, <T>(work: () => Promise<T>) => Promise<T | undefin
 
 interface StepProps {
   title: string;
+  icon: IconName;
   /** Where the focus starts. */
   focus: RefObject<HTMLElement | null>;
   /** Escape, Cancel, or the step is over. */
@@ -43,7 +46,7 @@ interface StepProps {
  * A 440 px dialog over the Team screen. Escape closes only this step, the one on top, as its Cancel
  * does; the Team screen stays.
  */
-export function Step({ title, focus, onClose, children, buttons, problem, describedBy }: StepProps) {
+export function Step({ title, icon, focus, onClose, children, buttons, problem, describedBy }: StepProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const id = useId();
   useEffect(() => {
@@ -58,7 +61,7 @@ export function Step({ title, focus, onClose, children, buttons, problem, descri
       aria-describedby={describedBy || undefined}
       onClose={(event) => isOwn(event) && onClose()}
     >
-      <h2 id={id}>{title}</h2>
+      <h2 id={id}><Icon name={icon} size={20} />{title}</h2>
       <div className="scroll">
         {children}
         {problem != null && (
@@ -106,6 +109,7 @@ export function ChangePosition({
   return (
     <Step
       title={`${person.name}'s position`}
+      icon="person"
       focus={first}
       onClose={onClose}
       problem={problem}
@@ -114,9 +118,9 @@ export function ChangePosition({
           <button type="button" onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void change()}>
+          <PendingButton type="button" className="primary" pending={isBusy} onClick={() => void change()}>
             {isBusy ? "Changing…" : "Change position"}
-          </button>
+          </PendingButton>
         </>
       }
     >
@@ -190,6 +194,7 @@ export function Laptops({
   return (
     <Step
       title={`Laptops of ${person.name}`}
+      icon="laptop"
       focus={done}
       onClose={onClose}
       buttons={
@@ -204,6 +209,7 @@ export function Laptops({
         <ul className="laptops">
           {laptops.map(({ id, name, seenAt }) => (
             <li key={id}>
+              <Icon name="laptop" size={18} />
               <span>
                 {name}
                 {id === thisLaptop && " (this laptop)"}, {seenText(seenAt, Date.now())}
@@ -219,6 +225,7 @@ export function Laptops({
         // It can't be undone, so it asks, with the focus on Cancel.
         <Step
           title={`Remove ${asked.name}? It will need a new code to join again.`}
+          icon="alert"
           focus={sure}
           onClose={() => back(`laptop-remove-${asked.id}`)}
           problem={problem}
@@ -228,9 +235,9 @@ export function Laptops({
               <button type="button" ref={sure} onClick={() => back(`laptop-remove-${asked.id}`)}>
                 Cancel
               </button>
-              <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void remove(asked)}>
+              <PendingButton type="button" className="primary danger" pending={isBusy} onClick={() => void remove(asked)}>
                 {isBusy ? "Removing…" : "Remove"}
-              </button>
+              </PendingButton>
             </>
           }
         >
@@ -280,6 +287,7 @@ export function RemovePerson({
   return (
     <Step
       title={`Remove ${person.name} from the team?`}
+      icon="alert"
       focus={cancel}
       onClose={onClose}
       problem={problem}
@@ -289,9 +297,9 @@ export function RemovePerson({
           <button type="button" ref={cancel} onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void remove()}>
+          <PendingButton type="button" className="primary danger" pending={isBusy} onClick={() => void remove()}>
             {isBusy ? "Removing…" : `Remove ${person.name}`}
-          </button>
+          </PendingButton>
         </>
       }
     >
@@ -338,6 +346,7 @@ export function AiOff({
   return (
     <Step
       title={`Switch the AI off for ${person.name}?`}
+      icon="alert"
       focus={cancel}
       onClose={onClose}
       problem={problem}
@@ -347,9 +356,9 @@ export function AiOff({
           <button type="button" ref={cancel} onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void switchOff()}>
+          <PendingButton type="button" className="primary danger" pending={isBusy} onClick={() => void switchOff()}>
             {isBusy ? "Switching off…" : "Switch off"}
-          </button>
+          </PendingButton>
         </>
       }
     >
@@ -389,6 +398,7 @@ export function Rename({
   return (
     <Step
       title={`Rename ${person.name}`}
+      icon="edit"
       focus={field}
       onClose={onClose}
       buttons={
@@ -396,9 +406,9 @@ export function Rename({
           <button type="button" onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void rename()}>
+          <PendingButton type="button" className="primary" pending={isBusy} onClick={() => void rename()}>
             {isBusy ? "Renaming…" : "Rename"}
-          </button>
+          </PendingButton>
         </>
       }
     >
@@ -448,6 +458,7 @@ export function WhatChanged({ load, onClose }: { load: () => Promise<{ at: strin
   return (
     <Step
       title="What changed"
+      icon="history"
       focus={close}
       onClose={onClose}
       problem={problem}
@@ -466,7 +477,7 @@ export function WhatChanged({ load, onClose }: { load: () => Promise<{ at: strin
         <ul className="changes">
           {changes.map(({ at, text }, index) => (
             <li key={index}>
-              {text}, {dayTime(Date.parse(at), now)}
+              {text}, <time dateTime={at}>{dayTime(Date.parse(at), now)}</time>
             </li>
           ))}
         </ul>

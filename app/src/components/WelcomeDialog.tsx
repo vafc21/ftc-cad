@@ -1,5 +1,7 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
 import { laptopNameFor } from "../lib/team";
+import { Icon, Mark, PlateSketch } from "./Icons";
+import { PendingButton } from "./PendingButton";
 
 interface Props {
   /** To start from: the name the server has for this laptop's person, or "". It may come later. */
@@ -54,7 +56,7 @@ export function WelcomeDialog({ name: suggested, onSave, onDone }: Props) {
   const shown = name.trim();
   return (
     <dialog
-      className="dialog"
+      className="dialog welcome"
       ref={dialog}
       aria-labelledby="welcome"
       aria-describedby="welcome-laptop welcome-next"
@@ -65,7 +67,7 @@ export function WelcomeDialog({ name: suggested, onSave, onDone }: Props) {
       }}
     >
       <form onSubmit={save}>
-        <h2 id="welcome">Welcome to FTC CAD</h2>
+        <h2 id="welcome"><Mark />Welcome to FTC CAD<PlateSketch /></h2>
         <div className="scroll">
           <label>
             What's your name?
@@ -92,12 +94,12 @@ export function WelcomeDialog({ name: suggested, onSave, onDone }: Props) {
           <p id="welcome-laptop" className="first-line">
             {shown && `This laptop will be called "${laptopNameFor(shown)}".`}
           </p>
-          <p id="welcome-next">Next, you'll join your team.</p>
+          <p id="welcome-next" className="quiet">Next, you'll join your team.</p>
         </div>
         <div className="buttons">
-          <button type="submit" className="primary" aria-disabled={isSaving}>
-            {isSaving ? "Saving…" : "Continue"}
-          </button>
+          <PendingButton type="submit" className="primary" pending={isSaving}>
+            {isSaving ? "Saving…" : "Continue"}<Icon name="forward" />
+          </PendingButton>
         </div>
       </form>
     </dialog>

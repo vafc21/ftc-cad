@@ -1,4 +1,5 @@
 import { type SubmitEvent, useRef, useState } from "react";
+import { Icon } from "./Icons";
 
 /** The note of a project whose change waits for Keep or Undo. */
 export const CHANGE_READY = "change ready";
@@ -28,12 +29,13 @@ interface Props {
 export function ProjectMenu(props: Props) {
   const { title, version, openId, projects, canUse, isSetUp, onOpen, onCreate, onRefresh, onCreated } = props;
   const why = props.whyNotCreate ?? null;
-  /** Greyed out by the position: it keeps the focus, and its reason is its description. */
-  const greyed = why === null ? {} : { "aria-disabled": true, "aria-describedby": "new-project-why" };
   const menu = useRef<HTMLDivElement>(null);
   const [name, setName] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
+  const blocked = !canUse || why !== null;
+  const reason = why ? "new-project-why" : !canUse ? "projects-offline" : null;
+  const cannotCreate = blocked || isCreating || !name.trim();
 
   async function open(id: string) {
     const problem = await onOpen(id);
@@ -43,7 +45,7 @@ export function ProjectMenu(props: Props) {
 
   async function create(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (why !== null) return;
+    if (cannotCreate) return;
     setIsCreating(true);
     const problem = await onCreate(name);
     setIsCreating(false);
@@ -60,12 +62,11 @@ export function ProjectMenu(props: Props) {
   return (
     <>
       <h1>
-        <button type="button" className="project" popoverTarget="projects">
+        <button type="button" className="project tool" popoverTarget="projects" title={title}>
+          <Icon name="folder" size={17} />
           <span className="name">{title}</span>
           {version !== null && <span className="quiet"> {version}</span>}
-          <svg viewBox="0 0 10 6" width="10" height="6" aria-hidden="true">
-            <path d="m1 1 4 4 4-4" />
-          </svg>
+          <Icon name="down" size={14} />
         </button>
       </h1>
       {ready.length > 0 && (
@@ -97,20 +98,25 @@ export function ProjectMenu(props: Props) {
             {projects.map(({ id, name, note }) => (
               <li key={id}>
                 <button type="button" aria-current={id === openId || undefined} onClick={() => void open(id)}>
-                  {name}
+                  <Icon name="cube" />
+                  <span>{name}</span>
                   {note && <span className="quiet"> {note}</span>}
+                  {id === openId && <Icon name="check" />}
                 </button>
               </li>
             ))}
           </ul>
         ) : (
-          <p className="quiet">
+          <p className="quiet" id="projects-offline">
             {!isSetUp
               ? "Set up the server in Settings to see your projects."
               : canUse
                 ? "There are no projects yet."
                 : "The list of projects is on the server, which can't be reached."}
           </p>
+        )}
+        {projects.length > 0 && !canUse && (
+          <p className="quiet" id="projects-offline">The list of projects is on the server, which can't be reached.</p>
         )}
         <form onSubmit={create}>
           <label>
@@ -120,14 +126,16 @@ export function ProjectMenu(props: Props) {
               onChange={(event) => setName(event.target.value)}
               placeholder="Name, for example Intake bracket"
               maxLength={100}
-              disabled={!canUse && why === null}
-              readOnly={why !== null}
-              {...greyed}
+              readOnly={blocked}
+              aria-disabled={blocked || undefined}
+              aria-describedby={reason ?? undefined}
             />
           </label>
-          <button type="submit" disabled={why === null && (!canUse || isCreating || !name.trim())} {...greyed}>
-            Create
+          <button type="submit" className="primary" aria-disabled={cannotCreate || undefined}
+            aria-describedby={cannotCreate ? reason ?? "create-why" : undefined}>
+            <Icon name="plus" />Create
           </button>
+          {cannotCreate && !reason && <span hidden id="create-why">{isCreating ? "Working" : "Name, for example Intake bracket"}</span>}
         </form>
         {why && (
           <p className="quiet" id="new-project-why">

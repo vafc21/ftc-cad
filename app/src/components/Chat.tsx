@@ -3,6 +3,7 @@ import { count, minutes } from "../lib/format";
 import type { FailureText } from "../lib/failure";
 import { type Helper, type Job, type SessionState, type Step, isFinal } from "../state/session";
 import { FailedIcon } from "./FailedIcon";
+import { Icon, PlateSketch } from "./Icons";
 
 /** What was asked and answered. What the user acts on is in the block below it. */
 export function Chat({
@@ -20,9 +21,10 @@ export function Chat({
   return (
     <div className="chat" role="log" aria-label="Chat" tabIndex={0} ref={chat}>
       {!job && (
-        <p className="quiet">
-          Describe a part or a change. For example: "Make a 60 x 40 x 6 mm plate with two 5 mm holes 40 mm apart".
-        </p>
+        <div className="intro">
+          <PlateSketch />
+          <p><strong>Describe a part or a change.</strong> For example: "Make a 60 x 40 x 6 mm plate with two 5 mm holes 40 mm apart".</p>
+        </div>
       )}
       {earlier.map((job) => (
         <ChatJob key={job.id} job={job} isOver failure={failure} />
@@ -58,14 +60,14 @@ function ChatJob({ job, isOver, onBringBack, failure }: ChatJobProps) {
       {worked && steps.length === 0 && <p className="quiet">{worked}</p>}
       {worked && steps.length > 0 && (
         <details className="worked">
-          <summary>{worked}</summary>
+          <summary><Icon name="steps" size={15} />{worked}<Icon name="next" size={13} /></summary>
           <Steps steps={steps} />
         </details>
       )}
       {/* Their text is their own: it stays in here, never in the answer. */}
       {helpers.length > 0 && (
         <details className="worked helpers">
-          <summary>Used {count(helpers.length, "helper")}</summary>
+          <summary><Icon name="team" size={15} />Used {count(helpers.length, "helper")}<Icon name="next" size={13} /></summary>
           <ol>
             {helpers.map((helper) => (
               <HelperLines key={helper.number} helper={helper} isWorking={!hasEnded && helper.state === "working"} />
@@ -77,6 +79,7 @@ function ChatJob({ job, isOver, onBringBack, failure }: ChatJobProps) {
       {!hasEnded && <Steps steps={steps} isWorking={state === "running"} />}
       {hasEnded && isOver && state !== "failed" && (
         <p className="quiet end">
+          <Icon name={job.settled === "undone" ? "undo" : state === "stopped" ? "stop" : "check"} />
           {endText(job)}
           {onBringBack && (
             <button type="button" onClick={onBringBack}>

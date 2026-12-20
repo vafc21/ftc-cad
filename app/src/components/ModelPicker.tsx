@@ -7,6 +7,7 @@ import { CHANGE_SHARE, type ShareRow, type Usage, ftcCadRows, ftcCadSummary } fr
 import type { Workspace, WorkspaceState } from "../state/workspace";
 import { UsageBar, usageClass } from "./UsageLine";
 import { useMinutes } from "./useMinutes";
+import { Icon } from "./Icons";
 
 interface Props {
   state: Pick<WorkspaceState, "models" | "model" | "effort" | "usage">;
@@ -81,14 +82,13 @@ export function ModelPicker({ state, workspace, running, dock, message }: Props)
   return (
     <>
       <button type="button" className="model" popoverTarget="models">
+        <Icon name="cpu" />
         <span className="for-readers">Model and speed: </span>
         <span className="name">
           {isForNext && "Next: "}
           {picked?.label ?? "Pick a model"} <span className="quiet">{SPEEDS[effort]}</span>
         </span>
-        <svg viewBox="0 0 10 6" width="10" height="6" aria-hidden="true">
-          <path d="m1 1 4 4 4-4" />
-        </svg>
+        <Icon name="down" size={14} />
       </button>
       <div
         className="models"
@@ -212,7 +212,7 @@ function Models({ models, model, effort, workspace, onPick }: ModelsProps) {
               onChange={() => workspace.choose({ model: row.model.id })}
             />
             {hasRanks && <span className={row.score ? "rank" : "rank none"}>{row.rank}</span>}
-            <span className="name">{row.model.label}</span>
+            <span className="name">{row.model.label}{row.model.id === model && <Icon name="check" size={14} />}</span>
             {hasRanks && <span className={row.score ? "score" : "score none"}>{row.score ?? "not scored yet"}</span>}
           </label>
         ))}
@@ -244,7 +244,7 @@ function Plans({ usage, models }: { usage: Usage; models: Model[] }) {
           {plans && (
             <>
               {checked && " "}
-              <span className="command" title={CHANGE_SHARE.command}>
+              <span className="command" tabIndex={0} title={CHANGE_SHARE.command}>
                 {CHANGE_SHARE.text}
               </span>
             </>

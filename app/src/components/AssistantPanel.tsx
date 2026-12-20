@@ -16,6 +16,7 @@ import { failureOf } from "../lib/failure";
 import type { Refusal } from "../lib/protocol";
 import { planLabel, refusalText } from "../lib/usage";
 import { Chat } from "./Chat";
+import { Icon, PlateSketch } from "./Icons";
 import type { View } from "./Design";
 import { ModelPicker } from "./ModelPicker";
 import { Strip, TROUBLE_WHY } from "./Strip";
@@ -45,64 +46,67 @@ export function AssistantPanel({ state, workspace, view = null, onJoin, onProjec
     return cli ? planLabel(usage, cli) : null;
   };
   const whyNoProject = whyNotHere(state, "make_project");
+  const connectionMessage = connection !== "on" && !(session && isTrouble(connection)) && (
+    <Connection state={state} workspace={workspace} onJoin={onJoin} />
+  );
   return (
-    <aside className="assistant" aria-labelledby="assistant">
-      <h2 id="assistant">Assistant</h2>
-      {session && (
-        <Chat
-          key={session.project.id}
-          session={session}
-          failure={failure}
-          onBringBack={() => {
-            flushSync(() => workspace.bringBack());
-            document.querySelector<HTMLElement>(".dock textarea")?.focus(); // the button is gone
-          }}
-        />
-      )}
-      {connection !== "on" && !(session && isTrouble(connection)) && (
-        <Connection state={state} workspace={workspace} onJoin={onJoin} />
-      )}
-      {!session && !isOpening && (
-        <>
-          {connection === "on" && (
-            <>
-              <div className="first">
-                <button
-                  type="button"
-                  className="primary"
-                  aria-disabled={whyNoProject !== null || undefined}
-                  aria-describedby={whyNoProject === null ? undefined : "first-why"}
-                  onClick={() => whyNoProject === null && onProjects?.(true)}
-                >
-                  New project
-                </button>
-                <button type="button" onClick={() => onProjects?.(false)}>
-                  Open project
-                </button>
-              </div>
-              {whyNoProject && (
-                <p className="quiet" id="first-why">
-                  {whyNoProject}
-                </p>
-              )}
-            </>
-          )}
-          <p className="quiet">The plate is only an example.</p>
-        </>
-      )}
-      {session && (
-        <Dock
-          session={session}
-          state={state}
-          workspace={workspace}
-          view={view}
-          failure={failure}
-          refused={refused}
-          planOf={planOf}
-        />
-      )}
+    <>
+      <aside className="assistant" aria-labelledby="assistant">
+        <h2 id="assistant"><Icon name="assistant" size={19} />Assistant</h2>
+        {session && (
+          <Chat
+            key={session.project.id}
+            session={session}
+            failure={failure}
+            onBringBack={() => {
+              flushSync(() => workspace.bringBack());
+              document.querySelector<HTMLElement>(".dock textarea")?.focus(); // the button is gone
+            }}
+          />
+        )}
+        {!session && !isOpening ? (
+          <div className="intro">
+            <PlateSketch />
+            {connection === "on" ? (
+              <>
+                <div className="first">
+                  <button
+                    type="button"
+                    className="primary"
+                    aria-disabled={whyNoProject !== null || undefined}
+                    aria-describedby={whyNoProject === null ? undefined : "first-why"}
+                    onClick={() => whyNoProject === null && onProjects?.(true)}
+                  >
+                    <Icon name="plus" />New project
+                  </button>
+                  <button type="button" onClick={() => onProjects?.(false)}>
+                    <Icon name="folder" />Open project
+                  </button>
+                </div>
+                {whyNoProject && (
+                  <p className="quiet" id="first-why">
+                    {whyNoProject}
+                  </p>
+                )}
+              </>
+            ) : connectionMessage}
+            <p className="quiet">The plate is only an example.</p>
+          </div>
+        ) : connectionMessage}
+        {session && (
+          <Dock
+            session={session}
+            state={state}
+            workspace={workspace}
+            view={view}
+            failure={failure}
+            refused={refused}
+            planOf={planOf}
+          />
+        )}
+      </aside>
       {session && <UsageLine usage={usage} model={models.find(({ id }) => id === model)} />}
-    </aside>
+    </>
   );
 }
 
@@ -131,10 +135,10 @@ function Connection({ state, workspace, onJoin }: Pick<Props, "state" | "workspa
   const text = { none: keyProblem ?? NOT_JOINED, connecting: "Connecting to the server.", bad_key: REMOVED_HERE }[connection];
   return (
     <div className="connection" role="status">
-      <p>{text}</p>
+      <p id="connection-why">{text}</p>
       {(connection === "none" || connection === "bad_key") && (
-        <button type="button" onClick={onJoin}>
-          Join with a code
+        <button type="button" className="primary" onClick={onJoin}>
+          <Icon name="key" />Join with a code
         </button>
       )}
     </div>
@@ -207,7 +211,7 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
         failure={failure}
         refused={refused}
         planOf={planOf}
-        canSend={blocked === null}
+        retryWhy={blocked === null ? undefined : sendWhy}
         whyNoKeep={whyNotHere(state, "keep")}
       />
       {whyNoAi && (
@@ -249,7 +253,7 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
           aria-describedby={sendWhy}
           onClick={() => !isUnavailable && workspace.send()}
         >
-          Send
+          Send<Icon name="send" />
         </button>
         {/* Not on screen: the reason that waits for text, or the box's own words while it is empty. */}
         {sendWhy === "send-why" && (

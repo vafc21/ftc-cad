@@ -1,4 +1,6 @@
 import { type SubmitEvent, useEffect, useId, useRef, useState } from "react";
+import { Icon } from "./Icons";
+import { PendingButton } from "./PendingButton";
 import {
   type NewCode,
   POSITION_HELP,
@@ -138,7 +140,7 @@ export function InviteDialog({ address, people = [], owner = null, onInvite, mad
     buttons = (
       <>
         <button type="button" className="copy" onClick={() => void copy(code)}>
-          Copy invite message
+          <Icon name="copy" />Copy invite message
         </button>
         <p className="quiet" role="status">
           {copied}
@@ -191,9 +193,9 @@ export function InviteDialog({ address, people = [], owner = null, onInvite, mad
         <button type="button" onClick={() => dialog.current!.close()}>
           Cancel
         </button>
-        <button type="submit" className="primary" aria-disabled={isBusy}>
-          {isBusy ? "Making a code…" : "Make the code"}
-        </button>
+        <PendingButton type="submit" className="primary" pending={isBusy}>
+          <Icon name="key" />{isBusy ? "Making a code…" : "Make the code"}
+        </PendingButton>
       </>
     );
   }
@@ -203,7 +205,7 @@ export function InviteDialog({ address, people = [], owner = null, onInvite, mad
       {/* So that Enter in Name makes the code. */}
       <form onSubmit={(event) => void make(event)} noValidate>
         <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>
-          {title}
+          <Icon name={code ? "key" : "invite"} size={21} />{title}
         </h2>
         <div className="scroll">{middle}</div>
         <div className="buttons">{buttons}</div>
