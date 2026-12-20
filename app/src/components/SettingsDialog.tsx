@@ -26,7 +26,7 @@ interface Props {
 
 type Checked = UpdateCheck | { kind: "checking" } | { kind: "unreachable" };
 /** What the dialog shows: the settings, or one of the steps that they lead to. */
-type Step = "main" | "code" | "laptops" | "remove";
+type Step = "main" | "code" | "laptops" | "remove" | "removeOther";
 
 /**
  * Before joining: the name, and joining with a code. Once joined: who this laptop joined as, its other
@@ -37,6 +37,8 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
   const dialog = useRef<HTMLDialogElement>(null);
   const [step, setStep] = useState<Step>("main");
   const [code, setCode] = useState<NewCode | null>(null);
+  /** The other laptop that may be removed, once asked. */
+  const [other, setOther] = useState<{ id: string; name: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const busy = useRef(false);
@@ -139,9 +141,12 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
               {id !== me.laptopId && (
                 <button
                   type="button"
+                  id={`settings-remove-${id}`}
                   aria-label={`Remove ${name}`}
-                  aria-disabled={isBusy}
-                  onClick={() => void once(() => done(() => ask.onRemoveMyLaptop(id)), () => setFocus({ to: "settings-done" }))}
+                  onClick={() => {
+                    setOther({ id, name });
+                    go("removeOther", "settings-cancel"); // it can't be undone
+                  }}
                 >
                   Remove
                 </button>
@@ -156,6 +161,28 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
       <button type="button" id="settings-done" className="primary" onClick={() => go("main", "settings-laptops")}>
         Done
       </button>
+    );
+  } else if (step === "removeOther" && other) {
+    middle = (
+      <>
+        <p id="settings-step">Remove {other.name}? It will need a new code to join again.</p>
+        {said}
+      </>
+    );
+    buttons = (
+      <>
+        <button type="button" id="settings-cancel" onClick={() => go("laptops", `settings-remove-${other.id}`)}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="primary"
+          aria-disabled={isBusy}
+          onClick={() => void once(() => done(() => ask.onRemoveMyLaptop(other.id)), () => go("laptops", "settings-done"))}
+        >
+          Remove
+        </button>
+      </>
     );
   } else if (step === "remove") {
     middle = (

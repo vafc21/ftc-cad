@@ -146,14 +146,30 @@ test("My laptops lists each with when it was seen, and Remove for the others", a
   await expect.element(list.getByText(/Sam's laptop/)).toHaveTextContent("Sam's laptop (this laptop), seen now");
   await expect.element(list.getByText(/Sam's desktop/)).toHaveTextContent("Sam's desktop, never seen");
   expect(list.getByRole("button").all()).toHaveLength(1);
-  await list.getByRole("button", { name: "Remove Sam's desktop" }).click();
-  expect(removeMyLaptop).toHaveBeenCalledExactlyOnceWith(DESKTOP);
-
-  removeMyLaptop.mockResolvedValue("The server can't be reached.");
-  await list.getByRole("button", { name: "Remove Sam's desktop" }).click();
-  await expect.element(page.getByRole("alert")).toHaveTextContent("The server can't be reached.");
+  await expect.element(list.getByRole("button", { name: "Remove Sam's desktop" })).toBeVisible();
   await page.getByRole("button", { name: "Done" }).click();
   await expect.element(page.getByRole("button", { name: "My laptops" })).toHaveFocus();
+});
+
+test("removing another laptop asks first, with the focus on Cancel", async () => {
+  await render(<SettingsDialog state={joinedState} {...callbacks} />);
+  await page.getByRole("button", { name: "My laptops" }).click();
+  await page.getByRole("button", { name: "Remove Sam's desktop" }).click();
+  await expect.element(page.getByText("Remove Sam's desktop? It will need a new code to join again.")).toBeVisible();
+  const cancel = page.getByRole("button", { name: "Cancel" });
+  await expect.element(cancel).toHaveFocus();
+  await userEvent.keyboard("{Enter}"); // the default does nothing
+  expect(removeMyLaptop).not.toHaveBeenCalled();
+  await expect.element(page.getByRole("button", { name: "Remove Sam's desktop" })).toHaveFocus();
+
+  removeMyLaptop.mockResolvedValueOnce("The server can't be reached.");
+  await page.getByRole("button", { name: "Remove Sam's desktop" }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("The server can't be reached.");
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  expect(removeMyLaptop.mock.calls).toEqual([[DESKTOP], [DESKTOP]]);
+  await expect.element(page.getByRole("button", { name: "Done" })).toHaveFocus();
+  await expect.element(page.getByRole("list")).toBeVisible();
 });
 
 test("Remove this laptop asks first", async () => {
@@ -338,6 +354,9 @@ test.for(["light", "dark"] as const)(
     checkFits(911, 480, ["Add another laptop of mine", "My laptops", "Remove this laptop from the team", "Close"]);
     await page.getByRole("button", { name: "My laptops" }).click();
     checkFits(911, 480, ["Done"]);
+    await page.getByRole("button", { name: "Remove Laptop number 2 of Sam" }).click();
+    checkFits(911, 480, ["Cancel", "Remove"]);
+    await page.getByRole("button", { name: "Cancel" }).click();
     await page.getByRole("button", { name: "Done" }).click();
     await page.getByRole("button", { name: "Add another laptop of mine" }).click();
     await expect.element(page.getByText("KD7F-QX3M-PW9T")).toBeVisible();
