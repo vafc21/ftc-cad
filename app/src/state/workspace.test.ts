@@ -3,9 +3,25 @@ import type { EngineError } from "../lib/engine";
 import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Choices, Settings } from "../lib/settings";
 import { moment } from "../lib/usage";
-import { ARM, CLAW, FakeServer, JOB, JOB_2, MODELS, REPORT as report, json, plansNow, savedSettings } from "../testingServer";
+import { AI_OFF } from "../lib/team";
+import {
+  ARM,
+  CLAW,
+  FakeLaptop,
+  FakeServer,
+  JOB,
+  JOB_2,
+  LAPTOP,
+  MODELS,
+  REMOVED,
+  REPORT as report,
+  WRONG_CODE,
+  json,
+  plansNow,
+  savedSettings,
+} from "../testingServer";
 import { shownSource } from "./session";
-import { Workspace, openSession, whyNotSend } from "./workspace";
+import { REMOVED_HERE, Workspace, openSession, whyNotSend } from "./workspace";
 
 const CALL = "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36";
 const ODD = 'Say "hi"\nto the café 🤖 </script>';
@@ -13,6 +29,7 @@ const ODD = 'Say "hi"\nto the café 🤖 </script>';
 const dismissed = (job_id: string) => ({ type: "job.dismiss", job_id });
 
 let server: FakeServer;
+let laptop: FakeLaptop;
 let settings: Settings;
 let saved: Choices[];
 const runDesign = vi.fn();
@@ -27,8 +44,10 @@ beforeEach(() => {
     { id: CLAW, name: "Claw", versions: ["claw 1"] },
     { id: ARM, name: "Arm", versions: ["arm 1", "arm 2"] },
   ];
+  server.sendsMe = true;
   settings = savedSettings(server);
   saved = [];
+  laptop = new FakeLaptop(server, { get: () => settings, set: (next) => (settings = next) });
   server.install((command, args) => {
     if (command === "load_settings") return { ...settings };
     if (command === "save_choices") return void saved.push(args.choices);
@@ -36,7 +55,7 @@ beforeEach(() => {
       settings = { ...settings, url: args.address, key: args.key ?? settings.key };
       return { ...settings };
     }
-    throw new Error(`unexpected command ${command}`);
+    return laptop.answer(command, args);
   });
   runDesign.mockReset().mockImplementation(async (_, source) => ({ report, glb: source }));
   takePictures.mockReset().mockResolvedValue([{ view: "iso", png_base64: "aaaa" }]);
@@ -629,8 +648,8 @@ test("a removed laptop is told so, and its message comes back", async () => {
   workspace.send();
   server.close(1008);
   expect(workspace.getState().connection).toBe("bad_key");
-  expect(session()).toMatchObject({ draft: "hello", isSending: false });
-  expect(whyNotSend(workspace.getState())).toMatch(/key/);
+  expect(session()).toMatchObject({ draft: "hello", isSending: false, notice: REMOVED_HERE });
+  expect(whyNotSend(workspace.getState())).toBe(REMOVED_HERE);
 });
 
 test("without Tailscale it says so, and goes on once it is there", async () => {
@@ -1441,6 +1460,244 @@ test("stop and start again leaves one connection", async () => {
   expect(server.openSockets).toBe(1);
   workspace.stop();
   expect(server.openSockets).toBe(0);
+});
+
+// ---- the name, joining and the person ----
+
+const CODE = "KD7FQX3MPW9T";
+const CANT_REACH = "This laptop can't reach the team's server. Is Tailscale on and signed in? Vlad can add you.";
+/** The laptop's commands and the requests of a join, in order. */
+const joinLog = () => server.log.filter((entry) => /_join|forget_key|\/join|\/remove$/.test(entry));
+
+test("a laptop without a name is asked for one first", async () => {
+  settings = { ...settings, url: null, key: null, name: null };
+  await started();
+  expect(workspace.getState()).toMatchObject({ name: null, me: null, connection: "none" });
+  expect(await workspace.saveName("  ")).toBe("Type your name first.");
+  expect(workspace.getState().name).toBeNull();
+  expect(await workspace.saveName(" Sam ")).toBeNull();
+  expect(workspace.getState().name).toBe("Sam");
+  expect(settings.name).toBe("Sam");
+  workspace.stop();
+
+  workspace = new Workspace({ runDesign, takePictures });
+  await started();
+  expect(workspace.getState().name).toBe("Sam");
+});
+
+test("a laptop with a key from before gets the Jetson's name to start from", async () => {
+  settings = { ...settings, name: null };
+  await started();
+  expect(workspace.getState().name).toBeNull();
+  expect(workspace.getState().me).toMatchObject({ name: "Vlad", position: "mentor", laptopId: LAPTOP, laptopName: "Vlad's laptop" });
+  expect(server.requests).toContain("GET /me");
+});
+
+test("joining makes the key in Rust and the key is never in the state", async () => {
+  settings = { ...settings, url: null, key: null, name: "Sam" };
+  server.codes[CODE] = { name: "Sam Lee", position: "builder" };
+  await started();
+  expect(await workspace.checkCode(server.address, "kd7f qx3m pw9t")).toEqual({ name: "Sam Lee", position: "builder" });
+  expect(await workspace.join(server.address, "kd7f qx3m pw9t")).toBeNull();
+  expect(joinLog()).toEqual(["POST /join", "begin_join", "POST /join", "finish_join"]);
+  const [check, join] = server.joins;
+  expect(check).toEqual({ code: "kd7f qx3m pw9t", check: true });
+  expect(join).toEqual({ code: "kd7f qx3m pw9t", laptop_name: "Sam's laptop", key_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect(settings.key).toMatch(/^[0-9a-f]{64}$/);
+  expect(settings.url).toBe(server.address);
+  await seconds(0);
+  expect(workspace.getState()).toMatchObject({ connection: "on", name: "Sam", me: { name: "Sam Lee", position: "builder", ai: false } });
+  expect(JSON.stringify(workspace.getState())).not.toContain(settings.key);
+  expect(laptop.pending).toBeNull();
+});
+
+test("a cut-off join is sent again with the same hash", async () => {
+  settings = { ...settings, url: null, key: null, name: "Sam" };
+  server.codes[CODE] = { name: "Sam Lee", position: "builder" };
+  await started();
+  server.intercept = (request) => (request === "POST /join" ? "lost" : null);
+  expect(await workspace.join(server.address, CODE)).toEqual({ problem: CANT_REACH, field: "address" });
+  expect(laptop.pending).not.toBeNull();
+  expect(settings.key).toBeNull();
+  server.intercept = () => null;
+  expect(await workspace.join(server.address, "KD7F-QX3M-PW9T")).toBeNull();
+  const [first, again] = server.joins;
+  expect(again.key_hash).toBe(first.key_hash);
+  expect(joinLog()).toEqual(["begin_join", "POST /join", "begin_join", "POST /join", "finish_join"]);
+  await seconds(0);
+  expect(workspace.getState()).toMatchObject({ connection: "on", me: { name: "Sam Lee" } });
+});
+
+test("a laptop that had a key sends it as old_key", async () => {
+  const oldKey = server.key;
+  server.codes[CODE] = { name: "Sam Lee", position: "builder" };
+  await started();
+  expect(await workspace.join(server.address, CODE)).toBeNull();
+  expect(server.joins[0]).toMatchObject({ laptop_name: "Vlad's laptop", old_key: oldKey });
+  await seconds(0);
+  expect(workspace.getState()).toMatchObject({ connection: "on", me: { name: "Sam Lee" } });
+  expect(server.key).not.toBe(oldKey); // the server removed its laptop entry
+
+  // Never to another server: the key is this one's.
+  server.address = "http://100.101.102.103:8787";
+  server.codes.ABCD1234EFGH = { name: "Sam Lee", position: "builder" };
+  const keyNow = settings.key;
+  expect(await workspace.join(server.address, "ABCD-1234-EFGH")).toBeNull();
+  expect(server.joins[1]).not.toHaveProperty("old_key");
+  expect(JSON.stringify(server.joins[1])).not.toContain(keyNow);
+});
+
+test("an unreachable server is a problem of the address, not a wrong code", async () => {
+  settings = { ...settings, url: null, key: null, name: "Sam" };
+  server.codes[CODE] = { name: "Sam Lee", position: "builder" };
+  await started();
+  for (const cut of ["down", "no Tailscale", "silent"]) {
+    server.isUp = cut !== "down";
+    server.hasTailscale = cut !== "no Tailscale";
+    server.intercept = (request) => (cut === "silent" && request === "POST /join" ? "silent" : null);
+    const asked = Promise.all([workspace.checkCode(server.address, CODE), workspace.join(server.address, CODE)]);
+    await seconds(20);
+    expect(await asked, cut).toEqual([
+      { problem: CANT_REACH, field: "address" },
+      { problem: CANT_REACH, field: "address" },
+    ]);
+    expect(laptop.pending, cut).not.toBeNull(); // the code may still be good
+  }
+  expect(joinLog()).not.toContain("cancel_join");
+  expect(await workspace.join("example.com", CODE)).toEqual({ problem: "Not that one.", field: "address" });
+});
+
+test("a definite no drops the join's key and says why under the code", async () => {
+  settings = { ...settings, url: null, key: null, name: "Sam" };
+  await started();
+  expect(await workspace.checkCode(server.address, CODE)).toEqual({ problem: WRONG_CODE, field: "code" });
+  laptop.refuses.cancel_join = "Windows could not remove the key. Try again.";
+  expect(await workspace.join(server.address, CODE)).toEqual({ problem: WRONG_CODE, field: "code" });
+  expect(joinLog()).toEqual(["POST /join", "begin_join", "POST /join", "cancel_join"]);
+  expect(await workspace.join(server.address, CODE)).toEqual({ problem: WRONG_CODE, field: "code" });
+  expect(laptop.pending).toBeNull();
+  expect(settings.key).toBeNull();
+});
+
+test("a wait or a refused address keeps the join's key for the same code", async () => {
+  settings = { ...settings, url: null, key: null, name: "Sam" };
+  await started();
+  const at = new Date(Date.now() + 600_000);
+  const hashes = new Set<string>();
+  for (const [status, body] of [
+    [429, { error: "Too many wrong codes from this laptop. Try again at 10:40.", problem: "too_many", at: at.toISOString() }],
+    [403, { error: "This address can't join." }],
+    [503, { error: "The server had a problem." }],
+  ] as const) {
+    server.intercept = (request) => (request === "POST /join" ? json(status, body) : null);
+    const answer = await workspace.join(server.address, CODE);
+    expect(answer?.field, String(status)).toBe({ 429: "code", 403: "address", 503: undefined }[status]);
+    expect(laptop.pending, String(status)).not.toBeNull();
+    hashes.add(JSON.parse(server.lastRequest!.body).key_hash);
+  }
+  expect(joinLog()).not.toContain("cancel_join");
+  expect(hashes.size).toBe(1);
+});
+
+test("a second press while a join is out does nothing", async () => {
+  settings = { ...settings, url: null, key: null, name: "Sam" };
+  server.codes[CODE] = { name: "Sam Lee", position: "builder" };
+  await started();
+  const first = workspace.join(server.address, CODE);
+  const second = workspace.join(server.address, CODE);
+  expect(await second).toBeNull();
+  expect(await first).toBeNull();
+  expect(joinLog()).toEqual(["begin_join", "POST /join", "finish_join"]);
+});
+
+test("a me message changes what may be done without a restart", async () => {
+  await started();
+  workspace.type("make it");
+  expect(whyNotSend(workspace.getState())).toBeNull();
+  server.sendMe({ position: "none" });
+  expect(whyNotSend(workspace.getState())).toBe("Builders and up can use the AI. Your position: No position yet.");
+  workspace.send();
+  expect(server.receivedOf("job.start")).toEqual([]);
+  // What GET /me added stays: the message is about the same person.
+  expect(workspace.getState().me).toMatchObject({ position: "none", laptopId: LAPTOP, laptops: [{ id: LAPTOP }] });
+  server.sendMe({ position: "builder" });
+  expect(whyNotSend(workspace.getState())).toBeNull();
+});
+
+test("with the AI off, sending says why", async () => {
+  await started();
+  workspace.type("make it");
+  server.sendMe({ ai: false });
+  expect(whyNotSend(workspace.getState())).toBe(AI_OFF);
+  workspace.send();
+  expect(server.receivedOf("job.start")).toEqual([]);
+});
+
+test("a me message that changes the position or the AI loads the team again, if it was loaded", async () => {
+  await started();
+  server.sendMe({ name: "Vlad K." });
+  await seconds(0);
+  expect(server.requests).not.toContain("GET /team");
+  await workspace.refreshTeam();
+  expect(workspace.getState().team).toMatchObject({ isMentor: true, people: [{ name: "Vlad" }] });
+  server.team = { is_mentor: false, people: [{ id: LAPTOP, name: "Vlad", position: "builder", is_owner: true }] };
+  server.sendMe({ laptop_name: "Desk" });
+  await seconds(0);
+  expect(workspace.getState().team?.isMentor).toBe(true);
+  server.sendMe({ position: "builder" });
+  await seconds(0);
+  expect(workspace.getState().team).toEqual({ isMentor: false, people: [{ id: LAPTOP, name: "Vlad", position: "builder", isOwner: true }] });
+});
+
+test("the team's changes give the server's sentence, or null", async () => {
+  await started();
+  expect(await workspace.invite("Ana Cruz", "lead")).toMatchObject({ code: "KD7F-QX3M-PW9T", name: "Ana Cruz", position: "lead" });
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ name: "Ana Cruz", position: "lead" });
+  expect(await workspace.setPosition("p1", "builder")).toBeNull();
+  expect(server.lastRequest!.url).toMatch(/\/team\/people\/p1\/position$/);
+  server.intercept = (request) => (request.startsWith("POST") ? json(403, { error: "Only mentors can change the team. Your position: Builder." }) : null);
+  expect(await workspace.aiOff("p1")).toBe("Only mentors can change the team. Your position: Builder.");
+  expect(await workspace.newCode("p1")).toBe("Only mentors can change the team. Your position: Builder.");
+  expect(workspace.getState().connection).toBe("on");
+});
+
+test("a removed laptop hears that it was removed", async () => {
+  await started();
+  server.isRemoved = true;
+  expect(await workspace.invite("Ana Cruz", "builder")).toBe(REMOVED_HERE);
+  expect(workspace.getState().connection).toBe("bad_key");
+  expect(whyNotSend(workspace.getState())).toBe(REMOVED_HERE);
+  expect(session().notice).toBeUndefined(); // nothing was on its way
+  workspace.stop();
+
+  // A team change in the moment of the removal answers 403 with the same sentence.
+  server.isRemoved = false;
+  workspace = new Workspace({ runDesign, takePictures });
+  await started();
+  server.intercept = (request) => (request.startsWith("POST /team") ? json(403, { error: REMOVED }) : null);
+  expect(await workspace.removePerson("p1")).toBe(REMOVED_HERE);
+  expect(workspace.getState().connection).toBe("bad_key");
+  expect(whyNotSend(workspace.getState())).toBe(REMOVED_HERE);
+});
+
+test("removing this laptop forgets its key and keeps the name", async () => {
+  settings = { ...settings, name: "Vlad" };
+  await started();
+  expect(await workspace.removeThisLaptop()).toBeNull();
+  expect(joinLog()).toEqual([`POST /me/laptops/${LAPTOP}/remove`, "forget_key"]);
+  expect(settings).toMatchObject({ key: null, name: "Vlad", url: server.address });
+  expect(workspace.getState()).toMatchObject({ connection: "none", name: "Vlad", me: null, team: null, hasKey: false });
+
+  // Without the server's yes the key stays.
+  settings = { ...settings, key: "right-key" };
+  server.isRemoved = false;
+  server.log = [];
+  workspace = new Workspace({ runDesign, takePictures });
+  await started();
+  server.intercept = (request) => (request.endsWith("/remove") ? "unreachable" : null);
+  expect(await workspace.removeThisLaptop()).toBe("The server can't be reached.");
+  expect(joinLog()).not.toContain("forget_key");
+  expect(workspace.getState()).toMatchObject({ connection: "on", hasKey: true });
 });
 
 // ---- steps, times and usage ----

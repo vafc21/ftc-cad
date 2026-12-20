@@ -4,8 +4,9 @@
  */
 import { type Report, runDesign } from "../lib/engine";
 import { NOT_STARTED, STILL_IN_BOX, isLimit, shareRefusalOf } from "../lib/failure";
-import type { Effort, ErrorMessage, ServerMessage, ToolCall, ToolResult } from "../lib/protocol";
+import type { Effort, ErrorMessage, MeMessage, ServerMessage, ToolCall, ToolResult } from "../lib/protocol";
 import {
+  JoinError,
   type Model,
   NO_TAILSCALE,
   type Project,
@@ -14,8 +15,22 @@ import {
   ServerError,
   type Status,
   UNREACHABLE,
+  checkCode,
+  joinTeam,
 } from "../lib/serverClient";
-import { type Settings, checkServer, loadSettings, saveChoices, saveServer } from "../lib/settings";
+import {
+  type Settings,
+  beginJoin,
+  cancelJoin,
+  checkServer,
+  finishJoin,
+  forgetKey,
+  loadSettings,
+  saveChoices,
+  saveName,
+  saveServer,
+} from "../lib/settings";
+import { type Me, type Member, type NewCode, type Position, joinProblem, laptopNameFor, whyNot } from "../lib/team";
 import { type ToolDeps, handleToolCall } from "../lib/toolCalls";
 import { type Plan, type Usage, refusalText, shareUsedUp } from "../lib/usage";
 import { takePictures } from "../view/pictures";
@@ -47,7 +62,27 @@ export interface WorkspaceState {
   usage: Usage | null;
   /** The user has turned the 3D view once, so it no longer says how. */
   knowsView: boolean;
+  /** The name typed at the first start. `null`: it has to be asked for. */
+  name: string | null;
+  /** The person of this laptop's key, from `GET /me` and every `me` message. `null`: not known yet. */
+  me: Me | null;
+  /** The Team list, once it was asked for. */
+  team: Team | null;
 }
+
+export interface Team {
+  isMentor: boolean;
+  people: Member[];
+}
+
+/** Why a code can't be used, or a join did not work. `field`: where the problem is. */
+export interface JoinProblem {
+  problem: string;
+  field?: "address" | "code";
+}
+
+/** Whose code it is, or why it can't be used. */
+export type CodeCheck = { name: string; position: Position } | JoinProblem;
 
 /** Why the settings were not saved: one of both. */
 export interface NotSaved {
@@ -61,7 +96,8 @@ const UNKNOWN_KEY = "The server doesn't know this key. Copy the one add-laptop s
 /** See NOT_SAVED in src-tauri/src/settings.rs: the only problem of saving that is not about the key. */
 const FILE_PROBLEM = "The settings could not be saved.";
 
-const BAD_KEY = "The server doesn't know this laptop's key. Change it in Settings.";
+/** The server's own sentence for a laptop that was removed. Any key it refuses was. */
+export const REMOVED_HERE = "This laptop was removed from the team. Ask a mentor for a new code.";
 const KEEP_AGAIN = "The server didn't answer. Your change is still here: press Keep again.";
 const MAYBE_KEPT = "The server may have kept this change already. Try again when it can be reached.";
 const MAYBE_MADE = `${UNREACHABLE} The project may have been made, so look at the list before you try again.`;
@@ -89,6 +125,9 @@ const USAGE_WAITS_MS = [3_000, 10_000];
 /** From this age on the server reads it again when it is asked. */
 const USAGE_OLD_S = 300;
 
+/** The server's words for a definite no about the code itself, rather than about the laptop or the server. */
+const CODE_PROBLEMS = ["wrong", "used", "ran_out", "cancelled", "too_many"];
+
 const isEffort = (value: string | null): value is Effort => ["medium", "high", "max"].includes(value!);
 
 export const openSession = ({ openId, sessions }: WorkspaceState): SessionState | null =>
@@ -103,7 +142,7 @@ export function shareHint({ models, model, usage }: WorkspaceState, now = Date.n
 /** In words for the user. `null` if a message can be sent. */
 export function whyNotSend(state: WorkspaceState, now = Date.now()): string | null {
   const session = openSession(state);
-  if (state.connection === "bad_key") return BAD_KEY;
+  if (state.connection === "bad_key") return REMOVED_HERE;
   if (state.connection === "no_tailscale") return NO_TAILSCALE;
   if (state.connection !== "on") return UNREACHABLE;
   if (!session || session.version === null) return "Open a project first.";
@@ -115,7 +154,7 @@ export function whyNotSend(state: WorkspaceState, now = Date.now()): string | nu
   if (session.newer) return "Get the latest version first."; // Keep would be refused
   if (state.models.length === 0) return "The list of models has not arrived yet.";
   if (state.model === null) return "Pick a model.";
-  return shareHint(state, now);
+  return whyNot(state.me, "use_ai") ?? shareHint(state, now);
 }
 
 export class Workspace {
@@ -135,6 +174,9 @@ export class Workspace {
     effort: "high",
     usage: null,
     knowsView: false,
+    name: null,
+    me: null,
+    team: null,
   };
   #listeners = new Set<() => void>();
   #client: ServerClient | null = null;
@@ -158,6 +200,8 @@ export class Workspace {
   #hasNoUsage = false;
   /** The last job that ended, until the usage was read after it. `cli` is the program that ran it. */
   #lastEnd: { at: number; cli?: string } | null = null;
+  /** The join that is on its way. There is one at a time. */
+  #joining: Promise<JoinProblem | null> | null = null;
 
   constructor(tools: Pick<ToolDeps, "runDesign" | "takePictures"> = { runDesign, takePictures }) {
     this.#tools = { ...tools, lastRuns: new Map() };
@@ -252,16 +296,244 @@ export class Workspace {
     ]);
   }
 
+  /** After a join or a forgotten key. As `saveServer`, an open change stays on the same server. */
+  #switchTo(settings: Settings): void {
+    if (settings.url !== this.#state.url) {
+      this.#opened++;
+      this.#set({ sessions: {}, openId: null, models: [], projects: [], usage: null });
+    } else {
+      this.#dispatch({ type: "disconnected" });
+      if (settings.key !== this.#key) {
+        this.#dispatch({ type: "unanswered", notice: SEND_AGAIN });
+        this.#dispatch({ type: "newKey" });
+      }
+    }
+    this.#use(settings);
+  }
+
+  // ---- the name, and joining with a code ----
+
+  /** Returns what is wrong. */
+  async saveName(name: string): Promise<string | null> {
+    try {
+      const settings = await saveName(name);
+      this.#set({ name: settings.name });
+      return null;
+    } catch (error) {
+      return typeof error === "string" ? error : APP_PROBLEM;
+    }
+  }
+
+  /** Whose code it is, without using it up. */
+  async checkCode(address: string, code: string): Promise<CodeCheck> {
+    let url: string;
+    try {
+      url = await checkServer(address);
+    } catch (error) {
+      return { problem: typeof error === "string" ? error : APP_PROBLEM, field: "address" };
+    }
+    try {
+      return await checkCode(url, code);
+    } catch (error) {
+      return error instanceof JoinError ? joinProblemOf(error) : { problem: APP_PROBLEM };
+    }
+  }
+
+  /**
+   * Joins with a code: this laptop makes its key in Rust, the server ties its SHA-256 to the code's
+   * person, and the key becomes this laptop's. A second press while a join is on its way does nothing.
+   */
+  join(address: string, code: string): Promise<JoinProblem | null> {
+    this.#joining ??= this.#join(address, code).finally(() => (this.#joining = null));
+    return this.#joining;
+  }
+
+  async #join(address: string, code: string): Promise<JoinProblem | null> {
+    let url: string;
+    try {
+      url = await checkServer(address);
+    } catch (error) {
+      return { problem: typeof error === "string" ? error : APP_PROBLEM, field: "address" };
+    }
+    let keyHash: string;
+    try {
+      ({ keyHash } = await beginJoin(url, code));
+    } catch (error) {
+      return { problem: typeof error === "string" ? error : APP_PROBLEM };
+    }
+    // This laptop's key and name from before belong to this server only, never to another one.
+    const { me, name } = this.#state;
+    const isSameServer = url === this.#state.url;
+    const oldKey = isSameServer ? this.#key : null;
+    const laptopName = (isSameServer ? me?.laptopName : undefined) ?? (name === null ? "" : laptopNameFor(name));
+    try {
+      await joinTeam(url, { code, laptop_name: laptopName, key_hash: keyHash, ...(oldKey === null ? {} : { old_key: oldKey }) });
+    } catch (error) {
+      if (!(error instanceof JoinError)) return { problem: APP_PROBLEM };
+      // A definite no: that key will never be used. Without an answer, after a wait, or from an address
+      // that can't join, the same code may still work, and then it has to send the same key.
+      if (error.status === 400 && error.problem !== null) await cancelJoin(keyHash).catch(() => {});
+      return joinProblemOf(error);
+    }
+    let settings: Settings;
+    try {
+      settings = await finishJoin(url, keyHash);
+    } catch (error) {
+      return { problem: typeof error === "string" ? error : APP_PROBLEM }; // the pending key stays for another try
+    }
+    this.#switchTo(settings);
+    return null;
+  }
+
+  // ---- the team; a returned text is the server's sentence ----
+
+  /** Keeps the last list if it can't be asked. */
+  async refreshTeam(): Promise<void> {
+    const client = this.#client;
+    const team = await this.#ask((asked) => asked.team()).catch(() => null);
+    if (team && this.#client === client) this.#set({ team });
+  }
+
+  /** The team's changes, newest first. Rejects with a ServerError that says why. */
+  changes(): Promise<{ at: string; text: string }[]> {
+    return this.#ask((client) => client.changes());
+  }
+
+  invite(name: string, position: Position): Promise<NewCode | string> {
+    return this.#made((client) => client.invite(name, position));
+  }
+
+  /** For another laptop of this person. */
+  newCode(personId: string): Promise<NewCode | string> {
+    return this.#made((client) => client.newCode(personId));
+  }
+
+  /** For another laptop of this laptop's own person. */
+  myCode(): Promise<NewCode | string> {
+    return this.#made((client) => client.myCode());
+  }
+
+  cancelCode(personId: string): Promise<string | null> {
+    return this.#change((client) => client.cancelCode(personId));
+  }
+
+  cancelMyCode(): Promise<string | null> {
+    return this.#change((client) => client.cancelMyCode());
+  }
+
+  setPosition(personId: string, position: Position): Promise<string | null> {
+    return this.#change((client) => client.setPosition(personId, position));
+  }
+
+  rename(personId: string, name: string): Promise<string | null> {
+    return this.#change((client) => client.rename(personId, name));
+  }
+
+  aiOff(personId: string): Promise<string | null> {
+    return this.#change((client) => client.aiOff(personId));
+  }
+
+  removePerson(personId: string): Promise<string | null> {
+    return this.#change((client) => client.removePerson(personId));
+  }
+
+  removeLaptop(laptopId: string): Promise<string | null> {
+    return this.#change((client) => client.removeLaptop(laptopId));
+  }
+
+  /** After the server's yes, this laptop forgets its key. The name and the address stay. */
+  async removeThisLaptop(): Promise<string | null> {
+    try {
+      const laptopId = this.#state.me?.laptopId ?? (await this.#ask((client) => client.me())).laptopId!;
+      await this.#ask((client) => client.removeMyLaptop(laptopId));
+    } catch (error) {
+      return sentenceOf(error);
+    }
+    let settings: Settings;
+    try {
+      settings = await forgetKey();
+    } catch (error) {
+      return typeof error === "string" ? error : APP_PROBLEM;
+    }
+    this.#switchTo(settings);
+    return null;
+  }
+
+  async #made(ask: (client: ServerClient) => Promise<NewCode>): Promise<NewCode | string> {
+    try {
+      const code = await this.#ask(ask);
+      if (this.#state.team) void this.refreshTeam();
+      return code;
+    } catch (error) {
+      return sentenceOf(error);
+    }
+  }
+
+  async #change(ask: (client: ServerClient) => Promise<void>): Promise<string | null> {
+    try {
+      await this.#ask(ask);
+    } catch (error) {
+      return sentenceOf(error);
+    }
+    if (this.#state.team) void this.refreshTeam();
+    return null;
+  }
+
+  /**
+   * Rejects with a ServerError. A key that the server refuses was removed from the team, and a team
+   * change at the moment of the removal is refused with the same sentence: either way the laptop
+   * stops, as for a closed connection.
+   */
+  async #ask<T>(ask: (client: ServerClient) => Promise<T>): Promise<T> {
+    const client = this.#client;
+    if (!client) throw new ServerError(0, UNREACHABLE);
+    try {
+      return await ask(client);
+    } catch (error) {
+      const { status, message } = error as ServerError;
+      if (status !== 401 && !(status === 403 && message === REMOVED_HERE)) throw error;
+      if (this.#client === client && this.#state.connection !== "bad_key") {
+        client.close();
+        this.#connectionIs("bad_key");
+      }
+      throw new ServerError(status, REMOVED_HERE);
+    }
+  }
+
+  /** Who this laptop's person is now. A new position or AI switch can change the Team list too. */
+  #setMe(me: Me): void {
+    const before = this.#state.me;
+    this.#set({ me });
+    const isChanged = before !== null && (before.position !== me.position || before.ai !== me.ai);
+    if (isChanged && this.#state.team) void this.refreshTeam();
+  }
+
+  async #refreshMe(): Promise<void> {
+    const client = this.#client;
+    const me = await client?.me().catch(() => null);
+    if (me && this.#client === client) this.#setMe(me);
+  }
+
+  /** It says nothing of the laptops, so those stay from `GET /me` while it is the same person. */
+  #hearMe({ person_id, name, position, ai, is_owner, laptop_name }: MeMessage): void {
+    const before = this.#state.me;
+    const known = before?.personId === person_id ? before : {};
+    this.#setMe({ ...known, personId: person_id, name, position, ai, isOwner: is_owner, laptopName: laptop_name });
+  }
+
   choose(choice: { model?: string | null; effort?: Effort }): void {
     this.#set(choice);
     this.#saveChoices();
   }
 
-  #use({ url, key, keepsKey, keyProblem, lastProject, model, effort, knowsView = false }: Settings): void {
+  #use({ url, key, keepsKey, keyProblem, name, lastProject, model, effort, knowsView = false }: Settings): void {
+    // Another server or key may belong to another person.
+    const person = url === this.#state.url && key === this.#key ? {} : { me: null, team: null };
     this.#disconnect();
     this.#key = key;
     this.#lastProject = lastProject;
-    this.#set({ url, hasKey: key !== null, keepsKey, keyProblem, model, effort: isEffort(effort) ? effort : "high", knowsView });
+    const effortNow = isEffort(effort) ? effort : "high";
+    this.#set({ url, hasKey: key !== null, keepsKey, keyProblem, name: name ?? null, model, effort: effortNow, knowsView, ...person });
     if (url === null || key === null) return this.#set({ connection: "none", isOpening: false });
     const client = new ServerClient({ url, key });
     this.#client = client;
@@ -312,6 +584,7 @@ export class Workspace {
     if (status === "on") {
       this.#giveUpOnMessageAfter(REPLAY_MS);
       void this.#refresh();
+      void this.#refreshMe();
       this.#hasNoUsage = false; // it may have been updated
       void this.refreshUsage();
       return;
@@ -321,7 +594,7 @@ export class Workspace {
     this.#reading = null;
     this.#ended.clear();
     this.#dispatch({ type: "disconnected" });
-    if (status === "bad_key") this.#dispatch({ type: "unanswered", notice: BAD_KEY });
+    if (status === "bad_key") this.#dispatch({ type: "unanswered", notice: REMOVED_HERE });
   }
 
   /** Asks for all that may have changed while there was no connection. */
@@ -625,7 +898,7 @@ export class Workspace {
   #receive(client: ServerClient, message: ServerMessage): void {
     if (message.type === "tool.call") return this.#answer(client, message);
     if (message.type === "error") return this.#hearError(message);
-    if (message.type === "me") return; // who this laptop is for: not shown yet
+    if (message.type === "me") return this.#hearMe(message);
     const before = message.type === "job.state" ? this.#state.sessions[message.project_id]?.job : undefined;
     this.#dispatch({ type: "message", message, at: Date.now() });
     if (message.type === "job.state" && message.state === "failed" && message.reason && isLimit(message.reason)) {
@@ -726,3 +999,15 @@ export class Workspace {
 }
 
 type Timer = ReturnType<typeof setTimeout>;
+
+const sentenceOf = (error: unknown): string => (error instanceof ServerError ? error.message : APP_PROBLEM);
+
+/**
+ * Under the field it is about. No answer, or an address that may not join, is about the address and
+ * never a wrong code.
+ */
+function joinProblemOf(error: JoinError): JoinProblem {
+  const problem = joinProblem(error, Date.now());
+  if (error.status === 0 || error.status === 403) return { problem, field: "address" };
+  return error.problem !== null && CODE_PROBLEMS.includes(error.problem) ? { problem, field: "code" } : { problem };
+}

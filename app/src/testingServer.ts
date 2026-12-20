@@ -4,6 +4,7 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 import type { Report } from "./lib/engine";
 import { type ClientMessage, type JobProposal, type ServerMessage, parseClientMessage } from "./lib/protocol";
 import type { Settings } from "./lib/settings";
+import { type Position, normalizeCode } from "./lib/team";
 
 interface Socket {
   id: number;
@@ -64,6 +65,23 @@ export const ARM = "1c8fad4b-63e2-4a9f-b7c5-8d3eaf204b96";
 export const JOB = "4f6b1c52-8a0e-4d2b-9c7a-3e5d1b9f2a60";
 export const JOB_2 = "5a7c2d63-9b1f-4e3c-8d8b-4f6e2caf3b71";
 
+export const PERSON = "6f1c2a4e-8b3d-4e5f-9a7b-1c2d3e4f5a6b";
+export const LAPTOP = "7a2d3b5f-9c4e-4f6a-8b8c-2d3e4f5a6b7c";
+/** The server's sentences. */
+export const REMOVED = "This laptop was removed from the team. Ask a mentor for a new code.";
+export const WRONG_CODE = "This code isn't right. Check it, or ask a mentor for a new one.";
+const NOT_VALID_KEY = "This laptop's key is not valid.";
+
+/** A laptop's key and its hash, as the fake Rust made them. Not SHA-256: only the two fakes need to agree. */
+const KEY_HASHES = new Map<string, string>();
+const randomHex = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/** The address in full, as check_server gives it. */
+function fullAddress(address: string): string {
+  if (address === "example.com") throw "Not that one.";
+  return address.startsWith("http") ? address : `http://${address}:8787`;
+}
+
 export const REPORT: Report = {
   sizes: {},
   total_size: [60, 40, 6],
@@ -122,6 +140,37 @@ export class FakeServer {
   answerLater: () => Promise<void> = () => Promise.resolve();
   /** The next message from the app can't be written. */
   failsToWrite = false;
+  /** The key's person, as `GET /me` gives it. The `me` message after each connect has the same. */
+  person = {
+    person_id: PERSON,
+    name: "Vlad",
+    position: "mentor" as Position,
+    ai: true,
+    is_owner: true,
+    laptop_id: LAPTOP,
+    laptop_name: "Vlad's laptop",
+    laptops: [{ id: LAPTOP, name: "Vlad's laptop", seen_at: "2026-12-19T08:58:27+00:00" as string | null }],
+    code_until: null as string | null,
+  };
+  /** As `GET /team` gives it. */
+  team: { is_mentor: boolean; people: unknown[] } = {
+    is_mentor: true,
+    people: [{ id: PERSON, name: "Vlad", position: "mentor", is_owner: true, ai: true, seen_at: null, laptops: [], code: null, ran_out: false }],
+  };
+  teamChanges: { at: string; text: string }[] = [];
+  /** The codes that work, by their normalized form. `usedBy`: the key hash that joined with it. */
+  codes: Record<string, { name: string; position: Position; usedBy?: string }> = {};
+  /** The bodies of `POST /join`, as they came. */
+  joins: any[] = [];
+  /** Whether it sends the `me` message right after each connect, as the server does. */
+  sendsMe = false;
+  /** This laptop was removed from the team, so its key gets the server's sentence for that. */
+  isRemoved = false;
+  /** Requests, and the commands of `FakeLaptop`, in order. */
+  log: string[] = [];
+
+  /** The keys that joined, by their hash. */
+  #joined = new Set<string>();
 
   #sockets: Socket[] = [];
   #nextId = 1;
@@ -135,10 +184,7 @@ export class FakeServer {
     const others = internals().invoke;
     internals().invoke = async (command: string, args: any, options?: InvokeOptions) => {
       if (command.startsWith("plugin:http|")) return this.#http(command.split("|")[1], args, options);
-      if (command === "check_server") {
-        if (args.address === "example.com") throw "Not that one.";
-        return args.address.startsWith("http") ? args.address : `http://${args.address}:8787`;
-      }
+      if (command === "check_server") return fullAddress(args.address);
       if (command === "is_way_safe") {
         if (this.hasTailscale === "unknown") throw "the command failed";
         return this.hasTailscale && args.url === this.address;
@@ -189,6 +235,23 @@ export class FakeServer {
     for (const socket of this.#sockets) socket.isOpen = false;
   }
 
+  /** The person's message, as the server sends it after each connect and after each change. */
+  sendMe(change: Partial<FakeServer["person"]> = {}): void {
+    Object.assign(this.person, change);
+    this.send(this.meMessage());
+  }
+
+  meMessage(): ServerMessage {
+    const { person_id, name, position, ai, is_owner, laptop_name } = this.person;
+    return { type: "me", person_id, name, position, ai, is_owner, laptop_name };
+  }
+
+  /** Whether the server knows the key of this header, removed or not. */
+  #knows(authorization: string | undefined): boolean {
+    const key = authorization?.replace(/^Bearer /, "") ?? "";
+    return key === this.key || this.#joined.has(KEY_HASHES.get(key) ?? "");
+  }
+
   receivedOf<T extends ClientMessage["type"]>(type: T) {
     return this.received.filter((message): message is Extract<ClientMessage, { type: T }> => message.type === type);
   }
@@ -206,9 +269,10 @@ export class FakeServer {
     if (!this.isUp || url !== `${this.address.replace("http", "ws")}/ws`) {
       throw "IO error: Connection refused (os error 61)";
     }
-    if (headers.Authorization !== `Bearer ${this.key}`) throw "HTTP error: 401 Unauthorized";
+    if (!this.#knows(headers.Authorization) || this.isRemoved) throw "HTTP error: 401 Unauthorized";
     this.#sockets.push(socket);
     await this.connecting;
+    if (this.sendsMe && socket.isOpen) this.#deliver(socket, { type: "Text", data: JSON.stringify(this.meMessage()) });
     return socket.id;
   }
 
@@ -262,17 +326,74 @@ export class FakeServer {
     const name = `${request.method} ${pathname}${search}`;
     if (!this.isUp || origin !== this.address) throw "error sending request";
     this.requests.push(name);
+    this.log.push(name);
     const other = this.intercept(name);
     if (other === "unreachable") throw "error sending request";
     if (other === "silent") return new Promise(() => {});
     if (other && other !== "lost") return other;
-    const response =
-      request.headers.authorization === `Bearer ${this.key}`
-        ? this.#answer(request.method, pathname, request.body ? JSON.parse(request.body) : null, search)
-        : json(401, { error: "This laptop's key is not valid." });
+    const body = request.body ? JSON.parse(request.body) : null;
+    const { authorization } = request.headers;
+    let response: Response;
+    if (name === "POST /join") response = this.#join(body);
+    else if (!this.#knows(authorization)) response = json(401, { error: NOT_VALID_KEY });
+    else if (this.isRemoved) response = json(401, { error: REMOVED });
+    else response = this.#answerTeam(request.method, pathname, body) ?? this.#answer(request.method, pathname, body, search);
     if (other === "lost") throw "error sending request";
     await this.answerLater();
     return response;
+  }
+
+  /** Without a key, as the server: checks a code, or ties the key of `key_hash` to its person. */
+  #join(body: any): Response {
+    this.joins.push(body);
+    const normalized = typeof body?.code === "string" ? normalizeCode(body.code) : null;
+    const code = normalized === null ? undefined : this.codes[normalized];
+    if (!code) return json(400, { error: WRONG_CODE, problem: "wrong" });
+    if (body.check) return json(200, { name: code.name, position: code.position });
+    if (code.usedBy !== undefined && code.usedBy !== body.key_hash) {
+      return json(400, { error: "This code was already used.", problem: "used" });
+    }
+    const laptop_name = body.laptop_name || `${code.name}'s laptop`;
+    if (code.usedBy === undefined) {
+      code.usedBy = body.key_hash;
+      if (body.old_key === this.key) this.key = ""; // its laptop entry from before is removed
+      this.#joined.add(body.key_hash);
+      this.isRemoved = false;
+      const laptop_id = crypto.randomUUID();
+      this.person = {
+        person_id: crypto.randomUUID(),
+        name: code.name,
+        position: code.position,
+        ai: false,
+        is_owner: false,
+        laptop_id,
+        laptop_name,
+        laptops: [{ id: laptop_id, name: laptop_name, seen_at: null }],
+        code_until: null,
+      };
+    }
+    return json(200, { name: code.name, position: code.position, ai: false, is_owner: false, laptop_name });
+  }
+
+  /** `/me` and `/team`; every change is a POST, and answers `{}` unless it makes a code. */
+  #answerTeam(method: string, path: string, body: any): Response | null {
+    const [, root, ...rest] = path.split("/");
+    if (root !== "me" && root !== "team") return null;
+    const newCode = (name: string, position: Position) =>
+      json(200, { code: "KD7F-QX3M-PW9T", name, position, expires_at: "2026-12-21T10:42:00+00:00" });
+    if (method === "GET") {
+      if (root === "me" && rest.length === 0) return json(200, this.person);
+      if (root === "team" && rest.length === 0) return json(200, this.team);
+      if (root === "team" && rest[0] === "changes") return json(200, this.teamChanges);
+      return json(404, { error: "There is nothing at this address." });
+    }
+    if (root === "team" && rest[0] === "invites") return newCode(body.name, body.position);
+    if (root === "me" && rest.join("/") === "code") return newCode(this.person.name, this.person.position);
+    if (root === "team" && rest[0] === "people" && rest[2] === "code") return newCode("Sam Lee", "builder");
+    if (root === "me" && rest[0] === "laptops" && rest[2] === "remove" && rest[1] === this.person.laptop_id) {
+      this.isRemoved = true;
+    }
+    return json(200, {});
   }
 
   #answer(method: string, path: string, body: any, search: string): Response {
@@ -309,3 +430,67 @@ export class FakeServer {
 }
 
 export const json = (status: number, body: unknown): Response => ({ status, body: JSON.stringify(body) });
+
+/**
+ * This laptop's own side of joining, as src-tauri/src/settings.rs: it makes the key, keeps it as the
+ * pending one until the server's yes, and gives the web side only its hash. The settings are read and
+ * saved through `saved`. Every command goes into the server's `log`.
+ */
+export class FakeLaptop {
+  /** The join that the server has not said yes to. */
+  pending: { url: string; code: string; key: string } | null = null;
+  /** The next command of this name fails with this sentence. */
+  refuses: Record<string, string> = {};
+
+  constructor(
+    readonly server: FakeServer,
+    readonly saved: { get(): Settings; set(settings: Settings): void },
+  ) {}
+
+  /** For the commands of joining. Others are thrown back. */
+  answer(command: string, args: any): unknown {
+    if (!["begin_join", "finish_join", "cancel_join", "forget_key", "save_name"].includes(command)) {
+      throw new Error(`unexpected command ${command}`);
+    }
+    this.server.log.push(command);
+    const refusal = this.refuses[command];
+    if (refusal !== undefined) {
+      delete this.refuses[command];
+      throw refusal;
+    }
+    const settings = this.saved.get();
+    const save = (change: Partial<Settings>) => {
+      this.saved.set({ ...settings, ...change });
+      return { ...this.saved.get() };
+    };
+    const isPending = (keyHash: string) => this.pending !== null && KEY_HASHES.get(this.pending.key) === keyHash;
+    if (command === "begin_join") {
+      const url = fullAddress(args.address);
+      const code = normalizeCode(args.code) ?? args.code;
+      if (this.pending?.url !== url || this.pending.code !== code) {
+        const key = randomHex();
+        KEY_HASHES.set(key, randomHex());
+        this.pending = { url, code, key };
+      }
+      return { url, keyHash: KEY_HASHES.get(this.pending.key) };
+    }
+    if (command === "finish_join") {
+      if (!isPending(args.keyHash) || this.pending!.url !== fullAddress(args.address)) throw NO_JOIN;
+      const { url, key } = this.pending!;
+      this.pending = null;
+      return save({ url, key });
+    }
+    if (command === "cancel_join") {
+      if (!isPending(args.keyHash)) throw NO_JOIN;
+      this.pending = null;
+      return null;
+    }
+    if (command === "forget_key") return save({ key: null });
+    const name = String(args.name).trim();
+    if (!name) throw "Type your name first.";
+    if ([...name].length > 40) throw "Use at most 40 characters for a name.";
+    return save({ name });
+  }
+}
+
+const NO_JOIN = "This computer lost its new key. Ask for a new code.";
