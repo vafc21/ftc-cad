@@ -20,11 +20,16 @@ interface Props {
   onRefresh: () => void;
   /** A new project was made and is open. */
   onCreated?: () => void;
+  /** Why this person's position can't make a project, or `null`. */
+  whyNotCreate?: string | null;
 }
 
 /** The name of the open project. It opens a list of all projects, where a new one can be made. */
 export function ProjectMenu(props: Props) {
   const { title, version, openId, projects, canUse, isSetUp, onOpen, onCreate, onRefresh, onCreated } = props;
+  const why = props.whyNotCreate ?? null;
+  /** Greyed out by the position: it keeps the focus, and its reason is its description. */
+  const greyed = why === null ? {} : { "aria-disabled": true, "aria-describedby": "new-project-why" };
   const menu = useRef<HTMLDivElement>(null);
   const [name, setName] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
@@ -38,6 +43,7 @@ export function ProjectMenu(props: Props) {
 
   async function create(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (why !== null) return;
     setIsCreating(true);
     const problem = await onCreate(name);
     setIsCreating(false);
@@ -114,13 +120,20 @@ export function ProjectMenu(props: Props) {
               onChange={(event) => setName(event.target.value)}
               placeholder="Name, for example Intake bracket"
               maxLength={100}
-              disabled={!canUse}
+              disabled={!canUse && why === null}
+              readOnly={why !== null}
+              {...greyed}
             />
           </label>
-          <button type="submit" disabled={!canUse || isCreating || !name.trim()}>
+          <button type="submit" disabled={why === null && (!canUse || isCreating || !name.trim())} {...greyed}>
             Create
           </button>
         </form>
+        {why && (
+          <p className="quiet" id="new-project-why">
+            {why}
+          </p>
+        )}
         {problem && (
           <p className="problem" role="alert">
             {problem}

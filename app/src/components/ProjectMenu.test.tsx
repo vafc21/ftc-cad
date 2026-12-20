@@ -92,3 +92,30 @@ test("a server without projects says so", async () => {
   await button.click();
   await expect.element(menu.getByText("There are no projects yet.")).toBeVisible();
 });
+
+test("New project says why for No position yet", async () => {
+  const why = "Builders and up can make projects. Your position: No position yet.";
+  await render(<ProjectMenu {...props} whyNotCreate={why} />);
+  await button.click();
+  const name = menu.getByRole("textbox", { name: "New project" });
+  const createButton = menu.getByRole("button", { name: "Create" });
+  for (const control of [name, createButton]) {
+    await expect.element(control).toHaveAttribute("aria-disabled", "true");
+    await expect.element(control).toHaveAccessibleDescription(why);
+    await expect.element(control).not.toHaveAttribute("disabled"); // so that the keyboard reaches the reason
+  }
+  expect(menu.getByText(why).elements()).toHaveLength(1);
+  await name.click({ force: true });
+  await expect.element(name).toHaveFocus();
+  await userEvent.keyboard("Intake{Enter}");
+  await expect.element(name).toHaveValue("");
+  await userEvent.keyboard("{Tab}");
+  await expect.element(createButton).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await createButton.click({ force: true });
+  expect(create).not.toHaveBeenCalled();
+  await expect.element(menu).toBeVisible();
+  // The projects can still be opened.
+  await menu.getByRole("button", { name: ODD }).click();
+  expect(open).toHaveBeenCalledExactlyOnceWith("b");
+});

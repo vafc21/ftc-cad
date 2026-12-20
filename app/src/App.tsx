@@ -13,7 +13,7 @@ import plate from "./lib/plate.py?raw";
 import { laptopNameFor } from "./lib/team";
 import { Updates, openReleasePage } from "./lib/updates";
 import { type SessionState, isBusy, shownSource } from "./state/session";
-import { Workspace, openSession } from "./state/workspace";
+import { Workspace, openSession, whyNotHere } from "./state/workspace";
 
 /** Shown as long as no project is open. */
 const EXAMPLE = { id: "local", name: "Example plate", source: plate };
@@ -90,6 +90,7 @@ export function App() {
           onCreate={(name) => workspace.create(name)}
           onRefresh={() => void workspace.refreshProjects()}
           onCreated={focusMessage}
+          whyNotCreate={whyNotHere(state, "make_project")}
         />
         {/* Always there, so that screen readers read out the line when it comes. */}
         <p className="quiet" role="status">

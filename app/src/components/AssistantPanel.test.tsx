@@ -19,6 +19,7 @@ let server: FakeServer;
 let settings: Settings;
 let workspace: Workspace;
 const openJoin = vi.fn();
+const openProjects = vi.fn();
 
 beforeEach(async () => {
   await page.viewport(1366, 768);
@@ -27,6 +28,7 @@ beforeEach(async () => {
   settings = savedSettings(server);
   server.install((command) => (command === "load_settings" ? settings : null));
   openJoin.mockReset();
+  openProjects.mockReset();
 });
 
 afterEach(() => {
@@ -45,7 +47,7 @@ function Panel() {
   const state = useSyncExternalStore(workspace.subscribe, workspace.getState);
   return (
     <div className="app">
-      <AssistantPanel state={state} workspace={workspace} view={seen(state)} onJoin={openJoin} />
+      <AssistantPanel state={state} workspace={workspace} view={seen(state)} onJoin={openJoin} onProjects={openProjects} />
     </div>
   );
 }
@@ -1160,4 +1162,121 @@ test("helpers opened while the job runs stay in sight as its text comes", async 
   await expect.element(chat.getByText(/more/)).toBeInTheDocument();
   await frames(3);
   expect(top()).toBe(before);
+});
+
+// ---- what a position can't do ----
+
+const NO_KEEP = "Builders and up can keep versions on the Jetson. Your position: No position yet.";
+const NO_AI = "Builders and up can use the AI. Your position: No position yet.";
+const AI_OFF = "The AI is off for you. A mentor can tell you why.";
+const NO_PROJECT = "Builders and up can make projects. Your position: No position yet.";
+const keepMine = page.getByRole("button", { name: "Keep mine", exact: true });
+const KEEP_MINE_WARNING = "Version 2 stays saved, but yours becomes the newest and leaves out its changes.";
+
+/** Greyed out with its reason, and still reached by the keyboard. */
+async function isGreyed(control: ReturnType<typeof page.getByRole>, why: string) {
+  await expect.element(control).toHaveAttribute("aria-disabled", "true");
+  await expect.element(control).toHaveAccessibleDescription(why);
+  await expect.element(control).not.toHaveAttribute("disabled"); // which would take it out of the keyboard's way
+  control.element().focus();
+  expect(document.activeElement).toBe(control.element());
+}
+async function isFree(control: ReturnType<typeof page.getByRole>) {
+  await expect.element(control).not.toHaveAttribute("aria-disabled", "true");
+  await expect.element(control).toBeEnabled();
+}
+
+test("for No position yet, Keep stays focusable, is not available, and says why", async () => {
+  server.person.position = "none";
+  await opened();
+  server.send(state("running"), proposed(reports.plate), state("done"));
+  await isGreyed(keep, NO_KEEP);
+  expect(page.getByText(NO_KEEP).elements()).toHaveLength(1);
+  await keep.click({ force: true });
+  await userEvent.keyboard("{Enter}");
+  await frames(2);
+  expect(server.projects[0].versions).toEqual(["claw 1"]);
+  expect(server.requests.filter((request) => request.startsWith("POST"))).toEqual([]);
+  await expect.element(keep).toBeVisible();
+  await isFree(undo); // anyone may throw a change away
+});
+
+test("with the AI off the assistant panel says so and Send is not available", async () => {
+  server.person.ai = false;
+  server.person.position = "builder";
+  await opened();
+  const line = page.getByText(AI_OFF);
+  await expect.element(line).toBeVisible();
+  // Above the box, before anything is typed.
+  expect(line.element().compareDocumentPosition(message.element()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await isGreyed(sendButton, AI_OFF);
+  await expect.element(message).toHaveAccessibleDescription(AI_OFF);
+  await message.fill("make a plate");
+  await sendButton.click({ force: true });
+  await message.click();
+  await userEvent.keyboard("{Enter}");
+  await frames(2);
+  expect(server.receivedOf("job.start")).toEqual([]);
+  expect(page.getByText(AI_OFF).elements()).toHaveLength(1); // said once
+  await expect.element(message).toHaveValue("make a plate");
+
+  // Without a position, the position is the reason, not the switch.
+  server.sendMe({ position: "none" });
+  await expect.element(page.getByText(NO_AI)).toBeVisible();
+  expect(page.getByText(AI_OFF).query()).toBeNull();
+  await isGreyed(sendButton, NO_AI);
+
+  // A laptop that is not on the team any more is pointed to joining, not to a position.
+  server.isRemoved = true;
+  server.drop();
+  await workspace.tryNow();
+  await expect
+    .element(page.getByRole("status").filter({ hasText: "This laptop was removed from the team. Ask a mentor for a new code." }))
+    .toBeVisible();
+  expect(page.getByText(NO_AI).query()).toBeNull();
+  await expect.element(page.getByRole("button", { name: "Join with a code" })).toBeVisible();
+});
+
+test("a position change from the server changes the buttons without a restart", async () => {
+  server.person.position = "builder";
+  await conflicted();
+  await isFree(keepAnyway);
+  await keepAnyway.click();
+  await expect.element(keepMine).toBeVisible();
+  await isFree(keepMine);
+
+  server.sendMe({ position: "none" });
+  await isGreyed(keepMine, NO_KEEP);
+  await keepMine.click({ force: true });
+  await frames(2);
+  expect(server.projects[0].versions).toHaveLength(2);
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await isGreyed(keepAnyway, NO_KEEP);
+  await keepAnyway.click({ force: true });
+  await frames(2);
+  expect(page.getByText(KEEP_MINE_WARNING).query()).toBeNull();
+  await isGreyed(sendButton, NO_AI);
+
+  // Back to Builder, with the AI switched off: Keep is back, Send says why.
+  server.sendMe({ position: "builder", ai: false });
+  await isFree(keepAnyway);
+  await isGreyed(sendButton, AI_OFF);
+  expect(page.getByText(NO_KEEP).query()).toBeNull();
+  server.sendMe({ ai: true });
+  await expect.element(page.getByText(AI_OFF)).not.toBeInTheDocument();
+  await expect.element(sendButton).not.toHaveAttribute("aria-disabled", "true");
+  await keepAnyway.click();
+  await expect.element(page.getByText(KEEP_MINE_WARNING)).toBeVisible();
+});
+
+test("with no project open, New project says why for No position yet", async () => {
+  server.person.position = "none";
+  settings = { ...settings, lastProject: null };
+  await start();
+  const first = page.getByRole("complementary").getByRole("button", { name: "New project" });
+  await isGreyed(first, NO_PROJECT);
+  await first.click({ force: true });
+  await userEvent.keyboard("{Enter}");
+  expect(openProjects).not.toHaveBeenCalled();
+  await isFree(page.getByRole("button", { name: "Open project" })); // looking is for everyone
 });

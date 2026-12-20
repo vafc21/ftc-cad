@@ -1,12 +1,12 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
 import { type NewCode, POSITION_WORDS, dayTime, normalizeCode, seenText, showCode, spokenCode } from "../lib/team";
 import type { UpdateCheck } from "../lib/updates";
-import type { WorkspaceState } from "../state/workspace";
+import { REMOVED_HERE, type WorkspaceState } from "../state/workspace";
 import { shownAddress } from "./JoinDialog";
 import { UpdateLine } from "./UpdateLine";
 
 interface Props {
-  state: Pick<WorkspaceState, "url" | "hasKey" | "name" | "me">;
+  state: Pick<WorkspaceState, "url" | "hasKey" | "name" | "me"> & Partial<Pick<WorkspaceState, "connection">>;
   /** Returns what is wrong. */
   onSaveName: (name: string) => Promise<string | null>;
   /** Opens the dialog for joining, in place of this one. */
@@ -33,7 +33,10 @@ type Step = "main" | "code" | "laptops" | "remove" | "removeOther";
  * laptops, and leaving the team. Always: the updates. No key is ever typed or shown.
  */
 export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...ask }: Props) {
-  const { url, hasKey, me } = state;
+  const { url, me } = state;
+  // A laptop whose key the server refuses was removed from the team: it joins again with a code.
+  const isRemoved = state.connection === "bad_key";
+  const hasKey = state.hasKey && !isRemoved;
   const dialog = useRef<HTMLDialogElement>(null);
   const [step, setStep] = useState<Step>("main");
   const [code, setCode] = useState<NewCode | null>(null);
@@ -240,6 +243,7 @@ export function SettingsDialog({ state, onClose, onCheckUpdates, onDownload, ...
           </>
         ) : (
           <>
+            {isRemoved && <p>{REMOVED_HERE}</p>}
             <NameForm name={state.name ?? ""} onSave={ask.onSaveName} />
             <button type="button" id="settings-join" onClick={ask.onJoin}>
               Join with a code

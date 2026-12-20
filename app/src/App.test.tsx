@@ -9,7 +9,7 @@ import plate from "./lib/plate.py?raw";
 import type { Settings } from "./lib/settings";
 import { AUTO_CHECK_MS, type UpdateCheck } from "./lib/updates";
 import { DRAW_CALLS, answer, countCalls, frames, plateGlb } from "./testing";
-import { ARM, CLAW, FakeLaptop, FakeServer, JOB, JOB_2, REPORT, json, proposalFor, savedSettings } from "./testingServer";
+import { ARM, CLAW, FakeLaptop, FakeServer, JOB, JOB_2, REMOVED, REPORT, json, proposalFor, savedSettings } from "./testingServer";
 
 let server: FakeServer;
 let settings: Settings;
@@ -499,6 +499,34 @@ test("Remove this laptop asks first, and then the laptop works alone with its na
   await expect.element(page.getByRole("button", { name: "Join with a code" }).first()).toBeVisible();
   expect(settings).toMatchObject({ key: null, url: server.address, name: "Vlad" });
   await expect.element(page.getByText("Server: not set up")).toBeVisible();
+});
+
+test("a removed laptop hears that it was removed and how to come back", async () => {
+  await opened();
+  server.isRemoved = true;
+  server.drop();
+  await page.getByRole("button", { name: "Try now" }).click();
+  await expect.element(page.getByRole("complementary").getByRole("status").filter({ hasText: REMOVED })).toBeVisible();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await expect.element(dialog.getByText(REMOVED)).toBeVisible();
+  expect(dialog.getByText(/^Joined as/).query()).toBeNull();
+  expect(dialog.getByRole("button", { name: "Remove this laptop from the team" }).query()).toBeNull();
+  await dialog.getByRole("button", { name: "Join with a code" }).click();
+  await expect.element(joinDialog).toBeVisible();
+});
+
+test("the list's New project follows the position the server sends", async () => {
+  await opened();
+  const why = "Builders and up can make projects. Your position: No position yet.";
+  server.sendMe({ position: "none" });
+  await projectButton.click();
+  const name = menu.getByRole("textbox", { name: "New project" });
+  await expect.element(name).toHaveAttribute("aria-disabled", "true");
+  await expect.element(name).toHaveAccessibleDescription(why);
+  server.sendMe({ position: "builder" });
+  await expect.element(name).not.toHaveAttribute("aria-disabled", "true");
+  expect(menu.getByText(why).query()).toBeNull();
 });
 
 test("Team, before Settings, opens over the 3D view, and Escape gives the focus back to it", async () => {

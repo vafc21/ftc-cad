@@ -30,6 +30,8 @@ interface Props {
   planOf: (job: Job) => string | null;
   /** A message can be sent now. */
   canSend: boolean;
+  /** Why this person's position can't keep a change, or `null`. */
+  whyNoKeep: string | null;
 }
 
 const RUNNING: Partial<Record<JobState, string>> = {
@@ -59,7 +61,7 @@ const SEEN = {
 export function Strip(props: Props) {
   const { session, connection, nextTry, workspace, seen, onDecided, onToMessage, failure, refused, planOf } =
     props;
-  const { canSend } = props;
+  const { canSend, whyNoKeep } = props;
   const { isSending, job, proposal, newer, draft, canRetry, refusal } = session;
   // Drawn again each minute, so that a refusal whose time has passed says that its share started again.
   useMinutes(refusal ?? job?.refusal);
@@ -129,7 +131,13 @@ export function Strip(props: Props) {
         </Failure>
       )}
       {isReady && proposal.conflict && (
-        <Conflict key={proposal.conflict.n} proposal={proposal} workspace={workspace} onDecided={onDecided} />
+        <Conflict
+          key={proposal.conflict.n}
+          proposal={proposal}
+          workspace={workspace}
+          onDecided={onDecided}
+          whyNoKeep={whyNoKeep}
+        />
       )}
       {isReady && !proposal.conflict && (
         <div className="decide">
@@ -137,7 +145,8 @@ export function Strip(props: Props) {
             type="button"
             className="primary"
             disabled={proposal.isKeeping}
-            onClick={() => void workspace.keep().then(onDecided)}
+            {...greyed(whyNoKeep)}
+            onClick={() => whyNoKeep === null && void workspace.keep().then(onDecided)}
           >
             Keep
           </button>
@@ -150,6 +159,7 @@ export function Strip(props: Props) {
           </button>
         </div>
       )}
+      {isReady && !proposal.conflict && <Why why={whyNoKeep} />}
       {hasFailed && (
         <Failure>
           <strong>{failure(job).lead}</strong> {failure(job).text}
@@ -199,7 +209,17 @@ export function Strip(props: Props) {
 }
 
 /** Another laptop saved a version while the job ran on an older one. Each way out is one press. */
-function Conflict({ proposal, workspace, onDecided }: { proposal: Proposal; workspace: Workspace; onDecided: () => void }) {
+function Conflict({
+  proposal,
+  workspace,
+  onDecided,
+  whyNoKeep,
+}: {
+  proposal: Proposal;
+  workspace: Workspace;
+  onDecided: () => void;
+  whyNoKeep: string | null;
+}) {
   const [isAsking, setIsAsking] = useState(false);
   const anyway = useRef<HTMLButtonElement>(null);
   const mine = useRef<HTMLButtonElement>(null);
@@ -225,7 +245,8 @@ function Conflict({ proposal, workspace, onDecided }: { proposal: Proposal; work
               className="primary"
               ref={mine}
               disabled={isBusy}
-              onClick={() => then(workspace.keepMine())}
+              {...greyed(whyNoKeep)}
+              onClick={() => whyNoKeep === null && then(workspace.keepMine())}
             >
               Keep mine
             </button>
@@ -243,7 +264,13 @@ function Conflict({ proposal, workspace, onDecided }: { proposal: Proposal; work
           <button type="button" className="primary" disabled={isBusy} onClick={() => then(workspace.askAgain())}>
             Ask again on version {n}
           </button>
-          <button type="button" ref={anyway} disabled={isBusy} onClick={() => ask(true)}>
+          <button
+            type="button"
+            ref={anyway}
+            disabled={isBusy}
+            {...greyed(whyNoKeep)}
+            onClick={() => whyNoKeep === null && ask(true)}
+          >
             Keep mine anyway
           </button>
           <button type="button" disabled={isBusy} onClick={() => then(workspace.useTheirs())}>
@@ -251,9 +278,24 @@ function Conflict({ proposal, workspace, onDecided }: { proposal: Proposal; work
           </button>
         </div>
       )}
+      <Why why={whyNoKeep} />
     </>
   );
 }
+
+const KEEP_WHY = "keep-why";
+
+/** Keep, greyed out by the position: it keeps the focus, and its reason is its description. */
+const greyed = (why: string | null) =>
+  why === null ? {} : { "aria-disabled": true, "aria-describedby": KEEP_WHY };
+
+/** The reason, said once below the buttons that it greys out. */
+const Why = ({ why }: { why: string | null }) =>
+  why === null ? null : (
+    <p className="quiet" id={KEEP_WHY}>
+      {why}
+    </p>
+  );
 
 function Failure({ children }: { children: React.ReactNode }) {
   return (

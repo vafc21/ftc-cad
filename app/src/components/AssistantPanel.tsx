@@ -9,6 +9,7 @@ import {
   type WorkspaceState,
   openSession,
   shareHint,
+  whyNotHere,
   whyNotSend,
 } from "../state/workspace";
 import { failureOf } from "../lib/failure";
@@ -43,6 +44,7 @@ export function AssistantPanel({ state, workspace, view = null, onJoin, onProjec
     const cli = models.find(({ id }) => id === job.model)?.cli;
     return cli ? planLabel(usage, cli) : null;
   };
+  const whyNoProject = whyNotHere(state, "make_project");
   return (
     <aside className="assistant" aria-labelledby="assistant">
       <h2 id="assistant">Assistant</h2>
@@ -63,14 +65,27 @@ export function AssistantPanel({ state, workspace, view = null, onJoin, onProjec
       {!session && !isOpening && (
         <>
           {connection === "on" && (
-            <div className="first">
-              <button type="button" className="primary" onClick={() => onProjects?.(true)}>
-                New project
-              </button>
-              <button type="button" onClick={() => onProjects?.(false)}>
-                Open project
-              </button>
-            </div>
+            <>
+              <div className="first">
+                <button
+                  type="button"
+                  className="primary"
+                  aria-disabled={whyNoProject !== null || undefined}
+                  aria-describedby={whyNoProject === null ? undefined : "first-why"}
+                  onClick={() => whyNoProject === null && onProjects?.(true)}
+                >
+                  New project
+                </button>
+                <button type="button" onClick={() => onProjects?.(false)}>
+                  Open project
+                </button>
+              </div>
+              {whyNoProject && (
+                <p className="quiet" id="first-why">
+                  {whyNoProject}
+                </p>
+              )}
+            </>
           )}
           <p className="quiet">The plate is only an example.</p>
         </>
@@ -139,13 +154,17 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
   // Drawn again each minute, so that the hint and Send follow a window that starts again.
   const now = useMinutes(state.usage);
   const blocked = whyNotSend(state, now);
+  // The position or the AI switch is said before anything is typed, as long as it holds; it is not a
+  // wait. A laptop that is not on the team is told that instead.
+  const whyNoAi = whyNotHere(state, "use_ai");
   const isRunning = !!job && !isFinal(job.state);
   const hasText = draft.trim() !== "";
   // FTC CAD's share is told before anything is typed, so that nobody types for nothing. It stays
   // while the focus goes to the model button that it points to.
   const isShare = blocked !== null && blocked === shareHint(state, now);
   // Only when somebody wants to send. Without a connection the reason is above the block.
-  const hint = (hasText || isShare) && !isSending && isOn ? blocked : null;
+  const hint = (hasText || isShare) && !isSending && isOn && blocked !== whyNoAi ? blocked : null;
+  const describedBy = [whyNoAi && "ai-why", hint && "send-hint"].filter(Boolean).join(" ") || undefined;
 
   function sendWithEnter(event: KeyboardEvent) {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -177,11 +196,17 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
         refused={refused}
         planOf={planOf}
         canSend={blocked === null}
+        whyNoKeep={whyNotHere(state, "keep")}
       />
+      {whyNoAi && (
+        <p className="hint" id="ai-why">
+          {whyNoAi}
+        </p>
+      )}
       <textarea
         ref={message}
         aria-label="Message"
-        aria-describedby={hint ? "send-hint" : undefined}
+        aria-describedby={describedBy}
         placeholder="Describe a part or a change"
         value={draft}
         readOnly={isSending}
@@ -205,10 +230,13 @@ function Dock({ session, state, workspace, view, failure, refused, planOf }: Doc
           dock={dock}
           message={message}
         />
+        {/* Greyed out by the position or the switch, it keeps the focus and says why. */}
         <button
           type="button"
           className={proposal ? undefined : "primary"}
-          disabled={blocked !== null || !hasText}
+          disabled={whyNoAi === null && (blocked !== null || !hasText)}
+          aria-disabled={whyNoAi !== null || undefined}
+          aria-describedby={whyNoAi === null ? undefined : "ai-why"}
           onClick={() => workspace.send()}
         >
           Send

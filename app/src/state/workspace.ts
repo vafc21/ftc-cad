@@ -29,7 +29,7 @@ import {
   saveChoices,
   saveName,
 } from "../lib/settings";
-import { type Me, type Member, type NewCode, type Position, joinProblem, laptopNameFor, whyNot } from "../lib/team";
+import { type Me, type Member, type NewCode, type Position, type Right, joinProblem, laptopNameFor, whyNot } from "../lib/team";
 import { type ToolDeps, handleToolCall } from "../lib/toolCalls";
 import { type Plan, type Usage, refusalText, shareUsedUp } from "../lib/usage";
 import { takePictures } from "../view/pictures";
@@ -131,6 +131,15 @@ export const openSession = ({ openId, sessions }: WorkspaceState): SessionState 
 export function shareHint({ models, model, usage }: WorkspaceState, now = Date.now()): string | null {
   const picked = models.find(({ id }) => id === model);
   return picked ? shareUsedUp(usage, picked, models, now) : null;
+}
+
+/**
+ * Why this laptop's person may not do it, by their position or AI switch, in the server's words, or
+ * `null`. A laptop that is not on the team gets `null`: it is pointed to joining with a code instead,
+ * whatever position it had.
+ */
+export function whyNotHere(state: WorkspaceState, right: Right): string | null {
+  return state.hasKey && state.connection !== "bad_key" ? whyNot(state.me, right) : null;
 }
 
 /** In words for the user. `null` if a message can be sent. */
