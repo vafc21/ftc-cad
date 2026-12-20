@@ -138,7 +138,7 @@ def test_a_code_runs_out_after_24_hours(store):
 def test_a_cancelled_code_and_one_whose_maker_was_removed_give_no_key(store, db_path):
     vlad, rivera, sam = make_team(store)
     ana = store.invite("Ana Cruz", "lead", rivera, NOW)
-    store.cancel_code(ana.person_id, rivera)
+    store.cancel_code(ana.person_id, rivera, NOW)
     zoe = store.invite("Zoe", "builder", rivera, NOW)
     store.remove_laptop_by_id(rivera.laptop_id, JETSON)
     for new in (ana, zoe):
@@ -182,7 +182,7 @@ def test_used_and_ran_out_codes_are_not_counted_as_wrong(store, db_path):
     join(store, used)
     old = store.invite("Old", "builder", JETSON, NOW - timedelta(hours=25)).code
     cancelled = store.invite("Ana Cruz", "builder", JETSON, NOW)
-    store.cancel_code(cancelled.person_id, JETSON)
+    store.cancel_code(cancelled.person_id, JETSON, NOW)
     for _ in range(6):
         refused("used", store.check_code, used, HERE, NOW)
         refused("ran_out", store.check_code, old, HERE, NOW)
@@ -333,7 +333,7 @@ def test_a_person_can_make_and_cancel_a_code_for_their_own_next_laptop(store):
     store.set_ai(sam.person_id, True, JETSON)
     for caller in (store.caller(kim.laptop_id), store.caller(sam.laptop_id), vlad):
         cancelled = store.new_laptop_code(caller.person_id, caller, NOW)
-        store.cancel_code(caller.person_id, caller)
+        store.cancel_code(caller.person_id, caller, NOW)
         refused("cancelled", store.check_code, cancelled.code, HERE, NOW)
         new = store.new_laptop_code(caller.person_id, caller, NOW)
         assert (new.name, new.position) == (caller.name, caller.position)
@@ -476,7 +476,7 @@ def test_at_most_10_waiting_invites_and_one_laptop_code_per_person(store):
     second = store.new_laptop_code(sam.person_id, rivera, NOW)
     refused("cancelled", store.check_code, first.code, HERE, NOW)
     assert store.check_code(second.code, HERE, NOW) == ("Sam Lee", "builder")
-    store.cancel_code(waiting[1].person_id, rivera)
+    store.cancel_code(waiting[1].person_id, rivera, NOW)
     assert store.invite("Zoe", "builder", rivera, NOW).name == "Zoe"
     refused("invites", store.invite, "Ana", "builder", JETSON, NOW)
     team = {p["name"]: p for p in store.team(NOW)}
@@ -537,7 +537,7 @@ def test_every_change_is_in_the_change_list_with_live_names(store):
     store.set_ai(sam.person_id, False, rivera)
     store.rename(sam.person_id, "Sam L.", rivera)
     store.new_laptop_code(sam.person_id, rivera, NOW)
-    store.cancel_code(sam.person_id, rivera)
+    store.cancel_code(sam.person_id, rivera, NOW)
     _, sam2 = another_laptop(store, sam, by=sam, laptop="Sam's desktop")
     store.remove_laptop_by_id(sam2.laptop_id, rivera)
     store.set_position(sam.person_id, "none", rivera)
@@ -630,3 +630,78 @@ def test_seen_is_written_at_most_once_a_minute(store):
     assert seen_at() == "2026-12-19T10:01:00+00:00"
     store.seen(sam.laptop_id, NOW)   # the clock went back: written again
     assert seen_at() == "2026-12-19T10:00:00+00:00"
+
+
+def test_a_code_from_someone_else_dies_when_the_ai_is_switched_on(store):
+    vlad, rivera, sam = make_team(store)
+    code = store.new_laptop_code(sam.person_id, rivera, NOW).code   # fine while Sam's AI is off
+    store.set_ai(sam.person_id, True, JETSON)
+    refused("cancelled", store.check_code, code, HERE, NOW)
+    refused("cancelled", store.join, code, "", new_key()[1], None, HERE, NOW)
+    own = store.new_laptop_code(sam.person_id, sam, NOW).code   # Sam's own code still works
+    _, caller = join(store, own)
+    assert (caller.person_id, caller.ai) == (sam.person_id, True)
+
+
+def test_a_code_from_someone_else_dies_when_the_person_becomes_the_owner(store):
+    vlad, rivera, sam = make_team(store)
+    code = store.new_laptop_code(sam.person_id, rivera, NOW).code
+    store.set_owner(sam.person_id)
+    refused("cancelled", store.join, code, "", new_key()[1], None, HERE, NOW)
+    _, caller = join(store, store.new_laptop_code(sam.person_id, JETSON, NOW).code)
+    assert caller.is_owner is True
+
+
+def test_a_join_checks_the_ai_and_the_owner_mark_again(store, db_path):
+    """Even if the code was not cancelled when the AI went on (belt and braces)."""
+    vlad, rivera, sam = make_team(store)
+    code = store.new_laptop_code(sam.person_id, rivera, NOW).code
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE people SET ai=1 WHERE id=?", (sam.person_id,))
+    refused("cancelled", store.join, code, "", new_key()[1], None, HERE, NOW)
+
+
+def test_a_first_invite_from_a_mentor_dies_when_the_ai_is_switched_on_but_the_jetsons_does_not(store):
+    vlad, rivera, sam = make_team(store)
+    zoe = store.invite("Zoe", "builder", rivera, NOW)
+    store.set_ai(zoe.person_id, True, JETSON)
+    refused("cancelled", store.join, zoe.code, "", new_key()[1], None, HERE, NOW)
+    ana = store.invite("Ana Cruz", "builder", JETSON, NOW)
+    store.set_ai(ana.person_id, True, JETSON)
+    _, caller = join(store, ana.code)
+    assert (caller.name, caller.ai) == ("Ana Cruz", True)
+
+
+def test_cancelling_leaves_a_code_that_ran_out_as_it_was(store, db_path):
+    vlad, rivera, sam = make_team(store)
+    old = store.invite("Old", "builder", rivera, NOW - timedelta(hours=25))
+    store.cancel_code(old.person_id, rivera, NOW)
+    error = refused("ran_out", store.check_code, old.code, HERE, NOW)
+    assert error.at == old.expires_at
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT cancelled_at FROM codes WHERE person_id=?", (old.person_id,)).fetchone() == (None,)
+        assert db.execute("SELECT count(*) FROM team_changes WHERE kind='cancel'").fetchone()[0] == 0
+    assert next(p for p in store.team(NOW) if p["id"] == old.person_id)["ran_out"] is True
+
+
+def test_two_laptops_joining_with_the_same_code_at_once_make_one_laptop(db_path):
+    store = Store(db_path)
+    code = store.invite("Sam Lee", "builder", JETSON, NOW).code
+    start = threading.Barrier(2)
+    results = []
+
+    def take():
+        own = Store(db_path)
+        start.wait()
+        try:
+            results.append(own.join(code, "", new_key()[1], None, HERE, NOW).name)
+        except TeamRefused as error:
+            results.append(error.problem)
+
+    threads = [threading.Thread(target=take) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results) == ["Sam Lee", "used"]
+    assert len(store.team(NOW)[0]["laptops"]) == 1

@@ -686,8 +686,9 @@ class Store:
                         {"position": person["position"]})
             return new
 
-    def cancel_code(self, person_id: str, by: Caller | None) -> None:
-        """A mentor cancels anyone's waiting code but the owner's; a person their own."""
+    def cancel_code(self, person_id: str, by: Caller | None, now: datetime | None = None) -> None:
+        """A mentor cancels anyone's waiting code but the owner's; a person their own. Only a live code:
+        one that ran out stays "ran out". `now` for tests; the clock otherwise."""
         with self._tx() as db:
             actor = self._actor(db, by)
             own = actor is not None and actor.person_id == person_id
@@ -696,11 +697,19 @@ class Store:
             person = self._person(db, person_id)
             if not own:
                 self._not_owner(actor, person)
-            now = _now()
-            cancelled = db.execute("UPDATE codes SET cancelled_at=? WHERE person_id=? AND used_at IS NULL "
-                                   "AND cancelled_at IS NULL", (now, person_id)).rowcount
+            at = _iso(now or datetime.now(timezone.utc))
+            cancelled = db.execute(f"UPDATE codes SET cancelled_at=? WHERE hash IN (SELECT c.hash {_CODES} "
+                                   f"WHERE c.person_id=? AND {_ALIVE})", (at, person_id, at)).rowcount
             if cancelled:
-                _record(db, now, actor.person_id if actor else None, "cancel", person_id)
+                _record(db, at, actor.person_id if actor else None, "cancel", person_id)
+
+    @staticmethod
+    def _cancel_codes_by_others(db, person_id: str, at: str) -> None:
+        """Once a person's AI is on, or they are the owner, a code for them that someone else's laptop
+        made is no good: only they or the Jetson make codes for them now. (join checks it again.)"""
+        db.execute("UPDATE codes SET cancelled_at=? WHERE person_id=? AND used_at IS NULL AND cancelled_at IS NULL "
+                   "AND made_by_laptop IN (SELECT id FROM laptops WHERE person_id IS NOT ?)",
+                   (at, person_id, person_id))
 
     def set_position(self, person_id: str, position: str, by: Caller | None) -> None:
         with self._tx() as db:
@@ -741,8 +750,11 @@ class Store:
                 raise TeamRefused("rights", "Only Vlad can switch the AI on, on the Jetson.")
             if person["ai"] == on:
                 return
+            now = _now()
             db.execute("UPDATE people SET ai=? WHERE id=?", (int(on), person_id))
-            _record(db, _now(), actor.person_id if actor else None, "ai", person_id, {"on": on})
+            if on:
+                self._cancel_codes_by_others(db, person_id, now)
+            _record(db, now, actor.person_id if actor else None, "ai", person_id, {"on": on})
 
     def remove_person(self, person_id: str, by: Caller | None) -> None:
         """The person and all their laptops; their codes die with them."""
@@ -792,7 +804,9 @@ class Store:
                 return
             db.execute("UPDATE people SET is_owner=0 WHERE is_owner=1 AND removed_at IS NULL")
             db.execute("UPDATE people SET is_owner=1 WHERE id=?", (person_id,))
-            _record(db, _now(), None, "owner", person_id)
+            now = _now()
+            self._cancel_codes_by_others(db, person_id, now)
+            _record(db, now, None, "owner", person_id)
 
     def person_named(self, name: str) -> dict | None:
         """By name, ignoring capitals; only people on the team."""
@@ -871,12 +885,12 @@ class Store:
             raise _WrongCode
         row = db.execute(
             "SELECT c.hash, c.person_id, c.expires_at, c.cancelled_at, c.used_at, c.used_key_hash, c.laptop_id, "
-            f"p.name, p.position, p.removed_at, m.removed_at {_CODES} WHERE c.hash=?",
+            f"p.name, p.position, p.removed_at, m.removed_at, p.ai, p.is_owner, m.person_id {_CODES} WHERE c.hash=?",
             (people.code_hash(normalized),)).fetchone()
         if row is None:
             raise _WrongCode
         return dict(zip(("hash", "person_id", "expires_at", "cancelled_at", "used_at", "used_key_hash", "laptop_id",
-                         "name", "position", "person_removed_at", "maker_removed_at"), row))
+                         "name", "position", "person_removed_at", "maker_removed_at", "ai", "is_owner", "maker"), row))
 
     @staticmethod
     def _need_usable(code: dict, now: datetime) -> None:
@@ -887,7 +901,9 @@ class Store:
             expires = datetime.fromisoformat(code["expires_at"])
             raise TeamRefused("ran_out", f"This code ran out on {people.day_time(expires, now.astimezone())}. "
                                          "Ask for a new one.", code["expires_at"])
-        if code["cancelled_at"] or code["person_removed_at"] or code["maker_removed_at"]:
+        if code["cancelled_at"] or code["person_removed_at"] or code["maker_removed_at"] or (
+                # the AI was switched on, or they became the owner, after someone else's laptop made it
+                (code["ai"] or code["is_owner"]) and code["maker"] is not None and code["maker"] != code["person_id"]):
             raise TeamRefused("cancelled", "This code was cancelled. Ask a mentor for a new one.")
 
     def check_code(self, typed: str, address: str, now: datetime) -> tuple[str, str]:
