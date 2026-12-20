@@ -208,7 +208,15 @@ export function TeamScreen({ state, actions, onClose }: Props) {
   } else if (open?.kind === "changes") {
     step = <WhatChanged load={() => actions.changes()} onClose={() => end("team-changes")} />;
   } else if (open?.kind === "invite") {
-    step = <InviteDialog address={shownAddress(url)} owner={owner} onInvite={(name, position) => actions.invite(name, position)} onClose={() => end("team-invite")} />;
+    step = (
+      <InviteDialog
+        address={shownAddress(url)}
+        people={people.map(({ name }) => name)}
+        owner={owner}
+        onInvite={(name, position) => actions.invite(name, position)}
+        onClose={() => end("team-invite")}
+      />
+    );
   } else if (open?.kind === "code") {
     step = <InviteDialog address={shownAddress(url)} made={open} onClose={() => end("team-code")} />;
   }

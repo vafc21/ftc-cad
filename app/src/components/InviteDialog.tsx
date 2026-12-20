@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { type SubmitEvent, useEffect, useId, useRef, useState } from "react";
 import {
   type NewCode,
   POSITION_HELP,
@@ -25,9 +25,24 @@ export function firstName(name: string): string {
   return words.length > 1 && words[0].endsWith(".") ? words.join(" ") : words[0];
 }
 
+/** A name as the server compares names, near enough: without odd characters, spaces or capitals. */
+const nameKey = (name: string) =>
+  name
+    .normalize("NFKC")
+    .replace(/[\p{Cc}\p{Cf}]/gu, "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLocaleLowerCase();
+
+/** Inviting someone already on the team: their next laptop gets a code from their row, not an invite. */
+export const alreadyOnTeam = (name: string) =>
+  `${name} is already on the team. For another laptop of theirs, pick ${name} in the list and press New code for another laptop. For a different person, add a last name or an initial.`;
+
 interface Props {
   /** The team's server, as `shownAddress` writes it. */
   address: string;
+  /** The names on the team, to say who a refused name belongs to, in the team's spelling. */
+  people?: readonly string[];
   /** The owner's name, who alone switches the AI on. `null`: not known. */
   owner?: string | null;
   /** The code, or the server's sentence. Not needed with `made`. */
@@ -42,7 +57,7 @@ interface Props {
  * Invite someone, then the code, which is shown this once. It is never written to a log; only Copy
  * invite message puts it on the clipboard.
  */
-export function InviteDialog({ address, owner = null, onInvite, made, onClose }: Props) {
+export function InviteDialog({ address, people = [], owner = null, onInvite, made, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -62,14 +77,19 @@ export function InviteDialog({ address, owner = null, onInvite, made, onClose }:
     return () => clearTimeout(timer.current);
   }, []);
 
-  async function make() {
-    if (busy.current || !onInvite) return;
+  async function make(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (code || busy.current || !onInvite) return;
     busy.current = true;
     setIsBusy(true);
     const answer = await onInvite(name, position);
     busy.current = false;
     setIsBusy(false);
-    if (typeof answer === "string") return setProblem(answer);
+    if (typeof answer === "string") {
+      // The server refuses a name already on the team; that person's next laptop gets another code.
+      const taken = people.find((person) => nameKey(person) === nameKey(name));
+      return setProblem(taken === undefined ? answer : alreadyOnTeam(taken));
+    }
     setProblem(null);
     setCode(answer);
     requestAnimationFrame(() => heading.current?.focus());
@@ -167,7 +187,7 @@ export function InviteDialog({ address, owner = null, onInvite, made, onClose }:
         <button type="button" onClick={() => dialog.current!.close()}>
           Cancel
         </button>
-        <button type="button" className="primary" aria-disabled={isBusy} onClick={() => void make()}>
+        <button type="submit" className="primary" aria-disabled={isBusy}>
           {isBusy ? "Making a code…" : "Make the code"}
         </button>
       </>
@@ -176,11 +196,14 @@ export function InviteDialog({ address, owner = null, onInvite, made, onClose }:
 
   return (
     <dialog className="dialog" ref={dialog} aria-labelledby={`${id}-title`} onClose={onClose}>
-      <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>
-        {title}
-      </h2>
-      <div className="scroll">{middle}</div>
-      <div className="buttons">{buttons}</div>
+      {/* So that Enter in Name makes the code. */}
+      <form onSubmit={(event) => void make(event)} noValidate>
+        <h2 id={`${id}-title`} ref={heading} tabIndex={-1}>
+          {title}
+        </h2>
+        <div className="scroll">{middle}</div>
+        <div className="buttons">{buttons}</div>
+      </form>
     </dialog>
   );
 }

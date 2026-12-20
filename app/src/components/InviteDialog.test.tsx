@@ -97,6 +97,31 @@ test("a refused invite says why, and the next press tries again", async () => {
   expect(invite.mock.calls).toEqual([["Ana Cruz", "builder"], ["Ana Cruz", "builder"]]);
 });
 
+test("Enter in the Name field makes the code", async () => {
+  await render(<InviteDialog address="100.104.22.23" owner="Vlad" onInvite={invite} onClose={close} />);
+  await nameField.fill("Ana Cruz");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(invite).toHaveBeenCalledExactlyOnceWith("Ana Cruz", "builder"));
+  await expect.element(dialog).toHaveAccessibleName("Invite for Ana Cruz");
+});
+
+test("inviting a name already on the team points to a code for another laptop, in the team's spelling", async () => {
+  invite.mockResolvedValue("There is already a sam lee on the team. Add a last name or an initial.");
+  await render(<InviteDialog address="100.104.22.23" owner="Vlad" people={["Ana Cruz", "Sam Lee"]} onInvite={invite} onClose={close} />);
+  await nameField.fill("  sam  LEE ");
+  await userEvent.keyboard("{Enter}");
+  await expect
+    .element(page.getByRole("alert"))
+    .toHaveTextContent(
+      "Sam Lee is already on the team. For another laptop of theirs, pick Sam Lee in the list and press New code for another laptop. For a different person, add a last name or an initial.",
+    );
+  // Any other refusal is the server's own sentence.
+  invite.mockResolvedValue("There are 10 invites waiting, the most. Cancel one first.");
+  await nameField.fill("Jo Diaz");
+  await makeButton.click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("There are 10 invites waiting, the most. Cancel one first.");
+});
+
 test("closing before Done asks nothing, by Cancel or by Escape", async () => {
   const first = await render(<InviteDialog address="100.104.22.23" owner="Vlad" onInvite={invite} onClose={close} />);
   await page.getByRole("button", { name: "Cancel" }).click();
