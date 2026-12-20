@@ -492,6 +492,7 @@ test("after joining, the status line says what the server answered", async () =>
 });
 
 test("Remove this laptop asks first, and then the laptop works alone with its name", async () => {
+  server.person.is_owner = false; // the owner's laptops are removed on the Jetson
   await opened();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("button", { name: "Remove this laptop from the team" }).click();
