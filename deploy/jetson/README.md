@@ -162,6 +162,8 @@ learn it within 30 seconds.
   with the AI on. The first command after it (or the server's log, if the server started first) says so
   once, with how to change the name: `sudo ftccad-server rename "Vlad" "..."`. If one of those laptops is
   someone else's, remove it with `remove-laptop` and invite that person.
+- To roll that update back (an older server refuses layout 3): stop the server, restore
+  `data/ftccad-before-layout-3-*.db` over `ftccad.db` as in "To restore" below, then install the older server.
 
 ## Backup
 
