@@ -87,7 +87,10 @@ pub fn run() {
             let engine = Engine::new(engine_files(app)?, Limits::default());
             app.manage(Arc::new(engine));
             let file = app.path().app_config_dir()?.join("settings.json");
-            app.manage(Settings::new(file, KeyStore::new("FTC CAD")));
+            let mut settings = Settings::new(file, KeyStore::new("FTC CAD"));
+            // Where the app is worked on, the key is kept in memory only, and it may join even so.
+            settings.forgetful_join_ok = cfg!(debug_assertions);
+            app.manage(settings);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -97,6 +100,11 @@ pub fn run() {
             settings::check_server,
             settings::is_way_safe,
             settings::save_server,
+            settings::save_name,
+            settings::begin_join,
+            settings::finish_join,
+            settings::cancel_join,
+            settings::forget_key,
             settings::save_choices,
             updates::check_for_updates,
             updates::open_release_page,

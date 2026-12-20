@@ -14,9 +14,12 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+getrandom = "0.3"
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The laptop's key for the server is made from `getrandom`, and only its SHA-256 leaves Rust.
+sha2 = "0.11"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 # TLS only for the update check, which Rust sends itself (src/updates.rs). The window's own

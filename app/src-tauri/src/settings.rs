@@ -4,30 +4,43 @@
 //! encrypted. So no other addresses are taken, and no names, since any computer in the same Wi-Fi
 //! can answer to one. While Tailscale is off, its addresses lead to the Wi-Fi's router, so the way is
 //! checked before each connection. The key must not appear in a log or in an error.
+//!
+//! To join, the laptop makes its own key. The web side gets only the key's SHA-256 for the join;
+//! the key itself waits in the key store as the pending "joining key" until the server has said yes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::ipc::CapabilityBuilder;
 use tauri::{AppHandle, Manager, Runtime, State, Url};
 
 const PORT: u16 = 8787;
 const MAX_KEY_CHARS: usize = 200;
+const MAX_NAME_CHARS: usize = 40;
+/// The names of the two entries in the key store.
+const SERVER_KEY: &str = "server key";
+const JOINING_KEY: &str = "joining key";
 
 const BAD_ADDRESS: &str = "Enter the server's Tailscale IP: the number starting with 100. that the Tailscale app shows. Names such as jetson can't be used.";
 const NO_KEY: &str = "Enter this laptop's key.";
 const BAD_KEY: &str = "That is not a key. Copy the one that add-laptop showed on the server.";
-#[cfg(windows)]
 const DAMAGED_KEY: &str = "The saved key can't be used. Enter the key again in the settings.";
-#[cfg(windows)]
 const REFUSED_KEY: &str =
     "Windows did not give the app its saved key. Enter the key again in the settings.";
 const NOT_SAVED: &str = "The settings could not be saved. Check that the disk is not full.";
+const NO_NAME: &str = "Type your name first.";
+const LONG_NAME: &str = "Use at most 40 characters for a name.";
+const CANT_JOIN: &str = "This computer can't store the key safely, so it can't join. Ask Vlad.";
+/// The join's new key is no longer there, so the server's yes can't be used.
+const NO_JOIN: &str = "This computer lost its new key. Ask for a new code.";
+#[cfg(windows)]
+const NOT_FORGOTTEN: &str = "Windows could not remove the key. Try again.";
 
 /// What the user chose last. The web side checks whether it still makes sense.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -45,6 +58,8 @@ pub struct Choices {
 #[serde(default)]
 struct Saved {
     server: Option<String>,
+    /// The user's name, which the join sends with the code.
+    name: Option<String>,
     #[serde(flatten)]
     choices: Choices,
 }
@@ -59,8 +74,28 @@ pub struct Loaded {
     keeps_key: bool,
     /// Why a saved key can't be used.
     key_problem: Option<&'static str>,
+    name: Option<String>,
     #[serde(flatten)]
     choices: Choices,
+}
+
+/// What the web side gets to join: never the key, never the code.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Joining {
+    url: String,
+    /// The key's SHA-256, as 64 small hex characters, which is all the server keeps.
+    key_hash: String,
+}
+
+/// A join that the server has not said yes to yet, kept so that the same code typed again, even
+/// after a restart, sends the same key. Without `Debug`, because it holds the key.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    url: String,
+    /// Of the code as `code_hash` writes it. The code itself is never kept.
+    code_hash: String,
+    key: String,
 }
 
 pub struct Settings {
@@ -69,6 +104,9 @@ pub struct Settings {
     saved: Mutex<Saved>,
     /// The addresses that the web side may send requests to.
     allowed: Mutex<HashSet<String>>,
+    /// Whether this laptop may join with a key store that forgets the key when the app closes.
+    /// Only where the app is worked on: elsewhere every restart would need a new code.
+    pub forgetful_join_ok: bool,
 }
 
 impl Settings {
@@ -80,16 +118,22 @@ impl Settings {
             .unwrap_or_default();
         // Checked again, because the key goes there.
         saved.server = saved.server.and_then(|url| check_address(&url));
+        saved.name = saved.name.and_then(|name| check_name(&name).ok());
         Settings {
             file,
             keys,
             saved: Mutex::new(saved),
             allowed: Mutex::default(),
+            forgetful_join_ok: false,
         }
     }
 
     fn load(&self) -> Loaded {
-        let Saved { server, choices } = lock(&self.saved).clone();
+        let Saved {
+            server,
+            name,
+            choices,
+        } = lock(&self.saved).clone();
         let (key, key_problem) = match self.keys.read() {
             Ok(key) => (key, None),
             Err(problem) => (None, Some(problem)),
@@ -99,8 +143,95 @@ impl Settings {
             key,
             keeps_key: self.keys.survives_a_restart(),
             key_problem,
+            name,
             choices,
         }
+    }
+
+    fn save_name(&self, typed: &str) -> Result<Loaded, String> {
+        let name = check_name(typed)?;
+        let mut saved = lock(&self.saved);
+        let after = Saved {
+            name: Some(name),
+            ..saved.clone()
+        };
+        self.write(&after).map_err(|_| NOT_SAVED)?;
+        *saved = after;
+        drop(saved);
+        Ok(self.load())
+    }
+
+    /// Makes a key for this address and code, or takes the one made for them before, and keeps it
+    /// as the pending one. Saves nothing else.
+    fn begin_join(&self, address: &str, code: &str) -> Result<Joining, String> {
+        let url = check_address(address).ok_or(BAD_ADDRESS)?;
+        if !self.keys.survives_a_restart() && !self.forgetful_join_ok {
+            return Err(CANT_JOIN.into());
+        }
+        let code_hash = code_hash(code);
+        let earlier = self
+            .pending()
+            .filter(|p| p.url == url && p.code_hash == code_hash);
+        let key = match earlier {
+            Some(pending) => pending.key,
+            None => {
+                let pending = Pending {
+                    url: url.clone(),
+                    code_hash,
+                    key: new_key()?,
+                };
+                let text = serde_json::to_string(&pending).map_err(|_| CANT_JOIN)?;
+                self.keys.set(JOINING_KEY, &text)?;
+                pending.key
+            }
+        };
+        Ok(Joining {
+            url,
+            key_hash: hex(&Sha256::digest(key.as_bytes())),
+        })
+    }
+
+    /// The server has said yes: the pending key becomes this laptop's key for that address. Nothing
+    /// changes if a part can't be saved: the file is written first, and put back if the key can't be
+    /// stored. The pending key stays then, so that this can be tried again.
+    fn finish_join(&self, address: &str) -> Result<Loaded, String> {
+        let url = check_address(address).ok_or(BAD_ADDRESS)?;
+        let pending = self.pending().filter(|p| p.url == url).ok_or(NO_JOIN)?;
+        let mut saved = lock(&self.saved);
+        let before = saved.clone();
+        let after = Saved {
+            server: Some(url),
+            ..before.clone()
+        };
+        self.write(&after).map_err(|_| NOT_SAVED)?;
+        if let Err(problem) = self.keys.set(SERVER_KEY, &pending.key) {
+            let _ = self.write(&before);
+            return Err(problem.into());
+        }
+        *saved = after;
+        drop(saved);
+        // The key is kept as this laptop's now, so a pending one left behind would do no harm.
+        let _ = self.keys.delete(JOINING_KEY);
+        Ok(self.load())
+    }
+
+    /// The server has refused the code: its key will never be used.
+    fn cancel_join(&self) -> Result<(), String> {
+        self.keys.delete(JOINING_KEY).map_err(String::from)
+    }
+
+    /// Forgets this laptop's key. The name and the address stay.
+    fn forget_key(&self) -> Result<Loaded, String> {
+        self.keys.delete(SERVER_KEY)?;
+        Ok(self.load())
+    }
+
+    /// The pending join. One that can't be read is as good as none.
+    fn pending(&self) -> Option<Pending> {
+        let text = self.keys.get(JOINING_KEY).ok()??;
+        serde_json::from_str::<Pending>(&text)
+            .ok()
+            .filter(|pending| is_new_key(&pending.key))
     }
 
     /// Without a key, the one that was saved before stays. The errors are for the user. Nothing
@@ -385,16 +516,71 @@ fn is_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The Windows Credential Manager. Where the app is only worked on, the key is not kept, and the
-/// computer's own key store is left alone. Tests keep it in memory too, except the one that tests the
-/// Credential Manager itself.
+/// A key that this laptop made: 64 small hex characters.
+fn is_new_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 32 random bytes from the system, as 64 small hex characters.
+fn new_key() -> Result<String, &'static str> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| CANT_JOIN)?;
+    Ok(hex(&bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]])
+        .map(char::from)
+        .collect()
+}
+
+/// The code without spaces and dashes, in capitals, so that the same code typed another way gets
+/// the same key.
+fn code_hash(code: &str) -> String {
+    let code: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect::<String>()
+        .to_uppercase();
+    hex(&Sha256::digest(code.as_bytes()))
+}
+
+fn check_name(typed: &str) -> Result<String, &'static str> {
+    let name = typed.trim();
+    match name.chars().count() {
+        0 => Err(NO_NAME),
+        n if n > MAX_NAME_CHARS => Err(LONG_NAME),
+        _ => Ok(name.into()),
+    }
+}
+
+/// The Windows Credential Manager, with two entries: `SERVER_KEY`, this laptop's key, and
+/// `JOINING_KEY`, a join's key while the server has not said yes. Where the app is only worked on,
+/// the keys are not kept, and the computer's own key store is left alone. Tests keep them in memory
+/// too, except the one that tests the Credential Manager itself.
 pub struct KeyStore {
-    /// The Credential Manager's name for the key. `None`: in memory only.
+    /// The Credential Manager's name for the keys. `None`: in memory only.
     #[cfg(windows)]
     service: Option<&'static str>,
-    memory: Mutex<Option<String>>,
+    /// Shared, so that a test can start the app again on the same store.
+    memory: Arc<Mutex<HashMap<&'static str, String>>>,
     #[cfg(test)]
-    fails: std::sync::atomic::AtomicBool,
+    lasting: bool,
+    #[cfg(test)]
+    fails: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Why an entry can't be read.
+#[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))] // only the Credential Manager refuses
+enum Unreadable {
+    /// It is not text.
+    Damaged,
+    /// Windows did not give it.
+    Refused,
 }
 
 impl KeyStore {
@@ -411,57 +597,117 @@ impl KeyStore {
         KeyStore {
             #[cfg(windows)]
             service: None,
-            memory: Mutex::default(),
+            memory: Arc::default(),
             #[cfg(test)]
-            fails: Default::default(),
+            lasting: false,
+            #[cfg(test)]
+            fails: Arc::default(),
         }
     }
 
     fn survives_a_restart(&self) -> bool {
+        #[cfg(test)]
+        if self.lasting {
+            return true;
+        }
         #[cfg(windows)]
         return self.service.is_some();
         #[cfg(not(windows))]
         false
     }
 
-    #[cfg(windows)]
+    /// This laptop's key in the Credential Manager, for its test.
+    #[cfg(all(windows, test))]
     fn entry(&self) -> Option<keyring::Result<keyring::Entry>> {
+        self.entry_named(SERVER_KEY)
+    }
+
+    #[cfg(windows)]
+    fn entry_named(&self, name: &str) -> Option<keyring::Result<keyring::Entry>> {
         self.service
-            .map(|service| keyring::Entry::new(service, "server key"))
+            .map(|service| keyring::Entry::new(service, name))
     }
 
     /// The errors of `keyring` are not passed on, because one kind holds what was read.
-    fn read(&self) -> Result<Option<String>, &'static str> {
+    fn get(&self, name: &'static str) -> Result<Option<String>, Unreadable> {
         #[cfg(windows)]
-        if let Some(entry) = self.entry() {
+        if let Some(entry) = self.entry_named(name) {
             return match entry.and_then(|entry| entry.get_password()) {
-                Ok(key) if is_key(&key) => Ok(Some(key)),
-                Ok(_) | Err(keyring::Error::BadEncoding(_)) => Err(DAMAGED_KEY),
+                Ok(text) => Ok(Some(text)),
                 Err(keyring::Error::NoEntry) => Ok(None),
-                Err(_) => Err(REFUSED_KEY),
+                Err(keyring::Error::BadEncoding(_)) => Err(Unreadable::Damaged),
+                Err(_) => Err(Unreadable::Refused),
             };
         }
-        Ok(lock(&self.memory).clone())
+        Ok(lock(&self.memory).get(name).cloned())
     }
 
-    fn save(&self, key: &str) -> Result<(), &'static str> {
+    fn set(&self, name: &'static str, text: &str) -> Result<(), &'static str> {
         #[cfg(test)]
         if self.fails.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("The key could not be saved.");
         }
         #[cfg(windows)]
-        if let Some(entry) = self.entry() {
+        if let Some(entry) = self.entry_named(name) {
             return entry
-                .and_then(|entry| entry.set_password(key))
+                .and_then(|entry| entry.set_password(text))
                 .map_err(|_| "Windows could not save the key. Try again.");
         }
-        *lock(&self.memory) = Some(key.into());
+        lock(&self.memory).insert(name, text.into());
         Ok(())
+    }
+
+    /// An entry that is not there is fine.
+    fn delete(&self, name: &'static str) -> Result<(), &'static str> {
+        #[cfg(windows)]
+        if let Some(entry) = self.entry_named(name) {
+            return match entry.and_then(|entry| entry.delete_credential()) {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(_) => Err(NOT_FORGOTTEN),
+            };
+        }
+        lock(&self.memory).remove(name);
+        Ok(())
+    }
+
+    /// This laptop's key.
+    fn read(&self) -> Result<Option<String>, &'static str> {
+        match self.get(SERVER_KEY) {
+            Ok(Some(key)) if is_key(&key) => Ok(Some(key)),
+            Ok(Some(_)) | Err(Unreadable::Damaged) => Err(DAMAGED_KEY),
+            Ok(None) => Ok(None),
+            Err(Unreadable::Refused) => Err(REFUSED_KEY),
+        }
+    }
+
+    fn save(&self, key: &str) -> Result<(), &'static str> {
+        self.set(SERVER_KEY, key)
     }
 
     #[cfg(test)]
     fn fail_from_now_on(&self) {
         self.fails.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Survives a restart, as the Credential Manager does.
+    #[cfg(test)]
+    fn lasting(self) -> KeyStore {
+        KeyStore {
+            lasting: true,
+            ..self
+        }
+    }
+
+    /// The same store, for the app started again.
+    #[cfg(test)]
+    fn again(&self) -> KeyStore {
+        KeyStore {
+            #[cfg(windows)]
+            service: self.service,
+            memory: self.memory.clone(),
+            lasting: self.lasting,
+            fails: self.fails.clone(),
+        }
     }
 }
 
@@ -507,6 +753,45 @@ pub fn save_server<R: Runtime>(
 ) -> Result<Loaded, String> {
     settings.save_server(&address, key.as_deref())?;
     load_settings(app, settings)
+}
+
+#[tauri::command]
+pub fn save_name(settings: State<Settings>, name: String) -> Result<Loaded, String> {
+    settings.save_name(&name)
+}
+
+/// Lets the window send the join to this address, and gives it only the new key's SHA-256.
+#[tauri::command]
+pub fn begin_join<R: Runtime>(
+    app: AppHandle<R>,
+    settings: State<Settings>,
+    address: String,
+    code: String,
+) -> Result<Joining, String> {
+    let url = settings.check_server(&app, &address)?;
+    settings.begin_join(&url, &code)
+}
+
+/// After the server's yes to the join.
+#[tauri::command]
+pub fn finish_join<R: Runtime>(
+    app: AppHandle<R>,
+    settings: State<Settings>,
+    address: String,
+) -> Result<Loaded, String> {
+    settings.finish_join(&address)?;
+    load_settings(app, settings)
+}
+
+/// After the server's definite no to the join's code.
+#[tauri::command]
+pub fn cancel_join(settings: State<Settings>) -> Result<(), String> {
+    settings.cancel_join()
+}
+
+#[tauri::command]
+pub fn forget_key(settings: State<Settings>) -> Result<Loaded, String> {
+    settings.forget_key()
 }
 
 #[tauri::command]
@@ -886,5 +1171,273 @@ mod tests {
             .delete_credential()
             .unwrap();
         assert_eq!(start().load().key, None);
+    }
+
+    /// The sentence of a refusal. Without `unwrap_err`, which would need `Debug` for what holds keys.
+    fn refused<T>(result: Result<T, String>) -> String {
+        match result {
+            Ok(_) => panic!("not refused"),
+            Err(sentence) => sentence,
+        }
+    }
+
+    const CODE: &str = "7K3M-Q9TX-2HBD";
+
+    /// A computer whose key store keeps the key, and the same file and store after a restart.
+    struct Lasting {
+        folder: TempDir,
+        keys: KeyStore,
+    }
+
+    impl Lasting {
+        fn new() -> Lasting {
+            Lasting {
+                folder: TempDir::new().unwrap(),
+                keys: KeyStore::in_memory().lasting(),
+            }
+        }
+
+        fn start(&self) -> Settings {
+            let file = self.folder.path().join("config").join("settings.json");
+            Settings::new(file, self.keys.again())
+        }
+
+        fn pending(&self) -> Option<String> {
+            self.keys.get(JOINING_KEY).unwrap()
+        }
+
+        fn file(&self) -> String {
+            fs::read_to_string(self.folder.path().join("config").join("settings.json"))
+                .unwrap_or_default()
+        }
+    }
+
+    fn sha256_hex(text: &str) -> String {
+        hex(&Sha256::digest(text.as_bytes()))
+    }
+
+    fn pending_key(text: &str) -> String {
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        value["key"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_join_makes_a_key_and_gives_out_only_its_sha256() {
+        let computer = Lasting::new();
+        let joining = computer
+            .start()
+            .begin_join("100.101.102.103", CODE)
+            .unwrap();
+        assert_eq!(joining.url, URL);
+        let key = pending_key(&computer.pending().unwrap());
+        assert_eq!(key.len(), 64);
+        assert!(
+            key.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_eq!(joining.key_hash, sha256_hex(&key));
+        let sent = serde_json::to_string(&joining).unwrap();
+        assert!(!sent.contains(&key), "{sent}");
+        assert!(!sent.contains(CODE), "{sent}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sent).unwrap(),
+            serde_json::json!({"url": URL, "keyHash": joining.key_hash})
+        );
+        // Nothing is kept as this laptop's key yet.
+        assert_eq!(computer.start().load().key, None);
+        assert_eq!(computer.start().load().url, None);
+        assert!(!computer.file().contains(&key));
+    }
+
+    #[test]
+    fn the_same_code_again_gets_the_same_key_after_a_restart() {
+        let computer = Lasting::new();
+        let first = computer.start().begin_join(URL, CODE).unwrap();
+        let before = computer.pending().unwrap();
+        // Typed another way: small letters, spaces, no dashes.
+        let again = computer
+            .start()
+            .begin_join("100.101.102.103", " 7k3m q9tx 2hbd ")
+            .unwrap();
+        assert_eq!(again.key_hash, first.key_hash);
+        assert_eq!(
+            pending_key(&computer.pending().unwrap()),
+            pending_key(&before)
+        );
+        let without_dashes = computer.start().begin_join(URL, "7K3MQ9TX2HBD").unwrap();
+        assert_eq!(without_dashes.key_hash, first.key_hash);
+    }
+
+    #[test]
+    fn another_code_or_address_gets_a_new_key() {
+        let computer = Lasting::new();
+        let settings = computer.start();
+        let first = settings.begin_join(URL, CODE).unwrap();
+        let other_code = settings.begin_join(URL, "7K3M-Q9TX-2HBE").unwrap();
+        assert_ne!(other_code.key_hash, first.key_hash);
+        let other_address = settings
+            .begin_join("100.101.102.104", "7K3M-Q9TX-2HBE")
+            .unwrap();
+        assert_ne!(other_address.key_hash, other_code.key_hash);
+        assert_eq!(other_address.url, "http://100.101.102.104:8787");
+        // Only the last one is pending: the first code now gets a new key too.
+        let first_again = settings.begin_join(URL, CODE).unwrap();
+        assert_ne!(first_again.key_hash, first.key_hash);
+    }
+
+    #[test]
+    fn the_typed_code_is_never_stored() {
+        let computer = Lasting::new();
+        let typed = "7k3m-q9tx 2hbd";
+        computer.start().begin_join(URL, typed).unwrap();
+        let pending = computer.pending().unwrap();
+        for spelling in [
+            typed,
+            CODE,
+            "7K3MQ9TX2HBD",
+            "7k3mq9tx2hbd",
+            "7K3M",
+            "Q9TX",
+            "2HBD",
+        ] {
+            assert!(
+                !pending.to_lowercase().contains(&spelling.to_lowercase()),
+                "{spelling}"
+            );
+        }
+        assert!(!computer.file().to_lowercase().contains("7k3m"));
+    }
+
+    #[test]
+    fn finishing_a_join_keeps_the_key_and_the_address_and_drops_the_pending_one() {
+        let computer = Lasting::new();
+        let settings = computer.start();
+        let joining = settings.begin_join("100.101.102.103", CODE).unwrap();
+        let key = pending_key(&computer.pending().unwrap());
+        let loaded = settings.finish_join("100.101.102.103").unwrap();
+        assert_eq!(loaded.url.as_deref(), Some(URL));
+        assert_eq!(loaded.key.as_deref(), Some(key.as_str()));
+        assert_eq!(sha256_hex(&key), joining.key_hash);
+        assert_eq!(computer.pending(), None);
+        assert!(!computer.file().contains(&key));
+        let after_restart = computer.start().load();
+        assert_eq!(after_restart.url.as_deref(), Some(URL));
+        assert_eq!(after_restart.key.as_deref(), Some(key.as_str()));
+        // Nothing is pending any more, so nothing more can be finished.
+        let error = refused(computer.start().finish_join(URL));
+        assert!(!error.contains(&key), "{error}");
+        assert_eq!(computer.start().load().key.as_deref(), Some(key.as_str()));
+        // A pending key for another address is not taken for this one.
+        let settings = computer.start();
+        settings.begin_join("100.101.102.104", CODE).unwrap();
+        assert!(settings.finish_join(URL).is_err());
+        assert_eq!(settings.load().key.as_deref(), Some(key.as_str()));
+        assert_eq!(settings.load().url.as_deref(), Some(URL));
+    }
+
+    #[test]
+    fn a_refused_join_drops_the_pending_key() {
+        let computer = Lasting::new();
+        let settings = computer.start();
+        settings.begin_join(URL, CODE).unwrap();
+        settings.cancel_join().unwrap();
+        assert_eq!(computer.pending(), None);
+        assert!(settings.finish_join(URL).is_err());
+        assert_eq!(settings.load().key, None);
+    }
+
+    #[test]
+    fn a_computer_that_forgets_the_key_cannot_join() {
+        let folder = TempDir::new().unwrap();
+        let mut forgetful = settings(&folder);
+        assert!(!forgetful.load().keeps_key);
+        assert_eq!(refused(forgetful.begin_join(URL, CODE)), CANT_JOIN);
+        assert_eq!(forgetful.keys.get(JOINING_KEY).unwrap(), None);
+        // Where the app is only worked on, the key may stay in memory.
+        forgetful.forgetful_join_ok = true;
+        forgetful.begin_join(URL, CODE).unwrap();
+        assert_eq!(
+            forgetful.finish_join(URL).unwrap().url.as_deref(),
+            Some(URL)
+        );
+    }
+
+    #[test]
+    fn a_join_to_an_address_outside_tailscale_is_refused() {
+        let computer = Lasting::new();
+        for address in ["example.com", "jetson", "192.168.1.5", "8.8.8.8", ""] {
+            let error = refused(computer.start().begin_join(address, CODE));
+            assert_eq!(error, BAD_ADDRESS, "{address}");
+            assert_eq!(computer.pending(), None, "{address}");
+            assert_eq!(refused(computer.start().finish_join(address)), BAD_ADDRESS);
+        }
+        assert_eq!(computer.start().load().url, None);
+    }
+
+    #[test]
+    fn the_name_is_saved_and_an_empty_one_is_refused() {
+        let folder = TempDir::new().unwrap();
+        let first = settings(&folder);
+        assert_eq!(first.load().name, None);
+        assert_eq!(
+            first.save_name("  Zoë Sam  ").unwrap().name.as_deref(),
+            Some("Zoë Sam")
+        );
+        for empty in ["", "   ", "\t\n"] {
+            assert_eq!(refused(first.save_name(empty)), NO_NAME, "{empty:?}");
+        }
+        let long = "é".repeat(41);
+        assert_eq!(
+            refused(first.save_name(&long)),
+            "Use at most 40 characters for a name."
+        );
+        assert_eq!(first.load().name.as_deref(), Some("Zoë Sam"));
+        let forty = format!(" {} ", "é".repeat(40));
+        first.save_name(&forty).unwrap();
+        first.save_choices(choices()).unwrap();
+        let after_restart = settings(&folder).load();
+        assert_eq!(after_restart.name.as_deref(), Some("é".repeat(40).as_str()));
+        assert_eq!(after_restart.choices, choices());
+    }
+
+    #[test]
+    fn forgetting_the_key_keeps_the_name_and_the_address() {
+        let computer = Lasting::new();
+        let settings = computer.start();
+        settings.save_name("Sam").unwrap();
+        settings.begin_join(URL, CODE).unwrap();
+        settings.finish_join(URL).unwrap();
+        let loaded = settings.forget_key().unwrap();
+        assert_eq!(loaded.key, None);
+        assert_eq!(loaded.url.as_deref(), Some(URL));
+        assert_eq!(loaded.name.as_deref(), Some("Sam"));
+        let after_restart = computer.start().load();
+        assert_eq!(after_restart.key, None);
+        assert_eq!(after_restart.url.as_deref(), Some(URL));
+        assert_eq!(after_restart.name.as_deref(), Some("Sam"));
+        // Without a key there is nothing to forget.
+        assert_eq!(computer.start().forget_key().unwrap().key, None);
+    }
+
+    #[test]
+    fn a_key_that_cant_be_stored_at_the_end_of_a_join_leaves_the_address_as_it_was() {
+        let computer = Lasting::new();
+        let settings = computer.start();
+        settings.save_server("127.0.0.1", Some(KEY)).unwrap();
+        settings.begin_join(URL, CODE).unwrap();
+        let pending = computer.pending().unwrap();
+        settings.keys.fail_from_now_on();
+        let error = refused(settings.finish_join(URL));
+        assert!(error.contains("key"), "{error}");
+        assert!(!error.contains(&pending_key(&pending)), "{error}");
+        assert_eq!(
+            settings.load().url.as_deref(),
+            Some("http://127.0.0.1:8787")
+        );
+        assert_eq!(settings.load().key.as_deref(), Some(KEY));
+        let after_restart = computer.start().load();
+        assert_eq!(after_restart.url.as_deref(), Some("http://127.0.0.1:8787"));
+        // The pending key stays, so that the join can be finished later.
+        assert_eq!(computer.pending(), Some(pending));
     }
 }
