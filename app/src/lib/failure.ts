@@ -70,6 +70,11 @@ const OWN_SENTENCES = [
   "The laptop sent an answer that does not fit.",
   "Laptop was offline",
   "This laptop has a new key",
+  // A right that the person's position or AI switch lacks, from people.py.
+  "The AI is off for you",
+  "Builders and up",
+  "Mechanical leads and mentors",
+  "Only mentors",
   SHARE, // FTC CAD's share, which is not the plan's own limit
 ];
 

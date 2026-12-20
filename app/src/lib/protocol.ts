@@ -6,6 +6,7 @@
  */
 import type { EngineError, Report } from "./engine";
 import { type Check, flag, list, matches, maybe, number, object, oneOf, table, text, whole } from "./shape";
+import type { Position } from "./team";
 import type { Limit } from "./usage";
 
 export type Effort = "medium" | "high" | "max";
@@ -125,13 +126,12 @@ export interface ErrorMessage {
   refusal?: Refusal | null;
 }
 
-/** Who this laptop is for now: sent when the connection opens and whenever it changes. Not shown yet. */
+/** Who this laptop is for now: sent when the connection opens and whenever it changes. */
 export interface MeMessage {
   type: "me";
   person_id: string;
   name: string;
-  /** "none", "builder", "lead" or "mentor". */
-  position: string;
+  position: Position;
   ai: boolean;
   is_owner: boolean;
   laptop_name: string;

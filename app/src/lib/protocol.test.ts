@@ -35,6 +35,16 @@ test("every fixture parses, also the refusal and checking ones", () => {
   });
 });
 
+test("every fixture parses, also me", () => {
+  expect(files).toContain("me.json");
+  const me = parseServerMessage(read("me.json"));
+  expect(me).toEqual(fixture("me.json"));
+  expect(me).toMatchObject({ type: "me", name: "Zoë O'Brien", position: "lead", ai: false, is_owner: false });
+  for (const position of ["none", "builder", "lead", "mentor"]) {
+    expect(parseServerMessage(changed("me.json", "position", position)), position).toMatchObject({ position });
+  }
+});
+
 test("there is a fixture for every type of message", () => {
   const types = new Set(files.map((file) => fixture(file).type));
   expect([...types].sort()).toEqual(
@@ -80,6 +90,14 @@ test.for([
   ["job.helper.json", "tools", "read_design"],
   ["job.helper.json", "tools.0", 5],
   ["job.helper.json", "text", null],
+  ["me.json", "person_id", "../x"],
+  ["me.json", "position", "boss"],
+  ["me.json", "position", "Mechanical lead"],
+  ["me.json", "position", undefined],
+  ["me.json", "name", 5],
+  ["me.json", "ai", "yes"],
+  ["me.json", "is_owner", undefined],
+  ["me.json", "laptop_name", null],
 ] as const)("%s with %s = %j is refused", ([file, path, value]) => {
   expect(parseServerMessage(changed(file, path, value))).toBeNull();
 });

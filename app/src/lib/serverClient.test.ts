@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { FakeServer, MODELS, json, plansNow } from "../testingServer";
 import type { JobStart, ServerMessage, ToolResult } from "./protocol";
-import { ServerClient, ServerError } from "./serverClient";
+import { JoinError, ServerClient, ServerError, checkCode, joinTeam } from "./serverClient";
 
 const PROJECT = "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85";
 const JOB = "4f6b1c52-8a0e-4d2b-9c7a-3e5d1b9f2a60";
@@ -480,4 +480,217 @@ test("a request that nobody answers ends after 20 seconds", async () => {
   expect(failed).not.toHaveBeenCalled();
   await seconds(2);
   expect(failed).toHaveBeenCalledWith(expect.objectContaining({ status: 0 }));
+});
+
+// ---- joining and the team ----
+
+const CODE = "kd7f qx3m pw9t";
+const KEY_HASH = "a".repeat(64);
+const CANT_REACH = "This laptop can't reach the team's server. Is Tailscale on and signed in? Vlad can add you.";
+const PERSON = "6f1c2a4e-8b3d-4e5f-9a7b-1c2d3e4f5a6b";
+const LAPTOP = "7a2d3b5f-9c4e-4f6a-8b8c-2d3e4f5a6b7c";
+const joined = { name: "Zoë O'Brien", position: "lead", ai: false, is_owner: false, laptop_name: "Zoë's laptop" };
+
+test("joining sends no key, puts the code only in the body, and posts to /join", async () => {
+  await connected();
+  server.intercept = (request) =>
+    request === "POST /join" ? json(200, server.lastRequest!.body.includes('"check":true') ? { name: "Sam Lee", position: "builder" } : joined) : null;
+  expect(await checkCode(server.address, CODE)).toEqual({ name: "Sam Lee", position: "builder" });
+  const checked = server.lastRequest!;
+  expect(checked.url).toBe(`${server.address}/join`);
+  expect(checked.method).toBe("POST");
+  expect(checked.headers.authorization).toBeUndefined();
+  expect(JSON.parse(checked.body)).toEqual({ code: CODE, check: true });
+  expect(checked.maxRedirections).toBe(0);
+  expect(checked.proxy).toEqual({ https: expect.any(String) });
+
+  const body = { code: CODE, laptop_name: "Zoë's laptop", key_hash: KEY_HASH, old_key: server.key };
+  expect(await joinTeam(server.address, body)).toEqual({
+    name: "Zoë O'Brien",
+    position: "lead",
+    ai: false,
+    isOwner: false,
+    laptopName: "Zoë's laptop",
+  });
+  const join = server.lastRequest!;
+  expect(join.url).toBe(`${server.address}/join`);
+  expect(join.headers.authorization).toBeUndefined();
+  expect(JSON.parse(join.body)).toEqual(body);
+  expect(server.requests).toEqual(["POST /join", "POST /join"]);
+  for (const { url } of [checked, join]) expect(url).not.toMatch(/kd7f|qx3m|KD7F/i);
+
+  // Nothing leaves the computer while the way does not go through Tailscale.
+  server.hasTailscale = false;
+  await expect(joinTeam(server.address, body)).rejects.toMatchObject({ status: 0, message: CANT_REACH });
+  await expect(checkCode(server.address, CODE)).rejects.toBeInstanceOf(JoinError);
+  expect(server.requests).toHaveLength(2);
+});
+
+test("a 401 while joining does not mark this laptop's key as bad", async () => {
+  await connected();
+  server.intercept = (request) => (request === "POST /join" ? json(401, { error: "This laptop's key is not valid." }) : null);
+  const body = { code: CODE, laptop_name: "Sam's laptop", key_hash: KEY_HASH };
+  await expect(joinTeam(server.address, body)).rejects.toMatchObject({ status: 401 });
+  await expect(checkCode(server.address, CODE)).rejects.toMatchObject({ status: 401 });
+  expect(client.status).toBe("on");
+  expect(server.isConnected).toBe(true);
+  await seconds(30);
+  expect(client.status).toBe("on");
+  expect(server.attempts).toBe(1);
+});
+
+test("a wrong code is a JoinError with its problem, and no answer is about the address", async () => {
+  const body = { code: CODE, laptop_name: "Sam's laptop", key_hash: KEY_HASH };
+  const wrong = "This code isn't right. Check it, or ask a mentor for a new one.";
+  server.intercept = () => json(400, { error: wrong, problem: "wrong" });
+  let error = await joinTeam(server.address, body).catch((error) => error);
+  expect(error).toBeInstanceOf(JoinError);
+  expect(error).toBeInstanceOf(ServerError);
+  expect(error).toMatchObject({ status: 400, message: wrong, problem: "wrong", at: null, isPassing: false });
+
+  const at = "2026-12-19T18:40:00+00:00";
+  server.intercept = () => json(429, { error: "Too many wrong codes from this laptop. Try again at 18:40.", problem: "too_many", at });
+  error = await checkCode(server.address, CODE).catch((error) => error);
+  expect(error).toMatchObject({ status: 429, problem: "too_many", at });
+
+  // Something that is not the server's refusal has no problem.
+  server.intercept = () => json(403, { error: "This address can't join." });
+  expect(await checkCode(server.address, CODE).catch((error) => error)).toMatchObject({
+    status: 403,
+    message: "This address can't join.",
+    problem: null,
+    at: null,
+  });
+  server.intercept = () => json(400, { error: "The request is not valid.", problem: 5, at: ["x"] });
+  expect(await checkCode(server.address, CODE).catch((error) => error)).toMatchObject({ problem: null, at: null });
+
+  // No answer is about the way to the server, whatever happened.
+  for (const answer of ["unreachable", "lost"] as const) {
+    server.intercept = () => answer;
+    error = await joinTeam(server.address, body).catch((error) => error);
+    expect(error, answer).toBeInstanceOf(JoinError);
+    expect(error, answer).toMatchObject({ status: 0, message: CANT_REACH, problem: null, isPassing: true });
+  }
+  server.intercept = () => "silent";
+  const failed = vi.fn();
+  joinTeam(server.address, body).catch(failed);
+  await seconds(21);
+  expect(failed).toHaveBeenCalledWith(expect.objectContaining({ status: 0, message: CANT_REACH }));
+  // An answer that makes no sense is not a refusal: the join may have worked.
+  vi.spyOn(console, "error").mockReturnValue();
+  server.intercept = () => json(200, { name: "Sam" });
+  expect(await joinTeam(server.address, body).catch((error) => error)).toMatchObject({ status: 200, problem: null, isPassing: true });
+});
+
+test("the team routes use POST for every change and never DELETE", async () => {
+  const me = {
+    person_id: PERSON,
+    name: "Sam Lee",
+    position: "builder",
+    ai: false,
+    is_owner: false,
+    laptop_id: LAPTOP,
+    laptop_name: "Sam's laptop",
+    laptops: [{ id: LAPTOP, name: "Sam's laptop", seen_at: "2026-12-17T10:05:00+00:00" }],
+    code_until: null,
+  };
+  const sam = {
+    id: PERSON,
+    name: "Sam Lee",
+    position: "builder",
+    ai: false,
+    is_owner: false,
+    laptops: me.laptops,
+    seen_at: "2026-12-17T10:05:00+00:00",
+    code: { for_new_person: 0, expires_at: "2026-12-18T10:05:00+00:00", made_by_laptop: LAPTOP },
+    ran_out: false,
+  };
+  const made = { code: "KD7F-QX3M-PW9T", name: "Ana Cruz", position: "lead", expires_at: "2026-12-18T10:42:00+00:00" };
+  const changes = [{ at: "2026-12-17T10:05:00+00:00", text: "Rachael invited Sam as a Builder" }];
+  server.intercept = (request) => {
+    if (request === "GET /me") return json(200, me);
+    if (request === "GET /team") return json(200, { is_mentor: true, people: [sam] });
+    if (request === "GET /team/changes") return json(200, changes);
+    if (/^POST .*(\/code|\/invites)$/.test(request)) return json(200, made);
+    return json(200, {});
+  };
+  expect(await client.me()).toEqual({
+    personId: PERSON,
+    name: "Sam Lee",
+    position: "builder",
+    ai: false,
+    isOwner: false,
+    laptopId: LAPTOP,
+    laptopName: "Sam's laptop",
+    laptops: [{ id: LAPTOP, name: "Sam's laptop", seenAt: "2026-12-17T10:05:00+00:00" }],
+    codeUntil: null,
+  });
+  expect(await client.team()).toEqual({
+    isMentor: true,
+    people: [
+      {
+        id: PERSON,
+        name: "Sam Lee",
+        position: "builder",
+        isOwner: false,
+        ai: false,
+        seenAt: "2026-12-17T10:05:00+00:00",
+        laptops: [{ id: LAPTOP, name: "Sam's laptop", seenAt: "2026-12-17T10:05:00+00:00" }],
+        code: { forNewPerson: false, expiresAt: "2026-12-18T10:05:00+00:00" },
+        ranOut: false,
+      },
+    ],
+  });
+  expect(await client.changes()).toEqual(changes);
+  const newCode = { code: "KD7F-QX3M-PW9T", name: "Ana Cruz", position: "lead", expiresAt: "2026-12-18T10:42:00+00:00" };
+  expect(await client.invite("Ana Cruz", "lead")).toEqual(newCode);
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ name: "Ana Cruz", position: "lead" });
+  expect(await client.newCode(PERSON)).toEqual(newCode);
+  expect(await client.myCode()).toEqual(newCode);
+  await client.cancelCode(PERSON);
+  await client.cancelMyCode();
+  await client.setPosition(PERSON, "mentor");
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ position: "mentor" });
+  await client.rename(PERSON, "Sam L.");
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ name: "Sam L." });
+  await client.aiOff(PERSON);
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ on: false });
+  await client.removePerson(PERSON);
+  await client.removeLaptop(LAPTOP);
+  await client.removeMyLaptop(LAPTOP);
+  await client.removeLaptop("../../projects");
+  expect(server.requests).toEqual([
+    "GET /me",
+    "GET /team",
+    "GET /team/changes",
+    "POST /team/invites",
+    `POST /team/people/${PERSON}/code`,
+    "POST /me/code",
+    `POST /team/people/${PERSON}/cancel`,
+    "POST /me/code/cancel",
+    `POST /team/people/${PERSON}/position`,
+    `POST /team/people/${PERSON}/name`,
+    `POST /team/people/${PERSON}/ai`,
+    `POST /team/people/${PERSON}/remove`,
+    `POST /team/laptops/${LAPTOP}/remove`,
+    `POST /me/laptops/${LAPTOP}/remove`,
+    "POST /team/laptops/..%2F..%2Fprojects/remove",
+  ]);
+  expect(server.lastRequest!.headers.authorization).toBe("Bearer right-key");
+
+  // Who is not a mentor sees names and positions only.
+  server.intercept = () => json(200, { is_mentor: false, people: [{ id: PERSON, name: "Sam Lee", position: "builder", is_owner: false }] });
+  expect(await client.team()).toEqual({
+    isMentor: false,
+    people: [{ id: PERSON, name: "Sam Lee", position: "builder", isOwner: false }],
+  });
+  // A refusal is the server's sentence.
+  const refusal = "Only mentors can change the team. Your position: Builder.";
+  server.intercept = () => json(403, { error: refusal });
+  await expect(client.setPosition(PERSON, "mentor")).rejects.toMatchObject({ status: 403, message: refusal });
+  expect(client.status).toBe("off"); // a 403 is not a bad key
+  // A position this app does not know makes no sense to it.
+  vi.spyOn(console, "error").mockReturnValue();
+  server.intercept = () => json(200, { ...me, position: "captain" });
+  await expect(client.me()).rejects.toMatchObject({ status: 200 });
 });

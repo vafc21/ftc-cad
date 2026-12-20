@@ -88,6 +88,24 @@ test("the server's own sentences are never taken for a used up plan", () => {
   );
 });
 
+test("the server's sentences about positions and the AI are never taken for a used up plan", () => {
+  for (const reason of [
+    "The AI is off for you. A mentor can tell you why.",
+    "Builders and up can use the AI. Your position: No position yet.",
+    "Builders and up can keep versions on the Jetson. Your position: No position yet.",
+    "Mechanical leads and mentors can make a robot project. Your position: Builder.",
+    "Only mentors can change the team. Your position: Mechanical lead.",
+    // Words that would be a used up plan, after the server's own beginning.
+    "The AI is off for you: its usage limit was reached.",
+    "Builders and up can use the AI past the rate limit.",
+    "Mechanical leads and mentors can go over the quota.",
+    "Only mentors can see the weekly limit.",
+  ]) {
+    expect(isLimit(reason), reason).toBe(false);
+    expect(failed(reason), reason).toMatchObject({ lead: "Failed.", isLimit: false });
+  }
+});
+
 test("once the reset time has passed, it says the plan was used up", () => {
   const failedAt = NOW;
   const later = new Date(2026, 11, 17, 16, 0).getTime();
