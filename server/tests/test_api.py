@@ -181,7 +181,8 @@ async def test_every_route_refuses_missing_or_wrong_key(server):
             for headers in wrong:
                 answer = await client.request(method, path.format(project_id=server.project), headers=headers)
                 assert answer.status_code == 401, (method, path, headers)
-                removed = headers == wrong[5]   # the key of a removed laptop hears so
+                # The key of a removed laptop hears so; /join in another form never looks at the key.
+                removed = headers == wrong[5] and not path.startswith("/join")
                 assert answer.json() == ({"error": app_module.REMOVED} if removed else NOT_VALID_KEY)
         huge = await client.post("/projects", content=b"x" * 3_000_000)   # not even read
         assert huge.status_code == 401

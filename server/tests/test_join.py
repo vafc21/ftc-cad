@@ -59,11 +59,11 @@ async def test_join_is_the_only_route_that_answers_without_a_key(server):
             for content in (json.dumps(body).encode(), huge):
                 answer = await client.request(method, path, content=content,
                                               headers={"Content-Type": "application/json"})
-                assert answer.status_code in (401, 405), (method, path)
+                assert answer.status_code == 401, (method, path)
                 assert answer.json() == {"error": "This laptop's key is not valid."}
         assert wrong_tries(server) == 2   # none of those reached the route
-    async with server.http() as http:   # with a key, the other methods have no route
-        assert (await http.get("/join")).status_code == 405
+    async with server.http() as http:   # with a key too: test_join_is_never_reached_through_the_key_gate
+        assert (await http.get("/join")).status_code == 401
 
 
 async def test_a_join_body_over_1_kb_is_refused(server):
@@ -286,3 +286,31 @@ async def test_a_request_with_a_key_is_seen_at_most_once_a_minute(server, monkey
             assert (await http.get("/health")).status_code == 200
     assert [laptop for laptop, _ in seen] == [server.laptop_id(), server.laptop_id()]
     assert all(now.tzinfo is not None for _, now in seen)
+
+
+async def test_a_forwarded_for_header_changes_nothing_about_the_address(server):
+    """Only the TCP peer counts: uvicorn must not take X-Forwarded-For, even from loopback."""
+    async with keyless(server, headers={"X-Forwarded-For": "100.64.0.9"}) as client:
+        for _ in range(people.WRONG_TRIES):
+            answer = await client.post("/join", json={"code": "0000-0000-0000", "check": True})
+            assert (answer.status_code, answer.json()) == (400, WRONG)
+        answer = await client.post("/join", json={"code": "0000-0000-0000", "check": True})
+        assert (answer.status_code, answer.json()["problem"]) == (429, "too_many")
+    async with keyless(server, headers={"X-Forwarded-For": "8.8.8.8"}) as client:   # not a reason for a 403
+        assert (await client.post("/join", json={"code": "0000-0000-0000", "check": True})).status_code == 429
+    with sqlite3.connect(server.settings.db_path) as db:
+        assert db.execute("SELECT DISTINCT address FROM wrong_codes").fetchall() == [("127.0.0.1",)]
+
+
+async def test_join_is_never_reached_through_the_key_gate(server):
+    """Only the keyless form, POST /join with nothing after it, reaches the route; with a key, every other form is 401."""
+    made = invite(server)
+    body = {"code": made.code, "check": True}
+    async with server.http() as http:
+        for method, path in (("POST", "/join?x=1"), ("GET", "/join"), ("PUT", "/join"),
+                             ("DELETE", "/join"), ("GET", "/join?code=" + made.code), ("POST", "/join/")):
+            answer = await http.request(method, path, json=body)
+            assert (answer.status_code, answer.json()) == (401, {"error": "This laptop's key is not valid."}), (method, path)
+        answer = await http.post("/join", json=body)   # the keyless form still works, the key ignored
+        assert (answer.status_code, answer.json()) == (200, {"name": "Sam", "position": "builder"})
+    assert wrong_tries(server) == 0

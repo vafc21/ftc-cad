@@ -77,6 +77,12 @@ def _is_join(scope: Scope) -> bool:
             and not scope.get("query_string"))
 
 
+def _near_join(scope: Scope) -> bool:
+    """/join in any other form (another method, a query, a WebSocket, a slash after it): never answered,
+    so the route is reached only as the keyless join, even with a valid key."""
+    return scope["path"].rstrip("/") == "/join"
+
+
 class _Gate:
     """In front of every route: without a valid key there is no answer, not even a 404, except for a
     join. It also stops a request that sends too much."""
@@ -91,6 +97,9 @@ class _Gate:
             return
         if _is_join(scope):   # any Authorization header is ignored here
             await self._join(scope, receive, send)
+            return
+        if _near_join(scope):
+            await _error(401, NOT_VALID_KEY)(scope, receive, send)
             return
         header = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
         scheme, _, key = header.partition(" ")
@@ -413,7 +422,10 @@ async def serve(app: FastAPI, settings: Settings, stop: asyncio.Event) -> None:
     except ConfigError:
         public_socket.close()
         raise
-    common = {"log_config": None, "access_log": False, "timeout_graceful_shutdown": SHUTDOWN_S}
+    # proxy_headers off: uvicorn would otherwise take the client address from X-Forwarded-For when the
+    # peer is loopback, and the join's address check and wrong-try count must see the TCP peer only.
+    common = {"log_config": None, "access_log": False, "timeout_graceful_shutdown": SHUTDOWN_S,
+              "proxy_headers": False}
     public = _Listener(uvicorn.Config(app, lifespan="off", ws_max_size=MAX_WS_MESSAGE,
                                       ws_ping_interval=PING_S, ws_ping_timeout=PING_S, **common))
     mcp = _Listener(uvicorn.Config(app.state.tools.asgi_app(), lifespan="on", **common))
