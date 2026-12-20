@@ -35,13 +35,15 @@ interface StepProps {
   children?: ReactNode;
   buttons: ReactNode;
   problem?: string | null;
+  /** The ids of what a screen reader reads with the title, such as a warning: the focus starts on a button. */
+  describedBy?: string;
 }
 
 /**
  * A 440 px dialog over the Team screen. Escape closes only this step, the one on top, as its Cancel
  * does; the Team screen stays.
  */
-export function Step({ title, focus, onClose, children, buttons, problem }: StepProps) {
+export function Step({ title, focus, onClose, children, buttons, problem, describedBy }: StepProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const id = useId();
   useEffect(() => {
@@ -49,7 +51,13 @@ export function Step({ title, focus, onClose, children, buttons, problem }: Step
     focus.current?.focus();
   }, []);
   return (
-    <dialog className="dialog" ref={dialog} aria-labelledby={id} onClose={(event) => isOwn(event) && onClose()}>
+    <dialog
+      className="dialog"
+      ref={dialog}
+      aria-labelledby={id}
+      aria-describedby={describedBy || undefined}
+      onClose={(event) => isOwn(event) && onClose()}
+    >
       <h2 id={id}>{title}</h2>
       <div className="scroll">
         {children}
@@ -157,6 +165,7 @@ export function Laptops({
   onRemove: (laptopId: string) => Promise<string | null>;
   onClose: () => void;
 }) {
+  const id = useId();
   const done = useRef<HTMLButtonElement>(null);
   const sure = useRef<HTMLButtonElement>(null);
   const [asked, setAsked] = useState<{ id: string; name: string } | null>(null);
@@ -213,6 +222,7 @@ export function Laptops({
           focus={sure}
           onClose={() => back(`laptop-remove-${asked.id}`)}
           problem={problem}
+          describedBy={asked.id === thisLaptop ? `${id}-in-use` : undefined}
           buttons={
             <>
               <button type="button" ref={sure} onClick={() => back(`laptop-remove-${asked.id}`)}>
@@ -224,7 +234,7 @@ export function Laptops({
             </>
           }
         >
-          {asked.id === thisLaptop && <p>{IN_USE}</p>}
+          {asked.id === thisLaptop && <p id={`${id}-in-use`}>{IN_USE}</p>}
         </Step>
       )}
     </Step>
@@ -255,6 +265,7 @@ export function RemovePerson({
   onDone: (said: string) => void;
   onClose: () => void;
 }) {
+  const id = useId();
   const cancel = useRef<HTMLButtonElement>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [isBusy, once] = useOnce();
@@ -272,6 +283,7 @@ export function RemovePerson({
       focus={cancel}
       onClose={onClose}
       problem={problem}
+      describedBy={isMe ? `${id}-stops ${id}-yourself` : `${id}-stops`}
       buttons={
         <>
           <button type="button" ref={cancel} onClick={onClose}>
@@ -283,11 +295,11 @@ export function RemovePerson({
         </>
       }
     >
-      <p>
+      <p id={`${id}-stops`}>
         {whatStops(person)}
         {firstName(person.name)}'s versions, requests and approvals stay in History.
       </p>
-      {isMe && <p>{YOURSELF}</p>}
+      {isMe && <p id={`${id}-yourself`}>{YOURSELF}</p>}
     </Step>
   );
 }

@@ -361,6 +361,7 @@ test("removing asks first, with what stays", async () => {
   const step = page.getByRole("dialog", { name: "Remove Sam Lee from the team?" });
   await expect.element(step).toBeVisible();
   await expect.element(step.getByText("Sam's 2 laptops stop working. Sam's versions, requests and approvals stay in History.")).toBeVisible();
+  await expect.element(step).toHaveAccessibleDescription("Sam's 2 laptops stop working. Sam's versions, requests and approvals stay in History.");
   await expect.element(step.getByRole("button", { name: "Cancel" })).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   await expect.element(step).not.toBeInTheDocument();
@@ -522,6 +523,8 @@ test("removing the laptop in use, or oneself, says so first, with the focus on C
   await step.getByRole("button", { name: "Remove Ms. Rivera's laptop" }).click();
   const sure = page.getByRole("dialog", { name: "Remove Ms. Rivera's laptop? It will need a new code to join again." });
   await expect.element(sure.getByText("This is the laptop you're using. It will stop working at once.")).toBeVisible();
+  // Read out with the question, for a screen reader that starts on Cancel.
+  await expect.element(sure).toHaveAccessibleDescription("This is the laptop you're using. It will stop working at once.");
   await expect.element(sure.getByRole("button", { name: "Cancel" })).toHaveFocus();
   await userEvent.keyboard("{Escape}{Escape}");
   await expect.element(step).not.toBeInTheDocument();
@@ -529,6 +532,11 @@ test("removing the laptop in use, or oneself, says so first, with the focus on C
   await strip.getByRole("button", { name: "Remove Ms. Rivera from the team" }).click();
   const removing = page.getByRole("dialog", { name: "Remove Ms. Rivera from the team?" });
   await expect.element(removing.getByText("This is you. The laptop you're using will stop working at once.")).toBeVisible();
+  await expect
+    .element(removing)
+    .toHaveAccessibleDescription(
+      "Ms. Rivera's laptop stops working. Ms. Rivera's versions, requests and approvals stay in History. This is you. The laptop you're using will stop working at once.",
+    );
   await expect.element(removing.getByRole("button", { name: "Cancel" })).toHaveFocus();
   await userEvent.keyboard("{Escape}");
   expect(actions.removePerson).not.toHaveBeenCalled();
