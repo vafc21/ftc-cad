@@ -369,7 +369,7 @@ def _team_command(args: argparse.Namespace, db_path: Path, env: Mapping[str, str
         print(_changes(store, now) if args.changes else people_table(store, now), end="")
         return 0
     if args.command == "remove-laptop":
-        name = clean_text(args.name).strip()   # Linux allows arguments that can't be printed
+        name = people.clean_label(args.name)   # as laptop names are kept; Linux allows arguments that can't be printed
         if store is not None and store.remove_laptop(name):
             print(f"Removed {name}. Its key no longer works.")
             return 0

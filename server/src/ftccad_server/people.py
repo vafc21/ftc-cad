@@ -1,6 +1,7 @@
 """Positions, rights, codes and the team's words. Pure: no database, no clock of its own."""
 import hashlib
 import secrets
+import unicodedata
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -69,8 +70,17 @@ def code_hash(normalized: str) -> str:
     return hashlib.sha256(normalized.encode("ascii")).hexdigest()
 
 
+def clean_label(typed: str) -> str:
+    """A name or a laptop name as it is kept and shown: composed (NFC), every run of spaces, tabs or
+    line breaks one space, and without control or format characters (Unicode Cc and Cf). So an escape
+    sequence can't reach the Jetson's terminal, and a zero-width character can't make a second Vlad."""
+    text = " ".join(unicodedata.normalize("NFC", clean_text(typed)).split())
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf"))
+    return " ".join(text.split())   # what was between two dropped characters may meet
+
+
 def clean_name(typed: str) -> str:
-    name = clean_text(typed).strip()
+    name = clean_label(typed)
     if not name:
         raise ValueError("Type a name.")
     if len(name) > MAX_NAME:
@@ -79,7 +89,8 @@ def clean_name(typed: str) -> str:
 
 
 def name_key(name: str) -> str:
-    return clean_name(name).casefold()
+    """How names are compared: cleaned as they are kept, then without capitals."""
+    return unicodedata.normalize("NFC", clean_name(name).casefold())
 
 
 def laptop_name_for(name: str) -> str:

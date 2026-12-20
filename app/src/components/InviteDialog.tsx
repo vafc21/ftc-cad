@@ -25,13 +25,17 @@ export function firstName(name: string): string {
   return words.length > 1 && words[0].endsWith(".") ? words.join(" ") : words[0];
 }
 
-/** A name as the server compares names, near enough: without odd characters, spaces or capitals. */
+/**
+ * A name as the server's people.name_key compares names, near enough: composed (NFC), without control
+ * or format characters, one space between words, without capitals.
+ */
 const nameKey = (name: string) =>
   name
-    .normalize("NFKC")
+    .normalize("NFC")
+    .replace(/\s+/g, " ") // a tab or a line break is a space first, as on the server
     .replace(/[\p{Cc}\p{Cf}]/gu, "")
-    .trim()
     .replace(/\s+/g, " ")
+    .trim()
     .toLocaleLowerCase();
 
 /** Inviting someone already on the team: their next laptop gets a code from their row, not an invite. */

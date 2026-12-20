@@ -79,6 +79,10 @@ def test_positions_on_the_command_line():
 
 def test_names_are_cleaned_and_compared_ignoring_case():
     assert name_key("  ZOË ") == name_key("zoë") == "zoë"
+    assert name_key("Zoe\u0308") == name_key("Zoë")   # composed the same way first (NFC)
+    assert name_key("Vla\u200bd") == name_key("\u200dVlad") == "vlad"
+    assert clean_name("Sam\x1b[31m  Lee\n") == "Sam[31m Lee"
+    assert clean_name("Zoe\u0308") == "Zo\u00eb"
     assert clean_name("  Sam ") == "Sam"
     assert clean_name("a" * 40) == "a" * 40
     with pytest.raises(ValueError, match="Use at most 40 characters for a name."):

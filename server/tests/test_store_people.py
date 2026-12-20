@@ -276,6 +276,30 @@ def test_names_clash_ignoring_capitals_spaces_and_unicode_case(store):
     assert str(refused("name", store.invite, "x" * 41, "builder", JETSON, NOW)) == "Use at most 40 characters for a name."
 
 
+def test_a_zero_width_or_differently_composed_copy_of_a_name_is_the_same_name(store):
+    vlad, rivera, sam = make_team(store)
+    store.invite("Zoë", "builder", JETSON, NOW)
+    for typed in ("Vla\u200bd", "\u200dVlad\u200d", "Sam\u00a0Lee", "Sam  Lee", "Sam\tLee", "Zoe\u0308", "Z\u00ad\u200coë"):
+        refused("name", store.invite, typed, "builder", rivera, NOW)
+    assert store.person_named("Vla\u200bd")["id"] == vlad.person_id
+    assert store.person_named("Zoe\u0308")["name"] == "Zoë"
+    refused("name", store.rename, sam.person_id, "Ms.\u200b Rivera", rivera)
+
+
+def test_control_and_format_characters_are_dropped_from_names_and_laptop_names(store):
+    vlad, rivera, sam = make_team(store)
+    made = store.invite("Ana\x1b[31m\u200d Cruz\x07\n", "builder", rivera, NOW)
+    assert made.name == "Ana[31m Cruz"
+    _, joined = join(store, made.code, "desk\x1b[2J\x1b[H\r\nVlad\u202e   mentor")
+    assert joined.laptop_name == "desk[2J[H Vlad mentor"
+    store.rename(made.person_id, "Ana\ufeff Cruz", rivera)   # a byte-order mark too
+    assert person(store, made.person_id)["name"] == "Ana Cruz"
+    # A laptop name of only such characters gets the usual name.
+    _, other = join(store, store.new_laptop_code(made.person_id, rivera, NOW).code, "\x1b\u200b\n")
+    assert other.laptop_name == "Ana Cruz's laptop"
+    assert store.remove_laptop("desk\x1b[2J[H  Vlad mentor")
+
+
 def test_a_removed_persons_name_can_be_used_again(store):
     vlad, rivera, sam = make_team(store)
     store.remove_person(sam.person_id, rivera)

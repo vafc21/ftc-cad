@@ -521,7 +521,7 @@ class Store:
 
     def add_laptop(self, name: str) -> str:
         """A laptop of the owner (made "Vlad" if there is none yet), until invites replace this."""
-        name = clean_text(name).strip()
+        name = people.clean_label(name)
         if not name:
             raise ValueError("The laptop needs a name.")
         key = secrets.token_urlsafe(32)
@@ -621,7 +621,7 @@ class Store:
         except ValueError as error:
             raise TeamRefused("name", str(error)) from None
         if db.execute("SELECT 1 FROM people WHERE name_key=? AND removed_at IS NULL AND id IS NOT ?",
-                      (name.casefold(), person_id)).fetchone():
+                      (people.name_key(name), person_id)).fetchone():
             raise TeamRefused("name", f"There is already a {name} on the team. Add a last name or an initial.")
         return name
 
@@ -656,7 +656,8 @@ class Store:
                 "SELECT 1 FROM people WHERE is_owner=1 AND removed_at IS NULL").fetchone() is None
             person = {"id": str(uuid.uuid4()), "name": name, "position": position, "ai": False, "is_owner": owner}
             db.execute("INSERT INTO people (id, name, name_key, position, ai, is_owner, created_at) "
-                       "VALUES (?,?,?,?,0,?,?)", (person["id"], name, name.casefold(), position, int(owner), _iso(now)))
+                       "VALUES (?,?,?,?,0,?,?)", (person["id"], name, people.name_key(name), position, int(owner),
+                                                  _iso(now)))
             by_person = actor.person_id if actor else None
             _record(db, _iso(now), by_person, "invite", person["id"], {"position": position})
             if owner:
@@ -735,7 +736,7 @@ class Store:
             name = self._free_name(db, name, person_id)
             if name == person["name"]:
                 return
-            db.execute("UPDATE people SET name=?, name_key=? WHERE id=?", (name, name.casefold(), person_id))
+            db.execute("UPDATE people SET name=?, name_key=? WHERE id=?", (name, people.name_key(name), person_id))
             _record(db, _now(), actor.person_id if actor else None, "rename", person_id, {"from": person["name"]})
 
     def set_ai(self, person_id: str, on: bool, by: Caller | None) -> None:
@@ -786,7 +787,7 @@ class Store:
 
     def remove_laptop(self, name: str) -> bool:
         """The Jetson's remove-laptop, by the laptop's name."""
-        name = clean_text(name).strip()
+        name = people.clean_label(name)
         with self._tx() as db:
             row = db.execute("SELECT id, person_id FROM laptops WHERE name=? AND removed_at IS NULL", (name,)).fetchone()
             if row is None:
@@ -947,7 +948,7 @@ class Store:
                     raise TeamRefused("full", f"{code['name']} has {people.MAX_LAPTOPS} laptops, the most. "
                                               "Remove one first.")
                 taken = {name for (name,) in db.execute("SELECT name FROM laptops WHERE removed_at IS NULL")}
-                wanted = clean_text(laptop_name if isinstance(laptop_name, str) else "").strip()
+                wanted = people.clean_label(laptop_name if isinstance(laptop_name, str) else "")
                 name = people.free_laptop_name(wanted or people.laptop_name_for(code["name"]), taken)
                 laptop_id = str(uuid.uuid4())
                 db.execute("INSERT INTO laptops (id, name, key_hash, created_at, person_id, seen_at) VALUES (?,?,?,?,?,?)",

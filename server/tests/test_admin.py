@@ -482,7 +482,7 @@ import shutil
 import sqlite3
 
 from ftccad_server import people
-from ftccad_server.store import UPGRADE_3_NOTE
+from ftccad_server.store import JETSON, UPGRADE_3_NOTE
 from ftccad_server.words import moment
 
 FRI = datetime(2026, 12, 18, 10, 42, tzinfo=UTC)   # London is on UTC in December
@@ -526,6 +526,25 @@ def with_vlad(env):
     store = db(env)
     store.add_laptop("Vlad's laptop")
     return store
+
+
+def test_names_with_escapes_or_zero_width_characters_never_reach_people(env, capsys, at):
+    """A laptop that joins can't move the cursor, retitle or hide rows in the Jetson's terminal."""
+    store = with_vlad(env)
+    _, out, _ = run(["invite", "Ana\u200d Cruz\x1b]0;owned\x07", "--role", "builder"], {**env, "FTCCAD_PUBLIC_HOST": HOST},
+                    capsys)
+    join(store, code_in(out), "desk\x1b[2J\x1b[H\nVlad's laptop\u202e", 1)
+    rivera = store.invite("Ms. Rivera", "mentor", JETSON, FRI)
+    store.join(rivera.code, "x", hashlib.sha256(b"key 2").hexdigest(), None, "100.64.0.1", FRI)
+    by = store.caller_for_key("key 2")
+    store.invite("Sam\x1b[8m Lee\u2066", "builder", by, FRI)
+    code, out, err = run(["people"], env, capsys)
+    assert (code, err) == (0, "")
+    assert all(ch.isprintable() or ch == "\n" for ch in out), repr(out)
+    assert "Ana Cruz]0;owned" in out and "desk[2J[H Vlad's laptop" in out and "Sam[8m Lee" in out
+    assert len(out.splitlines()) == 13   # the owner, a blank, 4 people, a blank, 6 lines of help: nothing more
+    _, changes, _ = run(["people", "--changes"], env, capsys)
+    assert all(ch.isprintable() or ch == "\n" for ch in changes), repr(changes)
 
 
 def test_invite_prints_the_code_once_and_the_address(env, capsys, at):
