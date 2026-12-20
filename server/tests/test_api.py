@@ -160,7 +160,9 @@ async def server(tmp_path):
 ROUTES = {
     ("GET", "/health"), ("GET", "/models"), ("GET", "/usage"), ("GET", "/projects"), ("POST", "/projects"),
     ("GET", "/projects/{project_id}"), ("POST", "/projects/{project_id}/versions"), ("WS", "/ws"),
+    ("POST", "/join"),   # the only one without a key: test_join.py
 }
+NOT_VALID_KEY = {"error": "This laptop's key is not valid."}
 
 
 async def test_every_route_refuses_missing_or_wrong_key(server):
@@ -173,13 +175,14 @@ async def test_every_route_refuses_missing_or_wrong_key(server):
     wrong = [{}, {"Authorization": "Bearer nope"}, {"Authorization": "Bearer"}, {"Authorization": key},
              {"Authorization": f"Basic {key}"}, {"Authorization": f"Bearer {server.keys[gone]}"},
              {"Authorization": "Bearer ü".encode("latin-1")}]
-    other = {("GET", path) for path in ("/", "/nope", "/docs", "/redoc", "/openapi.json")}
+    other = {("GET", path) for path in ("/", "/nope", "/docs", "/redoc", "/openapi.json", "/join", "/join/")}
     async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{server.settings.public_port}") as client:
-        for method, path in (routes | other) - {("WS", "/ws")}:
+        for method, path in (routes | other) - {("WS", "/ws"), ("POST", "/join")}:
             for headers in wrong:
                 answer = await client.request(method, path.format(project_id=server.project), headers=headers)
                 assert answer.status_code == 401, (method, path, headers)
-                assert answer.json() == {"error": "This laptop's key is not valid."}
+                removed = headers == wrong[5]   # the key of a removed laptop hears so
+                assert answer.json() == ({"error": app_module.REMOVED} if removed else NOT_VALID_KEY)
         huge = await client.post("/projects", content=b"x" * 3_000_000)   # not even read
         assert huge.status_code == 401
         assert (await client.get(f"/health?key={key}")).status_code == 401
@@ -526,7 +529,7 @@ async def test_a_busy_database_is_a_503_and_passes(server, monkeypatch):
             assert (answer.status_code, answer.json()) == (503, BUSY)
             assert (await http.get("/projects")).status_code == 200   # reading goes on
         assert (await http.post("/projects", json={"name": "a", "kind": "robot"})).status_code == 200
-        monkeypatch.setattr(server.store, "laptop_for_key", busy)   # not a wrong key
+        monkeypatch.setattr(server.store, "caller_for_key", busy)   # not a wrong key
         answer = await http.get("/health")
         assert (answer.status_code, answer.json()) == (503, BUSY)
         with pytest.raises(InvalidStatus) as refused:

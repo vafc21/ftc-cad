@@ -20,13 +20,28 @@ _ALLOWED = [ipaddress.ip_network(n) for n in (
 )]
 
 
+def _allowed(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return any(address in net for net in _ALLOWED if net.version == address.version)
+
+
+def is_allowed_address(text: str) -> bool:
+    """A client address that may join: Tailscale or loopback. An IPv4 address written as IPv6 counts as IPv4."""
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return _allowed(address)
+
+
 def _clean_host(host: str) -> str:
     text = host.strip().removeprefix("[").removesuffix("]").strip()
     try:
         address = ipaddress.ip_address(text)
     except ValueError:
         address = None
-    if address is None or not any(address in net for net in _ALLOWED if net.version == address.version):
+    if address is None or not _allowed(address):
         raise ConfigError(
             "FTCCAD_PUBLIC_HOST must be this computer's Tailscale address. "
             "Use the address from `tailscale ip -4`."

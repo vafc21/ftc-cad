@@ -139,7 +139,7 @@ So the laptop does all geometry and the Jetson stays light.
 
 - **API server** [Call]: Python (FastAPI), WebSocket for live progress, SQLite plus a project folder on disk, started automatically at boot.
 - **Network:** listens only on the Tailscale private network Vlad already uses. Never on the public internet.
-- **Pairing:** each laptop is added once with a short code shown on the Jetson. Each gets its own key, which can be removed.
+- **Pairing:** each laptop joins once with a code from a mentor's invite, or from `invite` on the Jetson. The laptop makes its own key and sends only its SHA-256; each key can be removed.
 - **AI logins:** Vlad logs in to both CLIs on the Jetson in person. The app never sees or stores those passwords or tokens.
 - **Jobs:** two AI jobs at a time, the rest wait in a visible queue. [Call] Measure memory in stage 1 and adjust. Every job has a Stop button.
 - **Laptop drops mid-job:** the AI keeps thinking until it needs the laptop, then waits up to 30 minutes. After that the job stops, and the unfinished change is saved as a draft. The last good version is untouched.
@@ -214,7 +214,7 @@ Each stage ends with something Vlad can use.
 1. **Thin slice.** Type a request, the AI builds a simple plate, it appears in 3D, export STEP. One Windows PC with a basic installer, the Jetson, both CLIs. Proves the risky parts: CLIs on the Jetson, tool calls relayed to the laptop, AI code locked down on Windows.
 2. **Real editor.** Full screen layout, import and export, sliders, click and ask, before/after, versions and undo, offline use, the ranked picker. Also the Overlap and Attached checks after every change, and the Second look; see the [design process](docs/superpowers/specs/2026-12-17-design-process-design.md). [Vlad, 2026-12-17]
 3. **FTC parts and robots.** Part library, hole snapping, joints and poses, robot projects that combine subsystems, all checks, "My FTC test".
-4. **Several laptops and polish.** Pairing screen, weekly rank refresh, polished installer with updates.
+4. **Several laptops and polish.** Pairing screen (it came earlier, as the join dialog and the Team screen), weekly rank refresh, polished installer with updates.
 
 Project types, connections, poses, versions and laptop IDs are in the data format from stage 1, so later stages aren't rewrites.
 

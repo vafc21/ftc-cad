@@ -1,7 +1,7 @@
 """The server's API for the app: HTTP routes and the WebSocket, and the two ports it runs on.
 
-Every request needs a laptop's key. The public port is for the laptops; the MCP port is only for
-the AI programs on this computer.
+Every request needs a laptop's key, but one: POST /join, which a laptop uses once, with a code, to get
+in. The public port is for the laptops; the MCP port is only for the AI programs on this computer.
 """
 from __future__ import annotations
 
@@ -10,20 +10,22 @@ import contextlib
 import logging
 import socket
 import sqlite3
+import time
 from collections.abc import Mapping
 from dataclasses import asdict
+from datetime import UTC, datetime
 from typing import Annotated
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .adapters import Adapter
-from .config import ConfigError, Settings
+from .config import ConfigError, Settings, is_allowed_address
 from .hub import Hub
 from .jobs import BROKEN, Jobs, Refused
 from .launch import Launcher
@@ -32,13 +34,15 @@ from .protocol import (
     BadMessage, ErrorMsg, JobDismiss, JobStart, JobStop, ServerMessage, Text, ToolResult, dump, parse_client,
 )
 from .share import Share, shown
-from .store import Busy, NotFound, Store, VersionConflict
+from .store import REMOVED_LAPTOP, Busy, NotFound, Store, TeamRefused, VersionConflict
 from .tools import MAX_SOURCE, ToolServer
 from .usage import Usage
 
 log = logging.getLogger(__name__)
 
 MAX_BODY = 2_000_000             # bytes in an HTTP request
+MAX_JOIN_BODY = 1024             # bytes in a join, the one request without a key
+SEEN_EVERY_S = 60                # a laptop's "last seen" is written at most this often
 MAX_WS_MESSAGE = 32 * 2**20      # bytes; four pictures fit easily
 PING_S = 20                      # between pings, and how long an answer may take
 KEY_CHECK_S = 30                 # how soon a removed laptop is noticed if it says nothing
@@ -46,6 +50,10 @@ SHUTDOWN_S = 3                   # for open requests to finish when the server s
 STORE_WAIT_S = 2                 # for a busy database; nothing else happens meanwhile
 
 BUSY = "The server is busy. Try again in a moment."
+NOT_VALID_KEY = "This laptop's key is not valid."
+REMOVED = REMOVED_LAPTOP   # "This laptop was removed from the team. Ask a mentor for a new code."
+TOO_MUCH = "That is too much data for one request."
+NOT_VALID = "The request is not valid."
 
 PLAIN = {404: "There is nothing at this address.", 405: "This address can't do that."}
 
@@ -54,40 +62,87 @@ def _error(status: int, text: str, **more) -> JSONResponse:
     return JSONResponse({"error": text, **more}, status)
 
 
+def _clock() -> datetime:
+    """The server's own time, for codes and wrong tries. Never a time the laptop sends."""
+    return datetime.now(UTC)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _is_join(scope: Scope) -> bool:
+    """Exactly POST /join, with nothing in the address after it (the code never goes there)."""
+    return (scope["type"] == "http" and scope["method"] == "POST" and scope["path"] == "/join"
+            and not scope.get("query_string"))
+
+
 class _Gate:
-    """In front of every route: without a valid key there is no answer, not even a 404. It also
-    stops a request that sends too much."""
+    """In front of every route: without a valid key there is no answer, not even a 404, except for a
+    join. It also stops a request that sends too much."""
 
     def __init__(self, app: ASGIApp, store: Store):
         self._app, self._store = app, store
+        self._seen: dict[str, float] = {}   # laptop id: when its "last seen" was last written (monotonic)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in ("http", "websocket"):
             await self._app(scope, receive, send)
             return
+        if _is_join(scope):   # any Authorization header is ignored here
+            await self._join(scope, receive, send)
+            return
         header = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
         scheme, _, key = header.partition(" ")
+        bearer = scheme.lower() == "bearer" and key != ""
         try:
-            laptop_id = self._store.laptop_for_key(key) if scheme.lower() == "bearer" else None
+            caller = self._store.caller_for_key(key) if bearer else None
+            removed = caller is None and bearer and self._store.key_was_removed(key)
         except Busy:   # the key may be fine
             await _error(503, BUSY)(scope, receive, send)
             return
-        if laptop_id is None:   # for a WebSocket this is an HTTP answer too: it never opens
-            await _error(401, "This laptop's key is not valid.")(scope, receive, send)
+        if caller is None:   # for a WebSocket this is an HTTP answer too: it never opens
+            await _error(401, REMOVED if removed else NOT_VALID_KEY)(scope, receive, send)
             return
-        scope.setdefault("state", {}).update(laptop_id=laptop_id)
+        self._saw(caller.laptop_id)
+        scope.setdefault("state", {}).update(laptop_id=caller.laptop_id, caller=caller)
         await self._app(scope, _limited(receive) if scope["type"] == "http" else receive, send)
 
+    async def _join(self, scope: Scope, receive: Receive, send: Send) -> None:
+        client = scope.get("client")
+        if client is None or not is_allowed_address(client[0]):   # the TCP peer, never a header
+            await _error(403, "This address can't join.")(scope, receive, send)
+            return
+        length = dict(scope["headers"]).get(b"content-length")
+        if length is not None and not (length.isdigit() and int(length) <= MAX_JOIN_BODY):
+            await _error(413, TOO_MUCH)(scope, receive, send)   # before reading any of it
+            return
+        await self._app(scope, _limited(receive, MAX_JOIN_BODY), send)
 
-def _limited(receive: Receive) -> Receive:
-    left = MAX_BODY
+    def _saw(self, laptop_id: str) -> None:
+        """The laptop's "last seen", for the Team screen: at most once a minute, so that requests don't
+        wait for the database's write lock. Not worth refusing a request for."""
+        now = _monotonic()
+        last = self._seen.get(laptop_id)
+        if last is not None and now - last < SEEN_EVERY_S:
+            return
+        try:
+            self._store.seen(laptop_id, _clock())
+        except sqlite3.Error as error:   # Busy too; the next request tries again
+            log.warning("laptop %s could not be marked as seen: %s", laptop_id, type(error).__name__)
+            return
+        self._seen[laptop_id] = now
+
+
+def _limited(receive: Receive, limit: int = MAX_BODY) -> Receive:
+    left = limit
 
     async def limited() -> Message:
         nonlocal left
         message = await receive()
         left -= len(message.get("body", b""))
         if left < 0:
-            raise HTTPException(413, "That is too much data for one request.")
+            raise HTTPException(413, TOO_MUCH)
         return message
 
     return limited
@@ -106,6 +161,22 @@ class NewVersion(_Body):
     base_version: int = Field(ge=1)
     source: Text
     job_id: Text | None = None
+
+
+class JoinBody(_Body):
+    """check: whose code it is. Otherwise a join: the laptop's name and its key's SHA-256. Nothing in it
+    can ask for a position or the AI; other fields are dropped."""
+    code: Annotated[Text, Field(max_length=40)]
+    check: bool = False
+    laptop_name: Annotated[Text, Field(max_length=60)] | None = None   # needed unless check
+    key_hash: Annotated[str, Field(pattern="^[0-9a-f]{64}$")] | None = None
+    old_key: Annotated[str, Field(max_length=200)] | None = None   # this laptop's key from before, if any
+
+    @model_validator(mode="after")
+    def _named(self) -> JoinBody:
+        if not self.check and self.laptop_name is None:
+            raise ValueError("a join needs the laptop's name")
+        return self
 
 
 def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher) -> FastAPI:
@@ -133,6 +204,8 @@ def _add_error_answers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def not_valid(request: Request, error: RequestValidationError) -> JSONResponse:
+        if request.url.path == "/join":   # nothing about what was sent: it holds the code
+            return _error(400, NOT_VALID)
         first = error.errors()[0]
         if first["type"] == "json_invalid":
             return _error(400, "That is not valid JSON.")
@@ -161,6 +234,22 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
     @app.get("/health")
     async def health():
         return {"ok": True}
+
+    @app.post("/join")
+    async def join(body: JoinBody, request: Request):
+        """The only route without a key (the gate lets it through). The address that counts wrong
+        tries is the TCP peer's, which the gate checked; the time is the server's."""
+        address, now = request.client.host, _clock()
+        try:
+            if body.check:
+                name, position = store.check_code(body.code, address, now)
+                return {"name": name, "position": position}
+            caller = store.join(body.code, body.laptop_name, body.key_hash, body.old_key, address, now)
+        except TeamRefused as refused:
+            at = {"at": refused.at} if refused.at is not None else {}
+            return _error(429 if refused.problem == "too_many" else 400, str(refused), problem=refused.problem, **at)
+        return {"name": caller.name, "position": caller.position, "ai": caller.ai, "is_owner": caller.is_owner,
+                "laptop_name": caller.laptop_name}
 
     @app.get("/models")
     async def models():
