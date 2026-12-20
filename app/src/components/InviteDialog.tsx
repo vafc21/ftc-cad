@@ -16,6 +16,9 @@ const INVITE_POSITIONS: readonly Position[] = ["builder", "lead", "mentor"];
 /** How long "Copied" stays. */
 export const COPIED_MS = 2000;
 
+/** "Only Ms. Rivera can switch it on.": the owner, from the team list, or "the owner" if not known. */
+export const onlyOwnerSwitchesOn = (owner: string | null | undefined) => `Only ${owner || "the owner"} can switch it on.`;
+
 /** "Sam" for "Sam Lee". A title stays with the name: "Ms. Rivera", not "Ms.". */
 export function firstName(name: string): string {
   const words = name.trim().split(/\s+/);
@@ -25,6 +28,8 @@ export function firstName(name: string): string {
 interface Props {
   /** The team's server, as `shownAddress` writes it. */
   address: string;
+  /** The owner's name, who alone switches the AI on. `null`: not known. */
+  owner?: string | null;
   /** The code, or the server's sentence. Not needed with `made`. */
   onInvite?: (name: string, position: Position) => Promise<NewCode | string>;
   /** A code that the Team screen already made: the dialog shows it, under this title. */
@@ -37,7 +42,7 @@ interface Props {
  * Invite someone, then the code, which is shown this once. It is never written to a log; only Copy
  * invite message puts it on the clipboard.
  */
-export function InviteDialog({ address, onInvite, made, onClose }: Props) {
+export function InviteDialog({ address, owner = null, onInvite, made, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -148,7 +153,7 @@ export function InviteDialog({ address, onInvite, made, onClose }: Props) {
             </div>
           ))}
         </fieldset>
-        <p>The AI starts off. Only Vlad can switch it on.</p>
+        <p>The AI starts off. {onlyOwnerSwitchesOn(owner)}</p>
         <p>{who} laptop must be on Tailscale first. Vlad sets that up.</p>
         {problem !== null && (
           <p className="problem" role="alert">

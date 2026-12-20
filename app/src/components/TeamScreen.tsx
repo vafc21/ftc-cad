@@ -1,7 +1,7 @@
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type Member, type NewCode, POSITION_WORDS, dayTime, memberRow, seenText } from "../lib/team";
 import type { Workspace, WorkspaceState } from "../state/workspace";
-import { InviteDialog, firstName } from "./InviteDialog";
+import { InviteDialog, firstName, onlyOwnerSwitchesOn } from "./InviteDialog";
 import { shownAddress } from "./JoinDialog";
 import { ChangePosition, Laptops, RemovePerson, Rename, WhatChanged, isOwn } from "./TeamDialogs";
 import { useMinutes } from "./useMinutes";
@@ -74,6 +74,8 @@ export function TeamScreen({ state, actions, onClose }: Props) {
   const people = (team?.people ?? []).map((member) =>
     isMentor ? member : { id: member.id, name: member.name, position: member.position, isOwner: member.isOwner },
   );
+  /** Only the owner switches the AI on, on the Jetson. */
+  const owner = people.find(({ isOwner }) => isOwner)?.name ?? null;
   const found = people.findIndex(({ id }) => id === pickedId);
   const index = found >= 0 ? found : Math.min(pickedAt.current, people.length - 1);
   const picked: Member | null = people[index] ?? null;
@@ -182,7 +184,7 @@ export function TeamScreen({ state, actions, onClose }: Props) {
   } else if (open?.kind === "changes") {
     step = <WhatChanged load={() => actions.changes()} onClose={() => end("team-changes")} />;
   } else if (open?.kind === "invite") {
-    step = <InviteDialog address={shownAddress(url)} onInvite={(name, position) => actions.invite(name, position)} onClose={() => end("team-invite")} />;
+    step = <InviteDialog address={shownAddress(url)} owner={owner} onInvite={(name, position) => actions.invite(name, position)} onClose={() => end("team-invite")} />;
   } else if (open?.kind === "code") {
     step = <InviteDialog address={shownAddress(url)} made={open} onClose={() => end("team-code")} />;
   }
@@ -250,6 +252,7 @@ export function TeamScreen({ state, actions, onClose }: Props) {
       )}
       {isMentor && picked && me && (
         <Strip
+          owner={owner}
           member={picked}
           me={me.personId}
           mentors={people.filter(({ position }) => position === "mentor").length}
@@ -287,6 +290,7 @@ export function TeamScreen({ state, actions, onClose }: Props) {
 /** The picked person, for a mentor: what can be changed, and why not where the server would refuse. */
 function Strip({
   member,
+  owner,
   me,
   mentors,
   now,
@@ -297,6 +301,8 @@ function Strip({
   onNewCode,
 }: {
   member: Member;
+  /** The owner's name, or `null`. */
+  owner: string | null;
   /** This laptop's person. */
   me: string;
   mentors: number;
@@ -359,7 +365,7 @@ function Strip({
   } else {
     ai = (
       <p id="team-ai" tabIndex={-1}>
-        AI: off. Only Vlad can switch it on.
+        AI: off. {onlyOwnerSwitchesOn(owner)}
       </p>
     );
   }

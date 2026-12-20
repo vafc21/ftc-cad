@@ -32,7 +32,7 @@ const makeButton = page.getByRole("button", { name: /Make the code|Making a code
 test("Invite someone: Builder is picked first, and the code is shown once with the server's address", async () => {
   let answer!: (made: NewCode) => void;
   invite.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
-  await render(<InviteDialog address="100.104.22.23" onInvite={invite} onClose={close} />);
+  await render(<InviteDialog address="100.104.22.23" owner="Vlad" onInvite={invite} onClose={close} />);
   await expect.element(dialog).toHaveAccessibleName("Invite someone");
   expect(dialog.element().getBoundingClientRect().width).toBe(440);
   await expect.element(nameField).toHaveFocus();
@@ -77,9 +77,17 @@ test("Invite someone: Builder is picked first, and the code is shown once with t
   await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
 });
 
+test("the AI line names the owner, or says 'the owner' when not known", async () => {
+  const first = await render(<InviteDialog address="100.104.22.23" owner="Ms. Rivera" onInvite={invite} onClose={close} />);
+  await expect.element(page.getByText("The AI starts off. Only Ms. Rivera can switch it on.")).toBeVisible();
+  await first.unmount();
+  await render(<InviteDialog address="100.104.22.23" owner={null} onInvite={invite} onClose={close} />);
+  await expect.element(page.getByText("The AI starts off. Only the owner can switch it on.")).toBeVisible();
+});
+
 test("a refused invite says why, and the next press tries again", async () => {
   invite.mockResolvedValueOnce("There is already a Ana Cruz on the team. Add a last name or an initial.");
-  await render(<InviteDialog address="100.104.22.23" onInvite={invite} onClose={close} />);
+  await render(<InviteDialog address="100.104.22.23" owner="Vlad" onInvite={invite} onClose={close} />);
   await nameField.fill("Ana Cruz");
   await makeButton.click();
   await expect.element(page.getByRole("alert")).toHaveTextContent("There is already a Ana Cruz on the team. Add a last name or an initial.");
@@ -90,12 +98,12 @@ test("a refused invite says why, and the next press tries again", async () => {
 });
 
 test("closing before Done asks nothing, by Cancel or by Escape", async () => {
-  const first = await render(<InviteDialog address="100.104.22.23" onInvite={invite} onClose={close} />);
+  const first = await render(<InviteDialog address="100.104.22.23" owner="Vlad" onInvite={invite} onClose={close} />);
   await page.getByRole("button", { name: "Cancel" }).click();
   await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
   await first.unmount();
 
-  await render(<InviteDialog address="100.104.22.23" onInvite={invite} onClose={close} />);
+  await render(<InviteDialog address="100.104.22.23" owner="Vlad" onInvite={invite} onClose={close} />);
   await nameField.fill("Ana Cruz");
   await makeButton.click();
   await expect.element(page.getByRole("img")).toBeVisible();
@@ -106,7 +114,7 @@ test("closing before Done asks nothing, by Cancel or by Escape", async () => {
 
 test("Copy invite message copies the one message and says Copied for 2 seconds", async () => {
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
-  await render(<InviteDialog address="100.104.22.23" onInvite={invite} onClose={close} />);
+  await render(<InviteDialog address="100.104.22.23" owner="Vlad" onInvite={invite} onClose={close} />);
   await nameField.fill("Ana Cruz");
   await makeButton.click();
   const status = dialog.getByRole("status");

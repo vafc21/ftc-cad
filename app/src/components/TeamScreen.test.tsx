@@ -323,6 +323,23 @@ test("the AI is text: Switch off for others, 'Only Vlad can switch it on.', and 
   expect(page.getByRole("button", { name: /Switch on/ }).query()).toBeNull();
 });
 
+test("only the owner switches the AI on, named from the team list, or 'the owner' when not known", async () => {
+  // The owner is Ms. Rivera here, not Vlad.
+  const team = [{ ...rivera, isOwner: true }, { ...vlad, isOwner: false }, sam];
+  const { rerender } = await opened({ url: URL, hasKey: true, me: meOf(vlad), team: { isMentor: true, people: team } });
+  await picked("Sam Lee");
+  await expect.element(strip.getByText("AI: off. Only Ms. Rivera can switch it on.")).toBeVisible();
+  expect(screen.getByText(/Only Vlad/).query()).toBeNull();
+  await button("Invite someone").click();
+  await expect.element(page.getByText("The AI starts off. Only Ms. Rivera can switch it on.")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+
+  // No owner in the list.
+  await rerender(<TeamScreen state={{ url: URL, hasKey: true, me: meOf(vlad), team: { isMentor: true, people: [{ ...vlad, isOwner: false }, sam] } }} actions={actions} onClose={close} />);
+  await picked("Sam Lee");
+  await expect.element(strip.getByText("AI: off. Only the owner can switch it on.")).toBeVisible();
+});
+
 test("the owner's strip has no Rename, Remove, Laptops or new code", async () => {
   await opened();
   await expect.element(strip).toHaveAccessibleName("Vlad (owner) · Mentor");
