@@ -9,15 +9,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from importlib.resources import files
 from pathlib import Path
 from typing import Literal
 
+from . import people
 from .protocol import clean_text
 
 BUSY_TIMEOUT_S = 30
@@ -183,6 +186,20 @@ def _owner(db: sqlite3.Connection) -> str:
     return person
 
 
+def _first_owner(db: sqlite3.Connection) -> str:
+    """add-laptop's owner. On a new Jetson, with nobody on the team: "Vlad", a mentor, with the AI off (a
+    new Jetson's first owner starts with it off; Vlad switches it on with one command), made the owner on
+    the Jetson. Not the update's team change: nothing was updated."""
+    row = db.execute("SELECT id FROM people WHERE is_owner = 1 AND removed_at IS NULL").fetchone()
+    if row:
+        return row[0]
+    person, now = str(uuid.uuid4()), _now()
+    db.execute("INSERT INTO people (id, name, name_key, position, ai, is_owner, created_at) "
+               "VALUES (?, 'Vlad', 'vlad', 'mentor', 0, 1, ?)", (person, now))
+    db.execute("INSERT INTO team_changes (at, on_jetson, kind, person_id) VALUES (?, 1, 'owner', ?)", (now, person))
+    return person
+
+
 def _layout_0_to_1(db: sqlite3.Connection) -> None:
     for statement in _statements(SCHEMA):   # adds what a file from before numbered layouts lacks, keeps the rest
         db.execute(statement)
@@ -230,6 +247,47 @@ class Busy(sqlite3.OperationalError):
     """Another program held the database for too long. Trying again later can work."""
 
 
+JETSON = None   # `by` for the Jetson's own commands: they may do everything
+
+
+@dataclass(frozen=True)
+class Caller:
+    """A laptop that talks to the server, and its person, as they are in the database now."""
+    laptop_id: str
+    laptop_name: str
+    person_id: str
+    name: str
+    position: str
+    ai: bool
+    is_owner: bool
+
+
+@dataclass(frozen=True)
+class NewCode:
+    code: str          # shown once, "XXXX-XXXX-XXXX"; the database keeps only its hash
+    person_id: str
+    name: str
+    position: str
+    expires_at: str    # UTC ISO 8601
+
+
+TeamProblem = Literal["name", "position", "rights", "owner", "mentor", "full", "invites", "wrong", "used",
+                      "ran_out", "cancelled", "too_many", "not_found", "key"]
+
+
+class TeamRefused(Exception):
+    """A change of the team, or a join, that the rules refuse. str() is the sentence, shown as it is."""
+
+    def __init__(self, problem: TeamProblem, sentence: str, at: str | None = None):
+        super().__init__(sentence)
+        self.problem = problem
+        self.at = at   # UTC ISO: when a code ran out, or until when an address waits
+
+
+class _WrongCode(Exception):
+    """A typed code that is not a code, or that matches none. Counted for its address, outside the change."""
+
+
 class VersionConflict(Exception):
     def __init__(self, latest: int):
         super().__init__(f"The project is already at version {latest}.")
@@ -242,6 +300,46 @@ def _now() -> str:
 
 def _hash(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()
+
+
+def _iso(at: datetime) -> str:
+    return at.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+KEY_HASH = re.compile(r"[0-9a-f]{64}")
+OWNER_ON_JETSON = "The owner is changed on the Jetson."
+NOBODY = "Nobody like that is on the team."
+REMOVED_LAPTOP = "This laptop was removed from the team. Ask a mentor for a new code."
+WRONG_CODE = "This code isn't right. Check it, or ask a mentor for a new one."
+BAD_KEY = "This laptop's key can't be used. Try again."
+
+_CALLER = ("SELECT l.id, l.name, p.id, p.name, p.position, p.ai, p.is_owner FROM laptops l "
+           "JOIN people p ON p.id = l.person_id WHERE l.removed_at IS NULL AND p.removed_at IS NULL AND ")
+_PERSON = "id, name, position, ai, is_owner"
+# A code is alive (waiting) when unused, not cancelled, not run out, its person is on the team and the
+# laptop that made it was not removed.
+_CODES = "FROM codes c JOIN people p ON p.id = c.person_id LEFT JOIN laptops m ON m.id = c.made_by_laptop"
+_ALIVE = ("c.used_at IS NULL AND c.cancelled_at IS NULL AND c.expires_at > ? AND p.removed_at IS NULL "
+          "AND m.removed_at IS NULL")
+
+
+def _caller(row: tuple | None) -> Caller | None:
+    if row is None:
+        return None
+    laptop_id, laptop_name, person_id, name, position, ai, is_owner = row
+    return Caller(laptop_id, laptop_name, person_id, name, position, bool(ai), bool(is_owner))
+
+
+def _person_dict(row: tuple) -> dict:
+    person_id, name, position, ai, is_owner = row
+    return {"id": person_id, "name": name, "position": position, "ai": bool(ai), "is_owner": bool(is_owner)}
+
+
+def _record(db: sqlite3.Connection, at: str, by_person: str | None, kind: str, person_id: str | None,
+            detail: dict | None = None) -> None:
+    """One row of the team's change list. by_person None: the Jetson."""
+    db.execute("INSERT INTO team_changes (at, by_person, on_jetson, kind, person_id, detail) VALUES (?,?,?,?,?,?)",
+               (at, by_person, int(by_person is None), kind, person_id, json.dumps(detail or {})))
 
 
 _JOB = "id, project_id, laptop_id, state, reason"
@@ -417,7 +515,7 @@ class Store:
         if db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
             raise NotFound("No such project.")
 
-    # laptops
+    # laptops and keys
 
     def add_laptop(self, name: str) -> str:
         """A laptop of the owner (made "Vlad" if there is none yet), until invites replace this."""
@@ -426,7 +524,7 @@ class Store:
             raise ValueError("The laptop needs a name.")
         key = secrets.token_urlsafe(32)
         with self._tx() as db:
-            person = _owner(db)
+            person = _first_owner(db)
             try:
                 db.execute(
                     "INSERT INTO laptops (id, name, key_hash, created_at, person_id) VALUES (?,?,?,?,?)",
@@ -436,27 +534,403 @@ class Store:
                 raise NameInUse(f"A laptop named {name!r} already exists.") from None
         return key
 
-    def laptop_for_key(self, key: str) -> str | None:
+    def caller_for_key(self, key: str) -> Caller | None:
+        """None also when the laptop or its person was removed."""
+        with self._tx(write=False) as db:
+            return _caller(db.execute(_CALLER + "l.key_hash=?", (_hash(key),)).fetchone())
+
+    def key_was_removed(self, key: str) -> bool:
+        """The key's laptop exists and was removed (or its person was)."""
         with self._tx(write=False) as db:
             row = db.execute(
-                "SELECT id FROM laptops WHERE key_hash=? AND removed_at IS NULL", (_hash(key),)
-            ).fetchone()
-        return row[0] if row else None
-
-    def has_laptop(self, laptop_id: str) -> bool:
-        """False also after it was removed."""
-        with self._tx(write=False) as db:
-            row = db.execute("SELECT 1 FROM laptops WHERE id=? AND removed_at IS NULL", (laptop_id,)).fetchone()
+                "SELECT 1 FROM laptops l LEFT JOIN people p ON p.id = l.person_id WHERE l.key_hash=? "
+                "AND (l.removed_at IS NOT NULL OR p.removed_at IS NOT NULL)", (_hash(key),)).fetchone()
         return row is not None
 
+    def caller(self, laptop_id: str) -> Caller | None:
+        with self._tx(write=False) as db:
+            return _caller(db.execute(_CALLER + "l.id=?", (laptop_id,)).fetchone())
+
+    def laptop_for_key(self, key: str) -> str | None:
+        caller = self.caller_for_key(key)
+        return caller.laptop_id if caller else None
+
+    def has_laptop(self, laptop_id: str) -> bool:
+        """False also after it, or its person, was removed."""
+        return self.caller(laptop_id) is not None
+
+    def seen(self, laptop_id: str, now: datetime) -> None:
+        with self._tx() as db:
+            db.execute("UPDATE laptops SET seen_at=? WHERE id=? AND removed_at IS NULL", (_iso(now), laptop_id))
+
+    # the team: every rule is checked inside the one write transaction of the change
+
+    def _actor(self, db, by: Caller | None) -> Caller | None:
+        """Who asks, as they are now (never as the app last saw them). None: the Jetson."""
+        if by is JETSON:
+            return None
+        actor = _caller(db.execute(_CALLER + "l.id=?", (by.laptop_id,)).fetchone())
+        if actor is None:
+            raise TeamRefused("rights", REMOVED_LAPTOP)
+        return actor
+
+    @staticmethod
+    def _need_mentor(actor: Caller | None) -> None:
+        if actor is not None and not people.may(actor.position, "run_team"):
+            raise TeamRefused("rights", people.refusal(actor.position, "run_team"))
+
+    @staticmethod
+    def _not_owner(actor: Caller | None, target: dict) -> None:
+        if actor is not None and target["is_owner"]:
+            raise TeamRefused("owner", OWNER_ON_JETSON)
+
+    @staticmethod
+    def _person(db, person_id: str) -> dict:
+        row = db.execute(f"SELECT {_PERSON} FROM people WHERE id=? AND removed_at IS NULL", (person_id,)).fetchone()
+        if row is None:
+            raise TeamRefused("not_found", NOBODY)
+        return _person_dict(row)
+
+    @staticmethod
+    def _keep_a_mentor(db, actor: Caller | None) -> None:
+        """In the app, a change that leaves no mentor is refused. The Jetson may."""
+        if actor is not None and db.execute(
+                "SELECT 1 FROM people WHERE position='mentor' AND removed_at IS NULL LIMIT 1").fetchone() is None:
+            raise TeamRefused("mentor", "The team needs at least one mentor.")
+
+    @staticmethod
+    def _position(word: str) -> str:
+        if word not in people.POSITIONS:
+            raise TeamRefused("position", f"There is no position called {clean_text(str(word))}.")
+        return word
+
+    @staticmethod
+    def _free_name(db, typed: str, person_id: str | None = None) -> str:
+        """The cleaned name, if nobody else on the team has it (ignoring capitals)."""
+        try:
+            name = people.clean_name(typed)
+        except ValueError as error:
+            raise TeamRefused("name", str(error)) from None
+        if db.execute("SELECT 1 FROM people WHERE name_key=? AND removed_at IS NULL AND id IS NOT ?",
+                      (name.casefold(), person_id)).fetchone():
+            raise TeamRefused("name", f"There is already a {name} on the team. Add a last name or an initial.")
+        return name
+
+    @staticmethod
+    def _make_code(db, actor: Caller | None, person: dict, for_new_person: bool, now: datetime) -> NewCode:
+        """A new code replaces the person's older waiting one. An invite (for someone who never had a
+        laptop) counts against the waiting invites."""
+        db.execute("UPDATE codes SET cancelled_at=? WHERE person_id=? AND used_at IS NULL AND cancelled_at IS NULL",
+                   (_iso(now), person["id"]))
+        if for_new_person and db.execute(
+                f"SELECT count(*) {_CODES} WHERE c.for_new_person=1 AND {_ALIVE}", (_iso(now),)
+        ).fetchone()[0] >= people.MAX_WAITING_INVITES:
+            raise TeamRefused("invites", f"There are {people.MAX_WAITING_INVITES} invites waiting, the most. "
+                                         "Cancel one first.")
+        code, expires_at = people.new_code(), _iso(now + people.CODE_LIFE)
+        db.execute("INSERT INTO codes (hash, person_id, for_new_person, made_by_laptop, created_at, expires_at) "
+                   "VALUES (?,?,?,?,?,?)",
+                   (people.code_hash(people.normalize_code(code)), person["id"], int(for_new_person),
+                    actor.laptop_id if actor else None, _iso(now), expires_at))
+        return NewCode(code, person["id"], person["name"], person["position"], expires_at)
+
+    def invite(self, name: str, position: str, by: Caller | None, now: datetime) -> NewCode:
+        """A new person, with the AI off, and their first code. The first mentor invited on the Jetson
+        when there is no owner becomes the owner."""
+        with self._tx() as db:
+            actor = self._actor(db, by)
+            self._need_mentor(actor)
+            if self._position(position) == "none":
+                raise TeamRefused("position", "Invite someone as a Builder, a Mechanical lead or a Mentor.")
+            name = self._free_name(db, name)
+            owner = actor is None and position == "mentor" and db.execute(
+                "SELECT 1 FROM people WHERE is_owner=1 AND removed_at IS NULL").fetchone() is None
+            person = {"id": str(uuid.uuid4()), "name": name, "position": position, "ai": False, "is_owner": owner}
+            db.execute("INSERT INTO people (id, name, name_key, position, ai, is_owner, created_at) "
+                       "VALUES (?,?,?,?,0,?,?)", (person["id"], name, name.casefold(), position, int(owner), _iso(now)))
+            by_person = actor.person_id if actor else None
+            _record(db, _iso(now), by_person, "invite", person["id"], {"position": position})
+            if owner:
+                _record(db, _iso(now), by_person, "owner", person["id"])
+            return self._make_code(db, actor, person, True, now)
+
+    def new_laptop_code(self, person_id: str, by: Caller | None, now: datetime) -> NewCode:
+        """Anyone may make a code for their own next laptop. For someone else: a mentor, but not for
+        the owner, and not for someone whose AI is on (only they or the Jetson)."""
+        with self._tx() as db:
+            actor = self._actor(db, by)
+            own = actor is not None and actor.person_id == person_id
+            if not own:
+                self._need_mentor(actor)
+            person = self._person(db, person_id)
+            if not own:
+                self._not_owner(actor, person)
+                if actor is not None and person["ai"]:
+                    raise TeamRefused("rights", f"Only {person['name']} or the Jetson can make a code for another "
+                                                f"laptop of {person['name']}.")
+            had_a_laptop = db.execute("SELECT 1 FROM laptops WHERE person_id=? LIMIT 1", (person_id,)).fetchone()
+            new = self._make_code(db, actor, person, had_a_laptop is None, now)
+            if had_a_laptop:
+                _record(db, _iso(now), actor.person_id if actor else None, "code", person_id)
+            else:   # a new invite for someone who never joined, as the first one
+                _record(db, _iso(now), actor.person_id if actor else None, "invite", person_id,
+                        {"position": person["position"]})
+            return new
+
+    def cancel_code(self, person_id: str, by: Caller | None) -> None:
+        """A mentor cancels anyone's waiting code but the owner's; a person their own."""
+        with self._tx() as db:
+            actor = self._actor(db, by)
+            own = actor is not None and actor.person_id == person_id
+            if not own:
+                self._need_mentor(actor)
+            person = self._person(db, person_id)
+            if not own:
+                self._not_owner(actor, person)
+            now = _now()
+            cancelled = db.execute("UPDATE codes SET cancelled_at=? WHERE person_id=? AND used_at IS NULL "
+                                   "AND cancelled_at IS NULL", (now, person_id)).rowcount
+            if cancelled:
+                _record(db, now, actor.person_id if actor else None, "cancel", person_id)
+
+    def set_position(self, person_id: str, position: str, by: Caller | None) -> None:
+        with self._tx() as db:
+            actor = self._actor(db, by)
+            self._need_mentor(actor)
+            self._position(position)
+            person = self._person(db, person_id)
+            self._not_owner(actor, person)
+            if person["position"] == position:
+                return
+            db.execute("UPDATE people SET position=? WHERE id=?", (position, person_id))
+            self._keep_a_mentor(db, actor)
+            _record(db, _now(), actor.person_id if actor else None, "position", person_id, {"position": position})
+
+    def rename(self, person_id: str, name: str, by: Caller | None) -> None:
+        with self._tx() as db:
+            actor = self._actor(db, by)
+            self._need_mentor(actor)
+            person = self._person(db, person_id)
+            self._not_owner(actor, person)
+            name = self._free_name(db, name, person_id)
+            if name == person["name"]:
+                return
+            db.execute("UPDATE people SET name=?, name_key=? WHERE id=?", (name, name.casefold(), person_id))
+            _record(db, _now(), actor.person_id if actor else None, "rename", person_id, {"from": person["name"]})
+
+    def set_ai(self, person_id: str, on: bool, by: Caller | None) -> None:
+        """The app can only switch the AI off, and never the owner's. Only the Jetson switches it on."""
+        on = bool(on)
+        with self._tx() as db:
+            actor = self._actor(db, by)
+            self._need_mentor(actor)
+            person = self._person(db, person_id)
+            self._not_owner(actor, person)
+            if on and actor is not None:
+                raise TeamRefused("rights", "Only Vlad can switch the AI on, on the Jetson.")
+            if person["ai"] == on:
+                return
+            db.execute("UPDATE people SET ai=? WHERE id=?", (int(on), person_id))
+            _record(db, _now(), actor.person_id if actor else None, "ai", person_id, {"on": on})
+
+    def remove_person(self, person_id: str, by: Caller | None) -> None:
+        """The person and all their laptops; their codes die with them."""
+        with self._tx() as db:
+            actor = self._actor(db, by)
+            self._need_mentor(actor)
+            person = self._person(db, person_id)
+            self._not_owner(actor, person)
+            now = _now()
+            db.execute("UPDATE people SET removed_at=? WHERE id=?", (now, person_id))
+            db.execute("UPDATE laptops SET removed_at=? WHERE person_id=? AND removed_at IS NULL", (now, person_id))
+            self._keep_a_mentor(db, actor)
+            _record(db, now, actor.person_id if actor else None, "remove_person", person_id)
+
+    def remove_laptop_by_id(self, laptop_id: str, by: Caller | None) -> None:
+        """A mentor removes any laptop but the owner's; a person their own. The codes it made die."""
+        with self._tx() as db:
+            actor = self._actor(db, by)
+            laptop = _caller(db.execute(_CALLER + "l.id=?", (laptop_id,)).fetchone())
+            if laptop is None:
+                raise TeamRefused("not_found", NOBODY)
+            if actor is None or actor.person_id != laptop.person_id:
+                self._need_mentor(actor)
+            self._not_owner(actor, self._person(db, laptop.person_id))
+            now = _now()
+            db.execute("UPDATE laptops SET removed_at=? WHERE id=?", (now, laptop_id))
+            _record(db, now, actor.person_id if actor else None, "remove_laptop", laptop.person_id,
+                    {"laptop": laptop.laptop_name})
+
     def remove_laptop(self, name: str) -> bool:
+        """The Jetson's remove-laptop, by the laptop's name."""
         name = clean_text(name).strip()
         with self._tx() as db:
-            cur = db.execute(
-                "UPDATE laptops SET removed_at=? WHERE name=? AND removed_at IS NULL",
-                (_now(), name),
-            )
-        return cur.rowcount > 0
+            row = db.execute("SELECT id, person_id FROM laptops WHERE name=? AND removed_at IS NULL", (name,)).fetchone()
+            if row is None:
+                return False
+            now = _now()
+            db.execute("UPDATE laptops SET removed_at=? WHERE id=?", (now, row[0]))
+            _record(db, now, None, "remove_laptop", row[1], {"laptop": name})
+        return True
+
+    def set_owner(self, person_id: str) -> None:
+        """The Jetson only: moves the owner mark."""
+        with self._tx() as db:
+            person = self._person(db, person_id)
+            if person["is_owner"]:
+                return
+            db.execute("UPDATE people SET is_owner=0 WHERE is_owner=1 AND removed_at IS NULL")
+            db.execute("UPDATE people SET is_owner=1 WHERE id=?", (person_id,))
+            _record(db, _now(), None, "owner", person_id)
+
+    def person_named(self, name: str) -> dict | None:
+        """By name, ignoring capitals; only people on the team."""
+        try:
+            key = people.name_key(name)
+        except ValueError:
+            return None
+        with self._tx(write=False) as db:
+            row = db.execute(f"SELECT {_PERSON} FROM people WHERE name_key=? AND removed_at IS NULL", (key,)).fetchone()
+        return _person_dict(row) if row else None
+
+    def team(self, now: datetime) -> list[dict]:
+        """Every person on the team, the owner first, then as they came."""
+        at = _iso(now)
+        with self._tx(write=False) as db:
+            team = []
+            for row in db.execute(f"SELECT {_PERSON} FROM people WHERE removed_at IS NULL "
+                                  "ORDER BY is_owner DESC, created_at, rowid").fetchall():
+                person = _person_dict(row)
+                person["laptops"] = [
+                    {"id": laptop_id, "name": name, "seen_at": seen_at} for laptop_id, name, seen_at in db.execute(
+                        "SELECT id, name, seen_at FROM laptops WHERE person_id=? AND removed_at IS NULL "
+                        "ORDER BY created_at, rowid", (person["id"],))]
+                person["seen_at"] = max((l["seen_at"] for l in person["laptops"] if l["seen_at"]), default=None)
+                code = db.execute(f"SELECT c.for_new_person, c.expires_at, c.made_by_laptop {_CODES} "
+                                  f"WHERE c.person_id=? AND {_ALIVE} ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1",
+                                  (person["id"], at)).fetchone()
+                person["code"] = ({"for_new_person": code[0], "expires_at": code[1], "made_by_laptop": code[2]}
+                                  if code else None)
+                newest = db.execute("SELECT used_at, cancelled_at, expires_at FROM codes WHERE person_id=? "
+                                    "ORDER BY created_at DESC, rowid DESC LIMIT 1", (person["id"],)).fetchone()
+                person["ran_out"] = (code is None and not person["laptops"] and newest is not None
+                                     and newest[0] is None and newest[1] is None and newest[2] <= at)
+                team.append(person)
+        return team
+
+    def changes(self) -> list[dict]:
+        """The team's change list, newest first, with names as they are now. The Jetson's changes name the
+        owner of that moment: "Vlad (on the Jetson)"."""
+        with self._tx(write=False) as db:
+            names = {pid: name + (" (removed)" if removed_at else "")
+                     for pid, name, removed_at in db.execute("SELECT id, name, removed_at FROM people")}
+            rows = db.execute("SELECT at, by_person, on_jetson, kind, person_id, detail FROM team_changes "
+                              "ORDER BY n").fetchall()
+        owner, listed = None, []
+        for at, by_person, on_jetson, kind, person_id, detail in rows:
+            by = (f"{names[owner]} (on the Jetson)" if owner else "The Jetson") if on_jetson else names.get(by_person, "")
+            detail = json.loads(detail)
+            if "from" in detail:
+                detail["old"] = detail["from"]
+            listed.append({"at": at, "text": people.change_text(kind, by, names.get(person_id, ""), detail)})
+            if kind in ("update", "owner"):
+                owner = person_id
+        return listed[::-1]
+
+    # joining: the only way in without a key
+
+    @staticmethod
+    def _wait(db, address: str, now: datetime) -> None:
+        tries = db.execute("SELECT at FROM wrong_codes WHERE address=? AND at > ? ORDER BY at",
+                           (address, _iso(now - people.WRONG_WINDOW))).fetchall()
+        if len(tries) >= people.WRONG_TRIES:
+            until = datetime.fromisoformat(tries[0][0]) + people.WRONG_WINDOW
+            raise TeamRefused("too_many", f"Too many wrong codes from this laptop. Try again at "
+                                          f"{until.astimezone():%H:%M}.", _iso(until))   # the Jetson's time
+
+    def _wrong(self, address: str, now: datetime) -> TeamRefused:
+        with self._tx() as db:   # its own transaction: it counts even though the try is refused
+            db.execute("INSERT INTO wrong_codes (address, at) VALUES (?,?)", (address, _iso(now)))
+        return TeamRefused("wrong", WRONG_CODE)
+
+    @staticmethod
+    def _code(db, typed: str) -> dict:
+        normalized = people.normalize_code(typed) if isinstance(typed, str) else None
+        if normalized is None:
+            raise _WrongCode
+        row = db.execute(
+            "SELECT c.hash, c.person_id, c.expires_at, c.cancelled_at, c.used_at, c.used_key_hash, c.laptop_id, "
+            f"p.name, p.position, p.removed_at, m.removed_at {_CODES} WHERE c.hash=?",
+            (people.code_hash(normalized),)).fetchone()
+        if row is None:
+            raise _WrongCode
+        return dict(zip(("hash", "person_id", "expires_at", "cancelled_at", "used_at", "used_key_hash", "laptop_id",
+                         "name", "position", "person_removed_at", "maker_removed_at"), row))
+
+    @staticmethod
+    def _need_usable(code: dict, now: datetime) -> None:
+        """A code that matches says why it can't be used. Not a wrong try."""
+        if code["used_at"]:
+            raise TeamRefused("used", "This code was already used.")
+        if code["expires_at"] <= _iso(now):
+            expires = datetime.fromisoformat(code["expires_at"])
+            raise TeamRefused("ran_out", f"This code ran out on {people.day_time(expires, now.astimezone())}. "
+                                         "Ask for a new one.", code["expires_at"])
+        if code["cancelled_at"] or code["person_removed_at"] or code["maker_removed_at"]:
+            raise TeamRefused("cancelled", "This code was cancelled. Ask a mentor for a new one.")
+
+    def check_code(self, typed: str, address: str, now: datetime) -> tuple[str, str]:
+        """Whose code it is, and for which position. Uses nothing up."""
+        try:
+            with self._tx(write=False) as db:
+                self._wait(db, address, now)
+                code = self._code(db, typed)
+                self._need_usable(code, now)
+                return code["name"], code["position"]
+        except _WrongCode:
+            raise self._wrong(address, now) from None
+
+    def join(self, typed: str, laptop_name: str, key_hash: str, old_key: str | None, address: str,
+             now: datetime) -> Caller:
+        """Ties the laptop's key (its SHA-256) to the code's person, with the position the code was made
+        for. The same code with the same key again gets the same answer and changes nothing."""
+        try:
+            with self._tx() as db:
+                self._wait(db, address, now)
+                if not isinstance(key_hash, str) or not KEY_HASH.fullmatch(key_hash):
+                    raise TeamRefused("key", BAD_KEY)
+                code = self._code(db, typed)
+                if code["used_at"] and code["used_key_hash"] == key_hash:
+                    again = _caller(db.execute(_CALLER + "l.id=?", (code["laptop_id"],)).fetchone())
+                    if again is not None:
+                        return again
+                self._need_usable(code, now)
+                if db.execute("SELECT 1 FROM laptops WHERE key_hash=?", (key_hash,)).fetchone():
+                    raise TeamRefused("key", BAD_KEY)
+                person_id, at = code["person_id"], _iso(now)
+                if old_key:   # this laptop's entry from before goes in the same step
+                    old = db.execute("SELECT id, name, person_id FROM laptops WHERE key_hash=? AND removed_at IS NULL",
+                                     (_hash(old_key),)).fetchone()
+                    if old:
+                        db.execute("UPDATE laptops SET removed_at=? WHERE id=?", (at, old[0]))
+                        _record(db, at, person_id, "remove_laptop", old[2], {"laptop": old[1]})
+                active = [name for (name,) in db.execute(
+                    "SELECT name FROM laptops WHERE person_id=? AND removed_at IS NULL", (person_id,))]
+                if len(active) >= people.MAX_LAPTOPS:
+                    raise TeamRefused("full", f"{code['name']} has {people.MAX_LAPTOPS} laptops, the most. "
+                                              "Remove one first.")
+                taken = {name for (name,) in db.execute("SELECT name FROM laptops WHERE removed_at IS NULL")}
+                wanted = clean_text(laptop_name if isinstance(laptop_name, str) else "").strip()
+                name = people.free_laptop_name(wanted or people.laptop_name_for(code["name"]), taken)
+                laptop_id = str(uuid.uuid4())
+                db.execute("INSERT INTO laptops (id, name, key_hash, created_at, person_id, seen_at) VALUES (?,?,?,?,?,?)",
+                           (laptop_id, name, key_hash, at, person_id, at))
+                db.execute("UPDATE codes SET used_at=?, used_key_hash=?, laptop_id=? WHERE hash=?",
+                           (at, key_hash, laptop_id, code["hash"]))
+                _record(db, at, person_id, "join", person_id, {"laptop": name})
+                return _caller(db.execute(_CALLER + "l.id=?", (laptop_id,)).fetchone())
+        except _WrongCode:
+            raise self._wrong(address, now) from None
 
     # projects and versions
 

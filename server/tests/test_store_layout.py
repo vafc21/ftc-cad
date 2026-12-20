@@ -387,14 +387,17 @@ def test_team_changes_are_never_changed_or_deleted(store, db_path):
 
 
 def test_a_laptop_added_now_belongs_to_the_owner(store, db_path):
-    """add-laptop keeps working until invites replace it: its laptops are the owner's, Vlad until renamed."""
+    """add-laptop keeps working until invites replace it: its laptops are the owner's, Vlad until renamed.
+    On a new Jetson the owner starts with the AI off; Vlad switches it on with one command."""
     first = store.laptop_for_key(store.add_laptop("desk"))
     second = store.laptop_for_key(store.add_laptop("shop"))
     with sqlite3.connect(db_path) as db:
         people = db.execute("SELECT id, name, position, ai, is_owner FROM people").fetchall()
-        assert [row[1:] for row in people] == [("Vlad", "mentor", 1, 1)]
+        assert [row[1:] for row in people] == [("Vlad", "mentor", 0, 1)]
         owners = db.execute("SELECT person_id FROM laptops WHERE id IN (?,?)", (first, second)).fetchall()
         assert owners == [(people[0][0],), (people[0][0],)]
+        changes = db.execute("SELECT kind, on_jetson, person_id, by_person FROM team_changes").fetchall()
+        assert changes == [("owner", 1, people[0][0], None)]   # not "update": nothing was updated
 
 
 def test_a_laptop_added_after_the_upgrade_is_vlads_too(tmp_path):
