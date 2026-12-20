@@ -1,5 +1,5 @@
 import { type SubmitEvent, useEffect, useRef, useState } from "react";
-import { POSITION_WORDS, type Position, normalizeCode } from "../lib/team";
+import { NOT_A_CODE, POSITION_WORDS, type Position, normalizeCode, readInvite } from "../lib/team";
 import type { CodeCheck, JoinProblem, Joined } from "../state/workspace";
 
 interface Props {
@@ -24,9 +24,6 @@ interface Props {
   onJoined: (said: string) => void;
   onClose: () => void;
 }
-
-/** The server's own sentence for a wrong code. What can't be a code is told before a wrong try is counted. */
-const NOT_A_CODE = "This code isn't right. Check it, or ask a mentor for a new one.";
 
 /** "100.104.22.23" for "http://100.104.22.23:8787", as a mentor gives it; other ports stay. */
 export function shownAddress(url: string | null | undefined): string {
@@ -77,6 +74,18 @@ export function JoinDialog(props: Props) {
       busy.current = false;
       setIsBusy(false);
     }
+  }
+
+  /**
+   * A whole invite message pasted into either field fills both: the code as the server writes it, and
+   * the address. Anything else stays as typed; the workspace reads it the same way when it is sent.
+   */
+  function typed(field: "address" | "code", value: string) {
+    const invite = readInvite(value);
+    if (invite.code === null) return (field === "address" ? setAddress : setCode)(value);
+    setCode(invite.code);
+    if (invite.address !== null) setAddress(invite.address);
+    else if (field === "address") setAddress(value);
   }
 
   function show(found: JoinProblem) {
@@ -168,7 +177,7 @@ export function JoinDialog(props: Props) {
                 <input
                   ref={fields.address}
                   value={address}
-                  onChange={(event) => setAddress(event.target.value)}
+                  onChange={(event) => typed("address", event.target.value)}
                   autoFocus
                   autoComplete="off"
                   spellCheck={false}
@@ -185,7 +194,7 @@ export function JoinDialog(props: Props) {
                   ref={fields.code}
                   className="code-field"
                   value={code}
-                  onChange={(event) => setCode(event.target.value)}
+                  onChange={(event) => typed("code", event.target.value)}
                   autoComplete="off"
                   autoCapitalize="characters"
                   spellCheck={false}

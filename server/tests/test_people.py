@@ -24,7 +24,8 @@ def test_a_new_code_has_three_groups_of_four_from_crockfords_alphabet():
     assert set("".join(codes).replace("-", "")) <= set(ALPHABET)
 
 
-@pytest.mark.parametrize("typed", ["kd7f-qx3m-pw9t", "KD7F QX3M PW9T", "kd7fqx3mpw9t", " KD7F-QX3M-PW9T "])
+@pytest.mark.parametrize("typed", ["kd7f-qx3m-pw9t", "KD7F QX3M PW9T", "kd7fqx3mpw9t", " KD7F-QX3M-PW9T ",
+                                   "KD7F-QX3M-PW9T,", "KD7F\u2013QX3M\u2013PW9T", "KD7F/QX3M/PW9T"])
 def test_typing_a_code_is_forgiving(typed):
     assert normalize_code(typed) == "KD7FQX3MPW9T"
 
@@ -33,7 +34,8 @@ def test_o_is_zero_and_i_and_l_are_one():
     assert normalize_code("oil0-qx3m-pw9t") == "0110QX3MPW9T"
 
 
-@pytest.mark.parametrize("typed", ["", "KD7F-QX3M-PW9", "KD7F-QX3M-PW9TX", "KD7F-QX3M-PW9U", "KD7F/QX3M/PW9T"])
+@pytest.mark.parametrize("typed", ["", "KD7F-QX3M-PW9", "KD7F-QX3M-PW9TX", "KD7F-QX3M-PW9U",
+                                   "KD7F-QX3M-PW9\u017f", "KD7F-QX3M-PW9\u0131"])
 def test_what_is_not_a_code_is_none(typed):
     assert normalize_code(typed) is None
 

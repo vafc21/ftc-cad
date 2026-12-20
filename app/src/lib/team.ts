@@ -114,16 +114,54 @@ const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE = new RegExp(`^[${ALPHABET}]{12}$`);
 
 /**
- * As the server's people.normalize_code, and as the laptop's code_hash in Rust: without dashes,
- * spaces, tabs and line breaks, in capitals, O read as 0 and I and L as 1. `null` if it can't be a code.
+ * As the server's people.normalize_code, and as the laptop's code_hash in Rust, all three tested against
+ * protocol/fixtures/words/team.json: only ASCII letters and digits count, in capitals, O read as 0 and I
+ * and L as 1. So a code pasted with a comma, en dashes or odd spaces still reads. `null` if it can't be a code.
  */
 export function normalizeCode(typed: string): string | null {
-  const text = [...typed.toUpperCase()]
-    .filter((character) => !"- \t\r\n".includes(character))
-    .join("")
+  const text = typed
+    .replace(/[^0-9A-Za-z]/g, "")
+    .toUpperCase()
     .replace(/O/g, "0")
     .replace(/[IL]/g, "1");
   return CODE.test(text) ? text : null;
+}
+
+/** Said by the app, before the server is asked, when the text can't be a code at all. */
+export const NOT_A_CODE = "A code has 12 letters and numbers, like KD7F-QX3M-PW9T. Check what you typed.";
+
+/** "code KD7F-QX3M-PW9T" in a message: groups of four, with at most two marks between them. */
+const INVITE_CODE = /\bcode\W+([0-9a-z]{4}[^0-9a-z\n]{0,2}[0-9a-z]{4}[^0-9a-z\n]{0,2}[0-9a-z]{4})(?![0-9a-z])/gi;
+/** "server 100.104.22.23" in a message. */
+const INVITE_SERVER = /\bserver:?\s+([^\s,;]+)/i;
+
+/**
+ * The address as typed or pasted, without a word such as "server" before it and a comma or a period
+ * after it. Rust still checks what is left.
+ */
+export function readAddress(typed: string): string {
+  const inMessage = INVITE_SERVER.exec(typed);
+  return (inMessage ? inMessage[1] : typed)
+    .trim()
+    .replace(/^[a-z]+:?\s+/i, "")
+    .replace(/[.,;:]+$/, "");
+}
+
+/**
+ * The code, as `showCode` writes it, and the server's address, from a pasted invite message (as
+ * `inviteMessage` writes it, or as a chat app changed it). `null` for what isn't there.
+ */
+export function readInvite(text: string): { code: string | null; address: string | null } {
+  let code: string | null = null;
+  for (const [, found] of text.matchAll(INVITE_CODE)) {
+    const normalized = normalizeCode(found);
+    if (normalized !== null) {
+      code = showCode(normalized);
+      break;
+    }
+  }
+  const server = INVITE_SERVER.exec(text);
+  return { code, address: server ? readAddress(server[0]) : null };
 }
 
 const groups = (normalized: string) => [normalized.slice(0, 4), normalized.slice(4, 8), normalized.slice(8)];

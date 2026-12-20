@@ -57,7 +57,10 @@ def new_code() -> str:
 
 
 def normalize_code(typed: str) -> str | None:
-    text = "".join(ch for ch in typed.upper() if ch not in "- \t\r\n")
+    """The code in `typed`, or None if it can't be one. As team.ts `normalizeCode` and Rust's `code_hash`
+    (all tested against protocol/fixtures/words/team.json): only ASCII letters and digits count, so a
+    code pasted with a comma, en dashes or spaces of any kind still reads; O is 0, I and L are 1."""
+    text = "".join(ch for ch in typed if ch.isascii() and ch.isalnum()).upper()
     text = text.replace("O", "0").replace("I", "1").replace("L", "1")
     return text if len(text) == 12 and all(ch in ALPHABET for ch in text) else None
 

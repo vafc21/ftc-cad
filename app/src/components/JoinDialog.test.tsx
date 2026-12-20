@@ -16,6 +16,7 @@ const callbacks = { onCheck: check, onLeaves: leaves, onJoin: join, onJoined: jo
 
 const CANT_REACH = "This laptop can't reach the team's server. Is Tailscale on and signed in? Vlad can add you.";
 const WRONG_CODE = "This code isn't right. Check it, or ask a mentor for a new one.";
+const NOT_A_CODE = "A code has 12 letters and numbers, like KD7F-QX3M-PW9T. Check what you typed.";
 
 beforeEach(() => {
   check.mockReset().mockResolvedValue({ name: "Sam Lee", position: "builder" });
@@ -190,13 +191,34 @@ test("the code field takes small letters, spaces and no dashes", async () => {
   await checkButton.click();
   expect(check).toHaveBeenLastCalledWith("100.104.22.23", "KD7FQX3MPW9T");
 
-  // What can't be a code is told at once, without a wrong try at the server.
+  // What can't be a code is told at once, without a wrong try at the server, and not as a wrong code.
   await page.getByRole("button", { name: "Back" }).click();
   await code.fill("KD7F-QX3M");
   await checkButton.click();
-  await expect.element(page.getByRole("alert")).toHaveTextContent(WRONG_CODE);
+  await expect.element(page.getByRole("alert")).toHaveTextContent(NOT_A_CODE);
   await expect.element(code).toHaveFocus();
+  await expect.element(code).toHaveAccessibleDescription(/Check what you typed\./);
   expect(check).toHaveBeenCalledTimes(2);
+});
+
+test("a pasted invite message fills both fields, whichever gets it", async () => {
+  const message = "FTC CAD invite for Sam Lee: server 100.104.22.23, code KD7F–QX3M–PW9T, works once until Monday 3:42 AM.";
+  for (const field of [code, address]) {
+    const shown = await opened();
+    await field.fill(message);
+    await expect.element(address).toHaveValue("100.104.22.23");
+    await expect.element(code).toHaveValue("KD7F-QX3M-PW9T");
+    await checkButton.click();
+    expect(check).toHaveBeenLastCalledWith("100.104.22.23", "KD7F-QX3M-PW9T");
+    await shown.unmount();
+  }
+  // A code pasted with its comma reads too.
+  await opened();
+  await address.fill("100.104.22.23,");
+  await code.fill("KD7F-QX3M-PW9T,");
+  await checkButton.click();
+  expect(check).toHaveBeenLastCalledWith("100.104.22.23,", "KD7F-QX3M-PW9T,");
+  await expect.element(page.getByText("This code is for:")).toBeVisible();
 });
 
 test("joining another server asks first what would leave the screen", async () => {

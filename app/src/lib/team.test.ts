@@ -4,6 +4,7 @@ import { JoinError } from "./serverClient";
 import {
   AI_OFF,
   type Me,
+  NOT_A_CODE,
   type Member,
   POSITION_HELP,
   POSITION_WORDS,
@@ -17,6 +18,8 @@ import {
   may,
   memberRow,
   normalizeCode,
+  readAddress,
+  readInvite,
   seenText,
   showCode,
   spokenCode,
@@ -39,12 +42,38 @@ const iso = (time: number) => new Date(time).toISOString();
 test("codes are read as the server reads them", () => {
   expect(WORDS.codes.length).toBeGreaterThan(5);
   for (const { typed, normalized } of WORDS.codes) expect(normalizeCode(typed), JSON.stringify(typed)).toBe(normalized);
-  // As people.normalize_code and the laptop's code_hash: tabs and line breaks too, O is 0, I and L are 1.
-  expect(normalizeCode("kd7f\tqx3m\r\npw9t")).toBe("KD7FQX3MPW9T");
-  expect(normalizeCode("2ibl-2LBI-oOoO")).toBe("21B121B10000");
-  expect(normalizeCode("2ıBL-2LBI-0000")).toBe("21B121B10000"); // a dotless ı is an I in capitals
+  // As people.normalize_code and the laptop's code_hash: only ASCII letters and digits count.
+  expect(normalizeCode("2ıBL-2LBI-0000")).toBeNull(); // a dotless ı is dropped, not read as I
   expect(normalizeCode("KD7F-QX3M-PW9U")).toBeNull(); // U is not in the alphabet
-  expect(normalizeCode("KD7F_QX3M_PW9T")).toBeNull();
+  expect(normalizeCode("KD7F_QX3M_PW9T")).toBe("KD7FQX3MPW9T");
+  expect(NOT_A_CODE).toBe("A code has 12 letters and numbers, like KD7F-QX3M-PW9T. Check what you typed.");
+});
+
+test("a pasted invite gives its code and its server", () => {
+  const until = local(19, 10, 42);
+  const message = inviteMessage("Ana Cruz", "100.104.22.23", "KD7F-QX3M-PW9T", until, NOW, true);
+  expect(readInvite(message)).toEqual({ code: "KD7F-QX3M-PW9T", address: "100.104.22.23" });
+  expect(readInvite(`  ${message.replace(/-/g, "–")}\n`)).toEqual({ code: "KD7F-QX3M-PW9T", address: "100.104.22.23" });
+  expect(readInvite("server 100.104.22.23:9000, code kd7f qx3m pw9t")).toEqual({ code: "KD7F-QX3M-PW9T", address: "100.104.22.23:9000" });
+  // "code for another laptop" is not a code.
+  expect(readInvite("FTC CAD code for another laptop of Sam: server 100.104.22.23, code 9CB7-VWYM-N1A3.")).toEqual({
+    code: "9CB7-VWYM-N1A3",
+    address: "100.104.22.23",
+  });
+  // Only a whole message is read: what is typed stays as it is.
+  expect(readInvite("KD7F-QX3M-PW9T")).toEqual({ code: null, address: null });
+  expect(readInvite("100.104.22.23")).toEqual({ code: null, address: null });
+  expect(readInvite("code KD7F-QX3M")).toEqual({ code: null, address: null });
+});
+
+test("an address is read without a word before it or a comma after it", () => {
+  for (const typed of ["100.104.22.23", " 100.104.22.23, ", "100.104.22.23.", "server 100.104.22.23", "Server: 100.104.22.23;"]) {
+    expect(readAddress(typed), typed).toBe("100.104.22.23");
+  }
+  expect(readAddress("FTC CAD invite for Ana Cruz: server 100.104.22.23, code KD7F-QX3M-PW9T.")).toBe("100.104.22.23");
+  expect(readAddress("http://100.104.22.23:8787/")).toBe("http://100.104.22.23:8787/");
+  expect(readAddress("[fd7a:115c:a1e0::1]:9000")).toBe("[fd7a:115c:a1e0::1]:9000");
+  expect(readAddress("jetson")).toBe("jetson"); // Rust refuses it, with its own sentence
 });
 
 test("the code is shown in groups and read one character at a time", () => {

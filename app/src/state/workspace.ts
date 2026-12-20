@@ -29,7 +29,20 @@ import {
   saveChoices,
   saveName,
 } from "../lib/settings";
-import { type Me, type Member, type NewCode, type Position, type Right, joinProblem, laptopNameFor, whyNot } from "../lib/team";
+import {
+  type Me,
+  type Member,
+  NOT_A_CODE,
+  type NewCode,
+  type Position,
+  type Right,
+  joinProblem,
+  laptopNameFor,
+  normalizeCode,
+  readAddress,
+  showCode,
+  whyNot,
+} from "../lib/team";
 import { type ToolDeps, handleToolCall } from "../lib/toolCalls";
 import { type Plan, type Usage, refusalText, shareUsedUp } from "../lib/usage";
 import { takePictures } from "../view/pictures";
@@ -121,6 +134,15 @@ const USAGE_OLD_S = 300;
 
 /** The server's words for a definite no about the code itself, rather than about the laptop or the server. */
 const CODE_PROBLEMS = ["wrong", "used", "ran_out", "cancelled", "too_many"];
+
+/**
+ * The code as the server writes it ("KD7F-QX3M-PW9T"), whatever was typed or pasted, so the server and
+ * Rust only ever get a clean one. `null` if it can't be a code: the app says so, and nothing is sent.
+ */
+function cleanCode(typed: string): string | null {
+  const normalized = normalizeCode(typed);
+  return normalized === null ? null : showCode(normalized);
+}
 
 const isEffort = (value: string | null): value is Effort => ["medium", "high", "max"].includes(value!);
 
@@ -248,7 +270,7 @@ export class Workspace {
   async leavesScreen(address: string): Promise<string | null> {
     let url: string;
     try {
-      url = await checkServer(address);
+      url = await checkServer(readAddress(address));
     } catch {
       return null;
     }
@@ -294,10 +316,12 @@ export class Workspace {
   }
 
   /** Whose code it is, without using it up. */
-  async checkCode(address: string, code: string): Promise<CodeCheck> {
+  async checkCode(address: string, typed: string): Promise<CodeCheck> {
+    const code = cleanCode(typed);
+    if (code === null) return { problem: NOT_A_CODE, field: "code" };
     let url: string;
     try {
-      url = await checkServer(address);
+      url = await checkServer(readAddress(address));
     } catch (error) {
       return { problem: typeof error === "string" ? error : APP_PROBLEM, field: "address" };
     }
@@ -322,10 +346,12 @@ export class Workspace {
    * laptop has on the same server, or else one made from the user's name: a name from another server
    * never goes to a new one.
    */
-  async #join(address: string, code: string, chosenName?: string): Promise<Joined | JoinProblem> {
+  async #join(address: string, typed: string, chosenName?: string): Promise<Joined | JoinProblem> {
+    const code = cleanCode(typed);
+    if (code === null) return { problem: NOT_A_CODE, field: "code" };
     let url: string;
     try {
-      url = await checkServer(address);
+      url = await checkServer(readAddress(address));
     } catch (error) {
       return { problem: typeof error === "string" ? error : APP_PROBLEM, field: "address" };
     }

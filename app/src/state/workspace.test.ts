@@ -3,7 +3,7 @@ import type { EngineError } from "../lib/engine";
 import type { JobState, ServerMessage } from "../lib/protocol";
 import type { Choices, Settings } from "../lib/settings";
 import { moment } from "../lib/usage";
-import { AI_OFF } from "../lib/team";
+import { AI_OFF, NOT_A_CODE } from "../lib/team";
 import {
   ARM,
   CLAW,
@@ -1429,14 +1429,39 @@ test("joining makes the key in Rust and the key is never in the state", async ()
   expect(await workspace.join(server.address, "kd7f qx3m pw9t")).not.toHaveProperty("problem");
   expect(joinLog()).toEqual(["POST /join", "begin_join", "POST /join", "finish_join"]);
   const [check, join] = server.joins;
-  expect(check).toEqual({ code: "kd7f qx3m pw9t", check: true });
-  expect(join).toEqual({ code: "kd7f qx3m pw9t", laptop_name: "Sam's laptop", key_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  // Always the code as the server writes it, so the server and Rust only ever read a clean one.
+  expect(check).toEqual({ code: "KD7F-QX3M-PW9T", check: true });
+  expect(join).toEqual({ code: "KD7F-QX3M-PW9T", laptop_name: "Sam's laptop", key_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
   expect(settings.key).toMatch(/^[0-9a-f]{64}$/);
   expect(settings.url).toBe(server.address);
   await seconds(0);
   expect(workspace.getState()).toMatchObject({ connection: "on", name: "Sam", me: { name: "Sam Lee", position: "builder", ai: false } });
   expect(JSON.stringify(workspace.getState())).not.toContain(settings.key);
   expect(laptop.pending).toBeNull();
+});
+
+test("a code and an address pasted with a comma or a word before them are sent clean", async () => {
+  settings = { ...settings, url: null, key: null, name: "Sam" };
+  server.codes[CODE] = { name: "Sam Lee", position: "builder" };
+  await started();
+  const address = `server ${server.address},`;
+  expect(await workspace.checkCode(address, "KD7F–QX3M–PW9T,")).toEqual({ name: "Sam Lee", position: "builder" });
+  expect(await workspace.leavesScreen(address)).toBeNull();
+  expect(await workspace.join(address, "KD7F–QX3M–PW9T,")).not.toHaveProperty("problem");
+  expect(server.joins.map(({ code }) => code)).toEqual(["KD7F-QX3M-PW9T", "KD7F-QX3M-PW9T"]);
+  expect(settings.url).toBe(server.address);
+});
+
+test("text that can't be a code is told by the app, and nothing is sent", async () => {
+  settings = { ...settings, url: null, key: null, name: "Sam" };
+  await started();
+  const before = server.requests.length;
+  for (const typed of ["KD7F-QX3M", "FTC CAD invite for Ana Cruz: server 100.104.22.23, works once"]) {
+    expect(await workspace.checkCode(server.address, typed)).toEqual({ problem: NOT_A_CODE, field: "code" });
+    expect(await workspace.join(server.address, typed)).toEqual({ problem: NOT_A_CODE, field: "code" });
+  }
+  expect(server.requests.length).toBe(before);
+  expect(joinLog()).toEqual([]);
 });
 
 test("a cut-off join is sent again with the same hash", async () => {

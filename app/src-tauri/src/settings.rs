@@ -519,14 +519,14 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The code as the server reads it (`people.normalize_code`): in capitals, without dashes, spaces,
-/// tabs and line breaks, O as 0, I and L as 1. So the same code typed another way gets the same key.
+/// The code as the server reads it (`people.normalize_code`, tested against the same
+/// `protocol/fixtures/words/team.json`): only ASCII letters and digits, in capitals, O as 0, I and L
+/// as 1. So the same code typed or pasted another way gets the same key.
 fn code_hash(code: &str) -> String {
     let code: String = code
         .chars()
-        .filter(|c| !matches!(c, '-' | ' ' | '\t' | '\r' | '\n'))
-        .flat_map(char::to_uppercase) // as Python's `upper`, so a dotless ı is I too
-        .map(|c| match c {
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| match c.to_ascii_uppercase() {
             'O' => '0',
             'I' | 'L' => '1',
             c => c,
@@ -1401,11 +1401,36 @@ mod tests {
             "7K3M-Q9TX-2IBL",
             "7k3m-q9tx-2ibl",
             "7K3M Q9TX 2LBI",
-            "7K3M-Q9TX-2ıBL",
+            "7K3M–Q9TX–2IBL,",
         ] {
             let again = computer.start().begin_join(URL, typed).unwrap();
             assert_eq!(again.key_hash, ones.key_hash, "{typed:?}");
         }
+    }
+
+    /// The rule is the server's and the app's: the three are tested against the same file.
+    #[test]
+    fn codes_are_read_as_in_the_shared_words() {
+        let words: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocol/fixtures/words/team.json"))
+                .unwrap();
+        let codes = words["codes"].as_array().unwrap();
+        assert!(codes.len() > 10);
+        let mut read = 0;
+        for case in codes {
+            let typed = case["typed"].as_str().unwrap();
+            if let Some(normalized) = case["normalized"].as_str() {
+                assert_eq!(
+                    code_hash(typed),
+                    hex(&Sha256::digest(normalized.as_bytes())),
+                    "{typed:?}"
+                );
+                read += 1;
+            }
+        }
+        assert!(read > 10);
+        // Letters outside ASCII are dropped, not read as their capitals.
+        assert_ne!(code_hash("7K3M-Q9TX-2ıBL"), code_hash("7K3M-Q9TX-21B1"));
     }
 
     /// A late answer for an older join never stores the newer join's key.

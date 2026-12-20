@@ -1,16 +1,30 @@
 {
-  "about": "The words of the team at FTC CAD: what the change list says and how a code is typed. The server (people.py) tests against all of it; the app tests its copy of the code rules against `codes`. `detail` holds what a case needs besides `by` and `person`: `position` is a position as stored (none, builder, lead, mentor), written on screen with its screen word.",
+  "about": "The words of the team at FTC CAD: what the change list says and how a code is typed. The server (people.py) tests against all of it; the app (team.ts) and the laptop (Rust's code_hash in settings.rs) test their copies of the code rules against `codes`. The rule: keep only the ASCII letters and digits, in capitals, read O as 0 and I and L as 1, then it is a code if exactly 12 characters of Crockford's alphabet are left. `detail` holds what a case needs besides `by` and `person`: `position` is a position as stored (none, builder, lead, mentor), written on screen with its screen word.",
   "codes": [
     { "typed": "kd7f-qx3m-pw9t", "normalized": "KD7FQX3MPW9T" },
     { "typed": "KD7F QX3M PW9T", "normalized": "KD7FQX3MPW9T" },
     { "typed": "kd7fqx3mpw9t", "normalized": "KD7FQX3MPW9T" },
     { "typed": " KD7F-QX3M-PW9T ", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "kd7f\tqx3m\r\npw9t", "normalized": "KD7FQX3MPW9T" },
     { "typed": "oil0-qx3m-pw9t", "normalized": "0110QX3MPW9T" },
+    { "typed": "2ibl-2LBI-oOoO", "normalized": "21B121B10000" },
+    { "typed": "KD7F-QX3M-PW9T,", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "KD7F-QX3M-PW9T.", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "KD7F\u2013QX3M\u2013PW9T", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "KD7F\u00a0QX3M\u00a0PW9T", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "kd7f_qx3m_pw9t", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "KD7F.QX3M.PW9T", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "KD7F/QX3M/PW9T", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "\"KD7F-QX3M-PW9T\"", "normalized": "KD7FQX3MPW9T" },
     { "typed": "", "normalized": null },
     { "typed": "KD7F-QX3M-PW9", "normalized": null },
     { "typed": "KD7F-QX3M-PW9TX", "normalized": null },
     { "typed": "KD7F-QX3M-PW9U", "normalized": null },
-    { "typed": "KD7F/QX3M/PW9T", "normalized": null }
+    { "typed": "KD7F-QX3M-PW9\u017f", "normalized": null },
+    { "typed": "KD7F-QX3M-PW9\u0131", "normalized": null },
+    { "typed": "\uff2b\uff24\uff17\uff26-QX3M-PW9T", "normalized": null },
+    { "typed": "KD7F-QX3M-PW9T\u200d", "normalized": "KD7FQX3MPW9T" },
+    { "typed": "FTC CAD invite for Ana Cruz: server 100.104.22.23, code KD7F-QX3M-PW9T, works once until Saturday 10:42.", "normalized": null }
   ],
   "changes": [
     { "kind": "update", "by": "", "person": "Vlad", "detail": {}, "text": "The update made Vlad the owner, a Mentor, with the AI on, with every laptop from before" },
