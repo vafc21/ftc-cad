@@ -380,6 +380,40 @@ const welcome = page.getByRole("dialog", { name: "Welcome to FTC CAD" });
 const joinDialog = page.getByRole("dialog", { name: "Join your team" });
 const CODE = "KD7FQX3MPW9T";
 
+test("at 911 x 480, after joining, the project keeps its name and the joined line gives way", async () => {
+  await page.viewport(911, 480);
+  settings = { ...settings, url: null, key: null, name: null };
+  server.codes[CODE] = { name: "Maximiliana Fernández-Oyelaran", position: "lead" };
+  await render(<App />);
+  await userEvent.keyboard("Maximiliana{Enter}");
+  await page.getByRole("textbox", { name: "Server address" }).fill(server.address);
+  await page.getByRole("textbox", { name: "Code" }).fill(CODE);
+  await page.getByRole("button", { name: "Check the code" }).click();
+  await page.getByRole("button", { name: "Join", exact: true }).click();
+  const said = "You joined as Maximiliana Fernández-Oyelaran, Mechanical lead, on Maximiliana's laptop.";
+  const joined = page.getByRole("banner").getByText(said);
+  await expect.element(joined).toBeVisible();
+  await userEvent.keyboard("{Escape}"); // the project list
+  await expect.element(projectButton).toHaveTextContent("Claw version 1");
+
+  // The whole name shows; the joined line is cut with "…", and read out in full.
+  const name = projectButton.element().querySelector(".name")!;
+  expect(name.clientWidth).toBeGreaterThan(20);
+  expect(name.scrollWidth).toBeLessThanOrEqual(name.clientWidth);
+  const line = joined.element() as HTMLElement;
+  expect(getComputedStyle(line).textOverflow).toBe("ellipsis");
+  expect(line.scrollWidth).toBeGreaterThan(line.clientWidth);
+  const bar = page.getByRole("banner").element().getBoundingClientRect();
+  for (const button of ["Team", "Settings"]) {
+    const { left, right } = page.getByRole("button", { name: button, exact: true }).element().getBoundingClientRect();
+    expect(left, button).toBeGreaterThanOrEqual(bar.left);
+    expect(right, button).toBeLessThanOrEqual(bar.right);
+  }
+  expect(line.getBoundingClientRect().left).toBeGreaterThanOrEqual(projectButton.element().getBoundingClientRect().right);
+  expect(line.getBoundingClientRect().right).toBeLessThanOrEqual(page.getByText("Server: on").element().getBoundingClientRect().left);
+  expect(document.documentElement.scrollWidth).toBe(911);
+});
+
 test("at the first start the name comes first, then joining with a code, and the key is nowhere afterwards", async () => {
   settings = { ...settings, url: null, key: null, name: null };
   server.codes[CODE] = { name: "Sam Lee", position: "builder" };
@@ -672,7 +706,7 @@ test("once after opening, the app checks for a newer version, and shows it in th
   expect(updateLine.query()).toBeNull();
   await expect.element(updateLine, AFTER_CHECK).toHaveTextContent("FTC CAD 0.1.1 is available · Download");
   expect(checkUpdates).toHaveBeenCalledOnce();
-  const line = page.getByRole("banner").getByRole("status");
+  const line = page.getByRole("banner").getByRole("status").filter({ hasText: /is available/ });
   await expect.element(line).toHaveTextContent("FTC CAD 0.1.1 is available · Download");
   expect(page.getByRole("dialog").query()).toBeNull(); // not a pop-up
 

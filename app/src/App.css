@@ -190,9 +190,22 @@ button[aria-disabled="true"],
   border-bottom: 1px solid var(--rule);
 }
 
+/*
+ * The project's button keeps its name. The status line takes the room left; at 911 px the joined
+ * line gives way first, cut with "…", and the update line with its Download stays whole.
+ */
 .top h1 {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  margin-left: -9px; /* the name lines up with the text below; here, so the name's width counts in full */
+}
+
+.top p.joined {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .project {
@@ -200,7 +213,6 @@ button[aria-disabled="true"],
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  margin-left: -9px; /* the name lines up with the text below */
   padding: 0 8px;
   border-color: transparent;
   font-weight: inherit;

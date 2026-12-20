@@ -92,10 +92,12 @@ export function App() {
           onCreated={focusMessage}
           whyNotCreate={whyNotHere(state, "make_project")}
         />
-        {/* Always there, so that screen readers read out the line when it comes. */}
-        <p className="quiet" role="status">
+        {/* Always there, so that screen readers read out the line when it comes. It gives way first, cut
+            with "…": the project's name and Download stay. */}
+        <p className="quiet joined" role="status">
           {state.hasKey && joined}
-          {state.hasKey && joined && newer && " "}
+        </p>
+        <p className="quiet" role="status">
           {newer && <UpdateLine version={newer} onDownload={download} />}
         </p>
         <p className="quiet">Server: {SERVER[state.connection]}</p>
