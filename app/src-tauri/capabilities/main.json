@@ -5,6 +5,7 @@
   "windows": ["main"],
   "permissions": [
     "core:window:allow-set-title",
+    "dialog:allow-open",
     "dialog:allow-save",
     "http:allow-fetch-send",
     "http:allow-fetch-read-body",

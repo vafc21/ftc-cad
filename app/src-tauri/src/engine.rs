@@ -225,12 +225,20 @@ pub struct EngineError {
 }
 
 impl EngineError {
-    fn new(kind: &str, message: &str) -> EngineError {
+    pub(crate) fn new(kind: &str, message: &str) -> EngineError {
         EngineError {
             kind: kind.into(),
             message: message.into(),
             line: None,
         }
+    }
+
+    /// The laptop's disk is full.
+    pub(crate) fn no_space() -> EngineError {
+        EngineError::new(
+            "space",
+            "There isn't enough space on this laptop for this file.",
+        )
     }
 
     /// For mistakes in the app itself.
@@ -326,10 +334,7 @@ impl Failure {
     /// The app couldn't copy, move or write a file of its own.
     fn files(error: io::Error, path: &Path) -> Failure {
         let shown = match error.kind() {
-            io::ErrorKind::StorageFull => EngineError::new(
-                "space",
-                "There isn't enough space on this laptop for this file.",
-            ),
+            io::ErrorKind::StorageFull => EngineError::no_space(),
             _ => EngineError::internal(),
         };
         Failure {
@@ -767,7 +772,7 @@ fn prepare_job_dir(job_dir: &Path) -> io::Result<bool> {
 }
 
 /// Removes a file, a folder with all it has, or a link but not the place it leads to.
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     let kind = fs::symlink_metadata(path)?.file_type();
     if kind.is_dir() {
         fs::remove_dir_all(path)
@@ -857,7 +862,7 @@ fn check_step_file(file: &Path, most: u64) -> Result<(), Failure> {
 }
 
 /// What every STEP file begins with.
-const STEP_START: &[u8] = b"ISO-10303-21;";
+pub(crate) const STEP_START: &[u8] = b"ISO-10303-21;";
 
 /// Whether the file begins with "glTF", version 2 and its own length.
 pub(crate) fn is_glb(bytes: &[u8]) -> bool {
@@ -927,7 +932,8 @@ fn not_a_step_name() -> EngineError {
     EngineError::new("export", "Choose a file name that ends in .step or .stp.")
 }
 
-fn is_step_path(path: &Path) -> bool {
+/// An absolute path that ends in .step or .stp, in any case.
+pub(crate) fn is_step_path(path: &Path) -> bool {
     let is_step = |ending: &std::ffi::OsStr| {
         ending.eq_ignore_ascii_case("step") || ending.eq_ignore_ascii_case("stp")
     };

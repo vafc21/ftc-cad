@@ -1,4 +1,6 @@
 pub mod engine;
+pub mod files;
+pub mod robot;
 pub mod sandbox;
 pub mod settings;
 pub mod updates;
@@ -11,6 +13,7 @@ use tauri::ipc::Response;
 use tauri::{App, Manager, State};
 
 use engine::{Engine, EngineError, EngineFiles, Sizes};
+use files::FileStore;
 use sandbox::Limits;
 use settings::{KeyStore, Settings};
 
@@ -49,7 +52,14 @@ async fn in_background<T: Send + 'static>(
     work: impl FnOnce(&Engine) -> Result<T, EngineError> + Send + 'static,
 ) -> Result<T, EngineError> {
     let engine = engine.inner().clone();
-    spawn_blocking(move || work(&engine))
+    background(move || work(&engine)).await
+}
+
+/// `in_background` for work that takes what it needs itself.
+pub(crate) async fn background<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, EngineError> + Send + 'static,
+) -> Result<T, EngineError> {
+    spawn_blocking(work)
         .await
         .unwrap_or_else(|_| Err(EngineError::internal()))
 }
@@ -86,6 +96,8 @@ pub fn run() {
         .setup(|app| {
             let engine = Engine::new(engine_files(app)?, Limits::default(), Limits::CONVERT);
             app.manage(Arc::new(engine));
+            let store = FileStore::new(&app.path().app_local_data_dir()?);
+            app.manage(Arc::new(store));
             let file = app.path().app_config_dir()?.join("settings.json");
             let mut settings = Settings::new(file, KeyStore::new("FTC CAD"));
             // Where the app is worked on, the key is kept in memory only, and it may join even so.
@@ -96,6 +108,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             run_design,
             export_step,
+            robot::import_robot_file,
+            robot::robot_file_state,
+            robot::convert_robot_file,
+            robot::robot_file_model,
+            robot::placed_model,
+            robot::export_robot,
+            robot::cancel_engine,
+            robot::forget_robot_file,
             settings::load_settings,
             settings::check_server,
             settings::is_way_safe,
