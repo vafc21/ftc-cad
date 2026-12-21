@@ -25,7 +25,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from . import people
+from . import people, robots
 from .adapters import Adapter
 from .config import ConfigError, Settings, is_allowed_address
 from .files import DAMAGED, MAX_FILE_BYTES, FileRefused, FileStore
@@ -58,6 +58,9 @@ REMOVED = REMOVED_LAPTOP   # "This laptop was removed from the team. Ask a mento
 TOO_MUCH = "That is too much data for one request."
 NOT_VALID = "The request is not valid."
 AI_ON = "Only Vlad can switch the AI on, on the Jetson."   # the store's sentence: the app never switches it on
+NOT_THIS_JOB = "That job is not from this project and laptop."
+FILE_NOT_SENT = "The robot's STEP file isn't on the server yet. Press Keep again to send it."
+NO_SUBSYSTEM = "A placed subsystem version isn't on the server."
 
 PLAIN = {404: "There is nothing at this address.", 405: "This address can't do that."}
 
@@ -339,16 +342,41 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
     async def project(project_id: str, version: Annotated[int | None, Query(ge=1, lt=2**63)] = None):
         return project_with(project_id, version)
 
+    def is_robot(project_id: str) -> bool:
+        """False for a project that isn't there too: its Keep goes on to the store's 404, as before."""
+        try:
+            return store.project_kind(project_id) == "robot"
+        except NotFound:
+            return False
+
+    def check_robot_keep(body: NewVersion) -> None:
+        """A robot's version is a checked list, never an assistant's change, and all it places is on the server:
+        its STEP files, and kept versions of subsystem projects."""
+        if body.job_id is not None:
+            raise HTTPException(400, NOT_THIS_JOB)
+        try:
+            doc = robots.check_robot(body.source)
+        except robots.BadRobot as bad:
+            raise HTTPException(400, str(bad)) from None
+        if not all(files.has(sha256) for sha256 in robots.files_of(doc)):   # check_robot checked every hash
+            raise HTTPException(400, FILE_NOT_SENT)
+        latest = {p["id"]: p["latest"] for p in store.list_projects() if p["kind"] == "subsystem"}
+        if not all(1 <= version <= latest.get(project, 0) for project, version in robots.subsystems_of(doc)):
+            raise HTTPException(400, NO_SUBSYSTEM)   # versions are never deleted: 1 to the latest are all there
+
     @app.post("/projects/{project_id}/versions")
     async def keep_version(project_id: str, body: NewVersion, request: Request):
-        need("keep", request)
+        robot = is_robot(project_id)
+        need("change_robot" if robot else "keep", request)
         laptop_id = request.state.laptop_id
         if len(body.source) > MAX_SOURCE:
             raise HTTPException(400, f"The design is too long. Use at most {MAX_SOURCE:,} characters.")
-        if body.job_id is not None:
+        if robot:
+            check_robot_keep(body)
+        elif body.job_id is not None:
             job = store.get_job(body.job_id)
             if job is None or (job["project_id"], job["laptop_id"]) != (project_id, laptop_id):
-                raise HTTPException(400, "That job is not from this project and laptop.")
+                raise HTTPException(400, NOT_THIS_JOB)
         offered = body.job_id is not None and jobs.has_ended(body.job_id)   # a running job has offered nothing
         try:
             n = store.keep_version(project_id, body.base_version, body.source, laptop_id, body.job_id,
@@ -363,8 +391,9 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
 
     @app.put("/files/{sha256}")
     async def put_file(sha256: str, request: Request):
-        """Streamed to the disk, checked against the hash; refusals come before any of the body is read."""
-        need("keep", request)
+        """Streamed to the disk, checked against the hash; refusals come before any of the body is read. Only a
+        robot's Keep sends files, so only those who may change a robot."""
+        need("change_robot", request)
         length = request.headers.get("content-length", "")
         try:
             size = await files.receive(sha256, int(length) if length.isascii() and length.isdigit() else None,

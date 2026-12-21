@@ -49,13 +49,23 @@ def test_each_position_may_do_what_the_table_of_4_2_says():
     expected = {
         "none": set(),
         "builder": {"keep", "make_project", "use_ai"},
-        "lead": {"keep", "make_project", "use_ai", "make_robot"},
-        "mentor": {"keep", "make_project", "use_ai", "make_robot", "run_team"},
+        "lead": {"keep", "make_project", "use_ai", "make_robot", "change_robot"},
+        "mentor": {"keep", "make_project", "use_ai", "make_robot", "change_robot", "run_team"},
     }
     assert tuple(expected) == POSITIONS
     for position in POSITIONS:
         for right in LEAST:
             assert may(position, right) == (right in expected[position]), (position, right)
+
+
+def test_change_robot_is_for_leads_and_mentors():
+    assert not may("none", "change_robot")
+    assert not may("builder", "change_robot")
+    assert may("lead", "change_robot") and may("mentor", "change_robot")
+    assert refusal("builder", "change_robot") == (
+        "Mechanical leads and mentors can change the robot. Your position: Builder.")
+    assert refusal("none", "change_robot") == (
+        "Mechanical leads and mentors can change the robot. Your position: No position yet.")
 
 
 def test_a_refusal_names_the_right_and_the_position():

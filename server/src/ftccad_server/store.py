@@ -22,6 +22,7 @@ from typing import Literal
 
 from . import people
 from .protocol import clean_text
+from .robots import EMPTY_ROBOT
 
 BUSY_TIMEOUT_S = 30
 BACKUPS_KEPT = 14
@@ -969,7 +970,10 @@ class Store:
         if kind not in ("subsystem", "robot"):
             raise ValueError("The kind must be 'subsystem' or 'robot'.")
         project_id = str(uuid.uuid4())
-        source = files("ftccad_server").joinpath("start_design.py.txt").read_text("utf-8")
+        if kind == "robot":
+            source = EMPTY_ROBOT
+        else:
+            source = files("ftccad_server").joinpath("start_design.py.txt").read_text("utf-8")
         with self._tx() as db:
             db.execute(
                 "INSERT INTO projects (id, name, kind, created_at) VALUES (?,?,?,?)",
@@ -980,6 +984,14 @@ class Store:
                 (project_id, source, _now()),
             )
         return project_id
+
+    def project_kind(self, project_id: str) -> str:
+        """'subsystem' or 'robot'. Raises NotFound."""
+        with self._tx(write=False) as db:
+            row = db.execute("SELECT kind FROM projects WHERE id=?", (project_id,)).fetchone()
+        if row is None:
+            raise NotFound("No such project.")
+        return row[0]
 
     def list_projects(self) -> list[dict]:
         with self._tx(write=False) as db:

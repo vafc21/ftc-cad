@@ -13,14 +13,16 @@ CLI_WORDS = {"none": "none", "builder": "builder", "lead": "mechanical lead", "m
 _TYPED = {"none": "none", "builder": "builder", "lead": "lead", "mechanical-lead": "lead",
           "mechanical lead": "lead", "mentor": "mentor"}
 
-Right = Literal["keep", "make_project", "make_robot", "use_ai", "run_team"]
+Right = Literal["keep", "make_project", "make_robot", "change_robot", "use_ai", "run_team"]
 LEAST: dict[Right, str] = {"keep": "builder", "make_project": "builder", "use_ai": "builder",
-                           "make_robot": "lead", "run_team": "mentor"}
+                           "make_robot": "lead", "change_robot": "lead", "run_team": "mentor"}
 _REFUSALS = {
     "keep": "Builders and up can keep versions on the Jetson.",
     "make_project": "Builders and up can make projects.",
     "use_ai": "Builders and up can use the AI.",
     "make_robot": "Mechanical leads and mentors can make a robot project.",
+    # Keep into a robot, and send the STEP files it places: until approval requests are built (import design 5).
+    "change_robot": "Mechanical leads and mentors can change the robot.",
     "run_team": "Only mentors can change the team.",
 }
 AI_OFF = "The AI is off for you. A mentor can tell you why."
