@@ -1,5 +1,6 @@
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { commands, page, userEvent } from "vitest/browser";
 import { render as renderAlone } from "vitest-browser-react";
 import "../App.css";
@@ -457,4 +458,167 @@ test.for(["light", "dark"] as const)("fits 911 x 480 in %s, and works by keyboar
   await userEvent.keyboard("{Tab}{Tab}{Escape}");
   await expect.element(last).toHaveFocus();
   expect([root.scrollWidth, root.scrollHeight]).toEqual([911, 480]);
+});
+
+// Export STEP
+
+const exportRobot = vi.fn();
+const save = vi.fn();
+const SAVED = "/Users/sam/Robot.step";
+
+/** Rust's export and the save dialog, for this test only. */
+function mockRust() {
+  exportRobot.mockReset().mockResolvedValue(null);
+  save.mockReset().mockResolvedValue(SAVED);
+  mockIPC((command, args) => {
+    const rust = { export_robot: exportRobot, "plugin:dialog|save": save }[command];
+    if (!rust) throw new Error(`no ${command} here`);
+    return rust(args);
+  });
+  onTestFinished(() => clearMocks());
+}
+
+const exportDialog = page.getByRole("dialog", { name: "Export STEP" });
+
+async function exportAs(choice: "Only my new parts" | "The whole robot with my new parts") {
+  await button("Export STEP").click();
+  await page.getByRole("radio", { name: choice }).click();
+  await button("Export").click();
+}
+
+test("export sends current names", async () => {
+  mockRust();
+  const renamed = projects.map((project) => (project.id === INTAKE ? { ...project, name: "Intake 2" } : project));
+  await render(fakeEditor(), { projects: renamed });
+  await exportAs("The whole robot with my new parts");
+  await vi.waitFor(() => expect(exportRobot).toHaveBeenCalledOnce());
+  expect(save).toHaveBeenCalledExactlyOnceWith({
+    options: { title: "Export STEP", defaultPath: "Robot.step", filters: [{ name: "STEP file", extensions: ["step", "stp"] }] },
+  });
+  expect(exportRobot).toHaveBeenCalledWith({
+    projectId: ROBOT_PROJECT,
+    name: "Robot",
+    items: [
+      { kind: "file", sha256: robot.file, name: "Robot 12-20-26", at: [0, 0, 0], turn: [0, 0, 0] },
+      { kind: "subsystem", projectId: INTAKE, version: 7, name: "Intake 2", at: [100, 0, 0], turn: [0, 0, 90] },
+    ],
+    whole: true,
+    destPath: SAVED,
+    onStage: expect.anything(),
+  });
+});
+
+test("only my new parts sends subsystems only with whole false", async () => {
+  mockRust();
+  await render(fakeEditor());
+  await button("Export STEP").click();
+  await expect.element(page.getByRole("radio", { name: "Only my new parts" })).toBeChecked();
+  await button("Export").click();
+  await vi.waitFor(() => expect(exportRobot).toHaveBeenCalledOnce());
+  expect(exportRobot.mock.calls[0][0]).toMatchObject({
+    items: [{ kind: "subsystem", projectId: INTAKE, version: 7, name: "Intake", at: [100, 0, 0], turn: [0, 0, 90] }],
+    whole: false,
+  });
+  await expect.element(page.getByText(`Saved to ${SAVED}`)).toBeVisible();
+});
+
+test("whole robot shows each stage, and Saved to after it", async () => {
+  mockRust();
+  let tell!: (stage: string) => void;
+  let finish!: () => void;
+  exportRobot.mockImplementation(({ onStage }) => {
+    tell = (stage) => onStage.onmessage(stage);
+    return new Promise<null>((resolve) => (finish = () => resolve(null)));
+  });
+  await render(fakeEditor());
+  await exportAs("The whole robot with my new parts");
+  await expect.element(exportDialog).not.toBeInTheDocument();
+  await expect.element(button("Export STEP")).toHaveFocus();
+  const status = page.getByRole("status").filter({ hasText: "Saving the STEP file" });
+  await expect.element(status).toBeVisible(); // before the engine tells a stage
+  await expect.element(button("Export STEP")).toHaveAttribute("aria-disabled", "true");
+  await expect.element(button("Export STEP")).toHaveAccessibleDescription("Saving the STEP file");
+  for (const [stage, words] of [
+    ["open", "Opening the robot's fast copy"],
+    ["place", "Adding your new parts"],
+    ["write", "Saving the STEP file"],
+  ]) {
+    tell(stage);
+    await expect.element(page.getByRole("status").filter({ hasText: words })).toBeVisible();
+  }
+  press("Export STEP"); // one export at a time
+  expect(exportDialog.query()).toBeNull();
+  expect(document.querySelector(".progress")).not.toBeNull();
+
+  finish();
+  await expect.element(page.getByRole("status").filter({ hasText: `Saved to ${SAVED}` })).toBeVisible();
+  expect(page.getByText("Adding your new parts").query()).toBeNull();
+  await expect.element(button("Export STEP")).not.toHaveAttribute("aria-disabled");
+  await button("Close").click();
+  expect(page.getByText(/Saved to/).query()).toBeNull();
+});
+
+test("an export of an unkept change says so, a failed one says why, and a closed save dialog does nothing", async () => {
+  mockRust();
+  const editor = fakeEditor({ doc: { robot: 1, items: [intake] } });
+  await render(editor);
+  await exportAs("Only my new parts");
+  await expect.element(page.getByText(`Saved to ${SAVED} (with the change that isn't kept yet)`)).toBeVisible();
+  await button("Close").click();
+
+  const stopped = "The export took longer than 15 minutes and was stopped.";
+  exportRobot.mockRejectedValueOnce({ kind: "timeout", message: stopped, line: null });
+  await exportAs("Only my new parts");
+  await expect.element(page.getByRole("alert").filter({ hasText: stopped })).toBeVisible();
+  await button("Close").click();
+
+  exportRobot.mockClear();
+  save.mockResolvedValueOnce(null);
+  await exportAs("Only my new parts");
+  await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(3));
+  await expect.element(button("Export STEP")).not.toHaveAttribute("aria-disabled");
+  expect(exportRobot).not.toHaveBeenCalled();
+  expect(page.getByText(/Saved to/).query()).toBeNull();
+});
+
+test("without a placed subsystem the whole robot is chosen", async () => {
+  mockRust();
+  await render(fakeEditor({ doc: { robot: 1, items: [robot] }, kept: { robot: 1, items: [robot] } }));
+  await button("Export STEP").click();
+  await expect.element(page.getByRole("radio", { name: "The whole robot with my new parts" })).toBeChecked();
+  await expect.element(page.getByRole("radio", { name: "Only my new parts" })).toHaveAttribute("aria-disabled", "true");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(exportDialog).not.toBeInTheDocument();
+  await expect.element(button("Export STEP")).toHaveFocus();
+  expect(save).not.toHaveBeenCalled();
+});
+
+test("Export STEP waits until every item is shown", async () => {
+  mockRust();
+  const waiting = "Wait until every part of the robot is shown, then export again.";
+  const editor = fakeEditor({ views: { ...shown, [intake.id]: { step: "making", name: "Intake" } } });
+  await render(editor);
+  await expect.element(button("Export STEP")).toHaveAttribute("aria-disabled", "true");
+  await expect.element(button("Export STEP")).toHaveAccessibleDescription(waiting);
+  press("Export STEP");
+  expect(exportDialog.query()).toBeNull();
+  editor.set({ views: { ...shown, [intake.id]: { step: "failed", error: { kind: "server", message: "No.", line: null } } } });
+  await expect.element(button("Export STEP")).toHaveAccessibleDescription(waiting);
+  editor.set({ views: shown });
+  await expect.element(button("Export STEP")).not.toHaveAttribute("aria-disabled");
+
+  // An empty robot has nothing to export.
+  editor.set({ doc: { robot: 1, items: [] }, kept: { robot: 1, items: [] }, views: {} });
+  await expect.element(button("Export STEP")).toHaveAccessibleDescription("There is nothing to export.");
+  press("Export STEP");
+  expect(exportDialog.query()).toBeNull();
+});
+
+test("a Builder can export", async () => {
+  mockRust();
+  await render(fakeEditor(), { whyNotChange: WHY });
+  await expect.element(button("Export STEP")).not.toHaveAttribute("aria-disabled");
+  await exportAs("The whole robot with my new parts");
+  await vi.waitFor(() => expect(exportRobot).toHaveBeenCalledOnce());
+  await expect.element(page.getByText(`Saved to ${SAVED}`)).toBeVisible();
 });

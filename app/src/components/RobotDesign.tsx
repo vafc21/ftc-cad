@@ -1,11 +1,16 @@
-import { memo, useMemo, useState, useSyncExternalStore } from "react";
-import { count, sides } from "../lib/format";
-import { UNREADABLE } from "../lib/robot";
+import { save } from "@tauri-apps/plugin-dialog";
+import { memo, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { toEngineError } from "../lib/engine";
+import { count, fileName, sides } from "../lib/format";
+import { type RobotItem, UNREADABLE, itemName } from "../lib/robot";
+import { type ExportItem, STAGE_WORDS, type Stage, exportRobot } from "../lib/robotFiles";
 import type { ProjectInfo } from "../lib/serverClient";
 import type { RobotEditor, RobotState } from "../state/robot";
 import { ModelView } from "../view/ModelView";
 import type { Shown, ViewItem } from "../view/Viewer";
 import { AddSubsystem } from "./AddSubsystem";
+import type { ExportState } from "./Design";
+import { ExportDialog } from "./ExportDialog";
 import { FailedIcon } from "./FailedIcon";
 import { Icon } from "./Icons";
 import { AT_FIRST_FIELD, AtPanel, CloseButton, RobotItems, WHY_ID, greyed, itemButtonId, percent } from "./RobotItems";
@@ -29,12 +34,25 @@ interface Props {
 
 const KEEPING_ID = "robot-keeping";
 const UNREADABLE_ID = "robot-unreadable";
+const EXPORTING_ID = "robot-exporting";
+const WHY_NOT_EXPORT_ID = "robot-why-not-export";
 
 /** The editor tells its own failures; anything else is a fault of the app. */
 const report = (error: unknown) => console.error(error);
 
+/** What Rust exports: only the subsystems, unless `whole`; by their projects' current names. */
+const exportItems = (items: RobotItem[], projects: ProjectInfo[], whole: boolean) =>
+  items.flatMap((item): ExportItem[] => {
+    const { at, turn } = item;
+    if (item.kind === "subsystem") {
+      return [{ kind: "subsystem", projectId: item.project, version: item.version, name: itemName(item, projects), at, turn }];
+    }
+    return whole ? [{ kind: "file", sha256: item.file, name: item.name, at, turn }] : [];
+  });
+
 /** Every item of a robot project at its place in one 3D view, the list of items, and their place in numbers. */
 export const RobotDesign = memo(function RobotDesign({
+  id,
   name,
   editor,
   projects,
@@ -48,6 +66,9 @@ export const RobotDesign = memo(function RobotDesign({
   const [shown, setShown] = useState<Shown | null>(null);
   /** The notice that was closed; a new one shows again. */
   const [closed, setClosed] = useState<RobotState["notice"]>(null);
+  const exportButton = useRef<HTMLButtonElement>(null);
+  const [isAskingExport, setIsAskingExport] = useState(false);
+  const [exported, setExported] = useState<(ExportState & { stage?: Stage }) | null>(null);
 
   /** The same array while nothing in it changes, so the view only moves what moved. */
   const items = useMemo(
@@ -72,7 +93,18 @@ export const RobotDesign = memo(function RobotDesign({
   const whyNotKeep = !mayChange ? WHY_ID : !canKeep ? UNREADABLE_ID : isKeeping ? KEEPING_ID : null;
   // A big model is read by the 3D view after its item is ready, which takes seconds.
   const isPlacing = items.some(({ key }) => !shown || !(key in shown.boxes || key in shown.refused));
-  const isWorking = isKeeping || isPlacing || Object.values(views).some(({ step }) => step !== "shown" && step !== "failed");
+  const isExporting = exported?.step === "saving";
+  const exportingWords = isExporting ? STAGE_WORDS[exported.stage ?? "write"] : null;
+  // Rust exports what showing each item made: its converted file, or its placed subsystem.
+  const whyNotExport =
+    doc.items.length === 0
+      ? "There is nothing to export."
+      : doc.items.some((item) => views[item.id]?.step !== "shown")
+        ? "Wait until every part of the robot is shown, then export again."
+        : null;
+  const cannotExport = isExporting || whyNotExport !== null;
+  const isWorking =
+    isKeeping || isExporting || isPlacing || Object.values(views).some(({ step }) => step !== "shown" && step !== "failed");
   /** Said in the toolbar, as it greys out Keep, for as long as it does: the notice can be closed. */
   const tellsUnreadable = !canKeep && mayChange;
   const pickedItem = doc.items.find(({ id }) => id === picked);
@@ -94,6 +126,33 @@ export const RobotDesign = memo(function RobotDesign({
     });
   }
 
+  function closeExport() {
+    setIsAskingExport(false);
+    exportButton.current?.focus();
+  }
+
+  /** The robot as it is on screen, with the change that isn't kept yet, and the subsystems' current names. */
+  async function exportAs(whole: boolean) {
+    closeExport();
+    setExported({ step: "saving" });
+    try {
+      const path = await save({
+        title: "Export STEP",
+        defaultPath: `${fileName(name)}.step`,
+        filters: [{ name: "STEP file", extensions: ["step", "stp"] }],
+      });
+      if (path === null) return setExported(null);
+      const isUnsaved = editor.isChanged();
+      const items = exportItems(editor.getState().doc.items, projects, whole);
+      await exportRobot(id, name, items, whole, path, (stage) =>
+        setExported((now) => (now?.step === "saving" ? { step: "saving", stage } : now)),
+      );
+      setExported({ step: "saved", path, isUnsaved });
+    } catch (error) {
+      setExported({ step: "failed", error: toEngineError(error) });
+    }
+  }
+
   /** The focus goes back to the item in the list. */
   function closeAt(id: string) {
     document.getElementById(itemButtonId(id))?.focus();
@@ -103,10 +162,29 @@ export const RobotDesign = memo(function RobotDesign({
   return (
     <>
       <div className="export">
-        <button type="button" className={isChanged ? undefined : "primary"}>
+        <button
+          type="button"
+          ref={exportButton}
+          className={isChanged ? undefined : "primary"}
+          {...greyed(cannotExport, isExporting ? EXPORTING_ID : WHY_NOT_EXPORT_ID)}
+          title={(!isExporting && whyNotExport) || undefined} // the reason, for the mouse too
+          onClick={() => !cannotExport && setIsAskingExport(true)}
+        >
           <Icon name="export" />Export STEP
         </button>
+        {whyNotExport && !isExporting && (
+          <p className="for-readers" id={WHY_NOT_EXPORT_ID}>
+            {whyNotExport}
+          </p>
+        )}
       </div>
+      {isAskingExport && (
+        <ExportDialog
+          hasSubsystems={doc.items.some(({ kind }) => kind === "subsystem")}
+          onExport={(whole) => void exportAs(whole)}
+          onClose={closeExport}
+        />
+      )}
 
       <main className="middle robot">
         {isWorking && <div className="progress" />}
@@ -180,6 +258,23 @@ export const RobotDesign = memo(function RobotDesign({
             <CloseButton onClick={() => setClosed(shownNotice)} />
           </div>
         )}
+        {exported?.step === "failed" && (
+          <div className="message" role="alert">
+            <FailedIcon />
+            <p>{exported.error.message}</p>
+            <CloseButton onClick={() => setExported(null)} />
+          </div>
+        )}
+        {exported?.step === "saved" && (
+          <div className="message" role="status">
+            <Icon name="check" />
+            <p>
+              Saved to {exported.path}
+              {exported.isUnsaved && " (with the change that isn't kept yet)"}
+            </p>
+            <CloseButton onClick={() => setExported(null)} />
+          </div>
+        )}
       </main>
 
       <footer className="bottom">
@@ -192,6 +287,11 @@ export const RobotDesign = memo(function RobotDesign({
         {keepingWords && (
           <p className="state" role="status" id={KEEPING_ID}>
             {keepingWords}
+          </p>
+        )}
+        {exportingWords && (
+          <p className="state" role="status" id={EXPORTING_ID}>
+            {exportingWords}
           </p>
         )}
       </footer>

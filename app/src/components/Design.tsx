@@ -1,7 +1,7 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { type EngineError, type Report, exportStep, runDesign, toEngineError } from "../lib/engine";
-import { count, sides } from "../lib/format";
+import { count, fileName, sides } from "../lib/format";
 import { ModelView } from "../view/ModelView";
 import { FailedIcon } from "./FailedIcon";
 import { Icon, Mark } from "./Icons";
@@ -248,13 +248,6 @@ function DesignProblem({ problem, isUnsaved, still, onTryAgain, onAskFix }: Prob
       )}
     </div>
   );
-}
-
-/** Without what Windows does not allow in the name of a file. */
-function fileName(name: string): string {
-  const allowed = name.replace(/[\\/:*?"<>|\p{Cc}]+/gu, " ").trim();
-  const short = [...allowed].slice(0, 100).join("").replace(/[. ]+$/, "");
-  return !short || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(short) ? `Design ${short}`.trim() : short;
 }
 
 function CloseButton({ onClick }: { onClick: () => void }) {
