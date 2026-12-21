@@ -6,7 +6,7 @@ import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import type { EngineError } from "../lib/engine";
 import { findEdges } from "./edges";
-import { type Part, TOO_BIG, readGlb } from "./glb";
+import { DESIGN_LIMITS, type Limits, type Part, TOO_BIG, readGlb } from "./glb";
 
 const BROKEN: EngineError = { kind: "view", message: "The 3D view can't show this model.", line: null };
 const EMPTY: EngineError = { kind: "empty", message: "This model has no solid parts to show.", line: null };
@@ -18,25 +18,22 @@ const DARKEST = 0.27;
 const DARK_EDGE = "#161b21";
 const LIGHT_EDGE = "#aab4bf";
 const EDGE_WIDTH = 1.5;
-/**
- * Triangles that don't touch each other have three lines each, which takes long to draw. Honest
- * models have about one line for two triangles: 279,000 for 1,500 socket head screws.
- */
-const MAX_LINES = 500_000;
 /** In mm. The camera can't look at less. */
 const SMALLEST_MODEL = 0.001;
 
 /** A model that is ready to draw, in mm with Z up. */
 export interface Model {
   object: THREE.Object3D;
+  /** The faces of all parts in one geometry, as `object` draws them. */
+  faces: THREE.BufferGeometry;
   box: THREE.Box3;
   dispose(): void;
 }
 
-/** Reads a model file. Throws an `EngineError` if it is broken, empty or too big. */
-export function readModel(glb: ArrayBuffer): Model {
+/** Reads a model file. Throws an `EngineError` if it is broken, empty or too big for these limits. */
+export function readModel(glb: ArrayBuffer, limits: Limits = DESIGN_LIMITS): Model {
   try {
-    return build(readGlb(glb));
+    return build(readGlb(glb, limits), limits.lines);
   } catch (error) {
     if (error === TOO_BIG || error === EMPTY) throw error;
     console.error(error);
@@ -44,8 +41,11 @@ export function readModel(glb: ArrayBuffer): Model {
   }
 }
 
-/** Puts all parts in one mesh and all edges in one or two, because each one costs time to draw. */
-function build(parts: Part[]): Model {
+/**
+ * Puts all parts in one mesh and all edges in one or two, because each one costs time to draw. Throws
+ * `TOO_BIG` for more than `maxLines` edges.
+ */
+function build(parts: Part[], maxLines: number): Model {
   if (parts.length === 0) throw EMPTY;
   let lines = 0;
   const edges = { [DARK_EDGE]: [] as number[], [LIGHT_EDGE]: [] as number[] };
@@ -58,7 +58,7 @@ function build(parts: Part[]): Model {
     for (let i = 0; i < count; i++) colour.toArray(colours, 3 * i);
     solid.setAttribute("color", new THREE.BufferAttribute(colours, 3));
     const list = edges[l <= DARKEST ? LIGHT_EDGE : DARK_EDGE];
-    const found = findEdges(solid, MAX_LINES - lines);
+    const found = findEdges(solid, maxLines - lines);
     lines += found.length / 6;
     for (const value of found) list.push(value);
     return solid;
@@ -85,7 +85,7 @@ function build(parts: Part[]): Model {
     object.add(new LineSegments2(lines, lineMaterial));
     used.push(lines, lineMaterial);
   }
-  return { object, box, dispose: () => used.forEach((item) => item.dispose()) };
+  return { object, faces: geometry, box, dispose: () => used.forEach((item) => item.dispose()) };
 }
 
 function merge(geometries: THREE.BufferGeometry[]): THREE.BufferGeometry {

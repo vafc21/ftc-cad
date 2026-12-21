@@ -1,5 +1,7 @@
 """Makes the model files in this folder with the real engine. Run it in app/ with
-../engine/.venv/bin/python src/view/fixtures/make.py"""
+../engine/.venv/bin/python src/view/fixtures/make.py [name ...]
+Without names it makes all of them."""
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -36,12 +38,29 @@ DESIGNS = {
 }
 
 folder = Path(__file__).parent
+wanted = set(sys.argv[1:]) or {*DESIGNS, "only-loose", "three-parts"}
 for name, source in DESIGNS.items():
+    if name not in wanted:
+        continue
     with TemporaryDirectory() as out:
         _handle({"op": "run", "source": source, "sizes": None, "out_dir": out})
         (folder / f"{name}.glb").write_bytes((Path(out) / "model.glb").read_bytes())
 
 # The engine refuses this as a design ("Part 'loose' has no volume."), so it is written directly.
-loose = Compound([Edge.make_line((0, 0, 0), (0, 0, 40)), Vertex(30, 0, 0)])
-export_gltf(to_compound(Design({}, {"loose": loose}, [], {})), str(folder / "only-loose.glb"), binary=True,
-            linear_deflection=0.1, angular_deflection=0.3)
+if "only-loose" in wanted:
+    loose = Compound([Edge.make_line((0, 0, 0), (0, 0, 40)), Vertex(30, 0, 0)])
+    export_gltf(to_compound(Design({}, {"loose": loose}, [], {})), str(folder / "only-loose.glb"), binary=True,
+                linear_deflection=0.1, angular_deflection=0.3)
+
+# An imported STEP assembly, as convert makes its model: a 100 x 60 x 5 plate with a wheel used twice.
+if "three-parts" in wanted:
+    sys.path.insert(0, str(Path(__file__).parents[4] / "engine/tests"))
+    from assemblies import write_three_part_step
+
+    with TemporaryDirectory() as out:
+        step = Path(out) / "three-parts.step"
+        write_three_part_step(step)
+        converted = Path(out) / "converted"
+        converted.mkdir()
+        _handle({"op": "convert", "step": str(step), "out_dir": str(converted)})
+        (folder / "three-parts.glb").write_bytes((converted / "model.glb").read_bytes())

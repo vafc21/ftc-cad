@@ -1,5 +1,9 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import type { EngineError } from "../lib/engine";
+import type { Vec3 } from "../lib/robot";
+import { DESIGN_LIMITS, FILE_LIMITS } from "./glb";
+import { placement } from "./placement";
 import { type Model, addLights, readModel } from "./scene";
 
 const THEMES = {
@@ -14,9 +18,40 @@ const MARGIN = 1.12;
 const OTHER_SIZE = 2;
 const GRID_CELLS = 24;
 
+/** One model at its place, as a robot shows its items. */
+export interface ViewItem {
+  /** Stays the same while the item is moved. */
+  key: string;
+  glb: ArrayBuffer;
+  /** An imported STEP file's model, which may be far larger than a design's. */
+  isFile: boolean;
+  /** In mm. */
+  at: Vec3;
+  /** In degrees, see `placement`. */
+  turn: Vec3;
+}
+
+export interface Shown {
+  /** Of all items, in mm with Z up. `null` if none is shown. */
+  box: THREE.Box3 | null;
+  /** Of each item that is shown, at its place. */
+  boxes: Record<string, THREE.Box3>;
+  /** Why the view can't show an item, by its key. Such an item is left out; the others are shown. */
+  refused: Record<string, EngineError>;
+}
+
+/** An item's object in the scene, which shares its model's geometry. */
+interface Placed {
+  glb: ArrayBuffer;
+  object: THREE.Object3D;
+  /** The `at` and `turn` that `object` and `box` are for. */
+  place: string;
+  box: THREE.Box3;
+}
+
 /**
- * Shows one model on a canvas: the left button turns, the right one (or Shift and the left one)
- * moves, the wheel zooms. A double click beside the model turns back to the first view. Draws only
+ * Shows one model, or several at their places, on a canvas: the left button turns, the right one (or
+ * Shift and the left one) moves, the wheel zooms. A double click beside the model turns back to the first view. Draws only
  * when something changed.
  */
 export class Viewer {
@@ -32,7 +67,16 @@ export class Viewer {
   #controls: OrbitControls;
   #darkTheme = matchMedia("(prefers-color-scheme: dark)");
   #size: ResizeObserver;
+  /** All that is shown: the loaded model, or the placed items. */
+  #content = new THREE.Group();
+  /** Of what is shown. */
+  #box: THREE.Box3 | null = null;
+  /** The model of `load`. */
   #model: Model | null = null;
+  /** The models of `show`, by their file, so moving an item reads nothing again. */
+  #models = new Map<ArrayBuffer, Model>();
+  /** The items of `show`, by key. */
+  #placed = new Map<string, Placed>();
   #grid: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial> | null = null;
   #frame = 0;
   #listeners = new AbortController();
@@ -46,6 +90,7 @@ export class Viewer {
     this.#camera.up.set(0, 0, 1); // before the controls, which read it only once
     this.#camera.position.copy(FIRST_DIRECTION);
     addLights(this.#scene, this.#camera);
+    this.#scene.add(this.#content);
 
     this.#controls = new OrbitControls(this.#camera, canvas);
     this.#controls.zoomToCursor = true;
@@ -76,24 +121,86 @@ export class Viewer {
   }
 
   /**
-   * Replaces the model and returns its box in mm with Z up. The first model is fitted to the
+   * Replaces what is shown with this model and returns its box in mm with Z up. The first model is fitted to the
    * view; later ones keep the camera, unless their size is quite another. If the file is broken or too big, the old model stays and
    * this rejects with an `EngineError`.
    */
   async load(glb: ArrayBuffer): Promise<THREE.Box3> {
     const model = readModel(glb);
-    const box = model.box.clone();
-    const size = diagonal(box);
-    const growth = this.#model ? size / diagonal(this.#model.box) : Infinity;
+    this.#removeItems();
     this.#removeModel();
     this.#model = model;
+    this.#content.add(model.object);
+    this.#useBox(model.box.clone());
+    return model.box.clone();
+  }
+
+  /**
+   * Shows these items, each at its place, instead of what was shown. A model is read once for its file,
+   * so moving an item only moves it. The view is fitted as by `load`: the first time, and when the whole
+   * box becomes quite another size. An item whose model is broken or too big is left out and named in
+   * `refused`; an imported file may be larger than a design.
+   */
+  async show(items: ViewItem[]): Promise<Shown> {
+    const refused: Record<string, EngineError> = {};
+    const models = new Map<ArrayBuffer, Model>();
+    const failed = new Map<ArrayBuffer, EngineError>();
+    for (const { glb, isFile } of items) {
+      if (models.has(glb) || failed.has(glb)) continue;
+      try {
+        models.set(glb, this.#models.get(glb) ?? readModel(glb, isFile ? FILE_LIMITS : DESIGN_LIMITS));
+      } catch (error) {
+        failed.set(glb, error as EngineError);
+      }
+    }
+    this.#removeModel();
+    const placed = new Map<string, Placed>();
+    const boxes: Record<string, THREE.Box3> = {};
+    for (const { key, glb, at, turn } of items) {
+      const model = models.get(glb);
+      if (!model) refused[key] = failed.get(glb)!;
+      if (!model || placed.has(key)) continue;
+      let item = this.#placed.get(key);
+      if (item?.glb !== glb) {
+        const object = model.object.clone(); // shares the geometry
+        object.matrixAutoUpdate = false;
+        this.#content.add(object);
+        item = { glb, object, place: "", box: new THREE.Box3() };
+      }
+      const place = JSON.stringify([at, turn]);
+      if (item.place !== place) {
+        item.object.matrix.copy(placement(at, turn));
+        item.object.matrixWorldNeedsUpdate = true;
+        item.box = placedBox(model, item.object.matrix, turn);
+        item.place = place;
+      }
+      placed.set(key, item);
+      boxes[key] = item.box.clone();
+    }
+    for (const [key, item] of this.#placed) if (placed.get(key) !== item) this.#content.remove(item.object);
+    for (const [glb, model] of this.#models) if (!models.has(glb)) model.dispose();
+    this.#models = models;
+    this.#placed = placed;
+    const all = Object.values(boxes).reduce<THREE.Box3 | null>((sum, box) => (sum ?? new THREE.Box3()).union(box), null);
+    this.#useBox(all);
+    return { box: all?.clone() ?? null, boxes, refused };
+  }
+
+  /** What is shown now has this box: the grid goes under it, and the view is fitted if it is quite another size. */
+  #useBox(box: THREE.Box3 | null): void {
+    const before = this.#box;
+    this.#box = box;
+    if (box && before?.equals(box) && this.#grid) return this.#redraw();
+    this.#removeGrid();
+    if (!box) return this.#redraw();
+    const size = diagonal(box);
     this.#grid = gridBelow(box);
-    this.#scene.add(model.object, this.#grid);
+    this.#scene.add(this.#grid);
     this.#useTheme(); // colours the new grid, and draws
     this.#controls.minDistance = size / 40;
     this.#controls.maxDistance = size * 15;
+    const growth = before ? size / diagonal(before) : Infinity;
     if (growth > OTHER_SIZE || growth < 1 / OTHER_SIZE) this.#fit(this.#direction());
-    return box;
   }
 
   /** Turns back to the first view and moves the camera so that the whole model is visible. */
@@ -108,9 +215,9 @@ export class Viewer {
 
   /** Looks from this direction so that the whole model is visible. */
   #fit(direction: THREE.Vector3): void {
-    if (!this.#model) return;
+    const box = this.#box;
+    if (!box) return;
     this.#resize();
-    const { box } = this.#model;
     const camera = this.#camera;
     const target = box.getCenter(new THREE.Vector3());
     const back = direction.clone();
@@ -137,15 +244,27 @@ export class Viewer {
     this.#controls.removeEventListener("start", this.#startMoving);
     this.#controls.removeEventListener("end", this.#endMoving);
     this.#controls.dispose();
+    this.#removeItems();
     this.#removeModel();
+    this.#removeGrid();
     this.#renderer.dispose();
     this.#renderer.forceContextLoss();
   }
 
   #removeModel(): void {
-    if (this.#model) this.#scene.remove(this.#model.object);
+    if (this.#model) this.#content.remove(this.#model.object);
     this.#model?.dispose();
     this.#model = null;
+  }
+
+  #removeItems(): void {
+    for (const { object } of this.#placed.values()) this.#content.remove(object);
+    for (const model of this.#models.values()) model.dispose();
+    this.#placed.clear();
+    this.#models.clear();
+  }
+
+  #removeGrid(): void {
     if (this.#grid) this.#scene.remove(this.#grid);
     this.#grid?.geometry.dispose();
     this.#grid?.material.dispose();
@@ -170,12 +289,12 @@ export class Viewer {
 
   /** Only beside the model, so that a double click on a part stays free for later. */
   #homeBeside = (event: MouseEvent): void => {
-    if (!this.#model) return;
+    if (!this.#box) return;
     const { left, top, width, height } = this.#canvas.getBoundingClientRect();
     const point = new THREE.Vector2(((event.clientX - left) / width) * 2 - 1, -((event.clientY - top) / height) * 2 + 1);
     const ray = new THREE.Raycaster();
     ray.setFromCamera(point, this.#camera);
-    if (ray.intersectObject(this.#model.object, true).length === 0) this.fit();
+    if (ray.intersectObject(this.#content, true).length === 0) this.fit();
   };
 
   #zoomWithKeys = (event: KeyboardEvent): void => {
@@ -195,9 +314,9 @@ export class Viewer {
     cancelAnimationFrame(this.#frame);
     this.#frame = 0;
     if (!this.#resize()) return;
-    if (this.#model) {
+    const box = this.#box;
+    if (box) {
       // The depth of a drawing has limited precision, so it spans only the model and its grid.
-      const { box } = this.#model;
       const eye = this.#camera.position;
       const reach = box.getSize(new THREE.Vector3()).length() * 6;
       this.#camera.near = eye.distanceTo(this.#controls.target) / 100;
@@ -224,6 +343,19 @@ export class Viewer {
 }
 
 const diagonal = (box: THREE.Box3) => box.getSize(new THREE.Vector3()).length();
+
+/**
+ * The box of a model at its place. Turned by quarter turns only, its own box's corners give it exactly;
+ * otherwise each corner of its faces is placed, as a box of the box would be too large.
+ */
+function placedBox(model: Model, matrix: THREE.Matrix4, turn: Vec3): THREE.Box3 {
+  if (turn.every((degrees) => degrees % 90 === 0)) return model.box.clone().applyMatrix4(matrix);
+  const box = new THREE.Box3();
+  const corner = new THREE.Vector3();
+  const { position } = model.faces.attributes;
+  for (let i = 0; i < position.count; i++) box.expandByPoint(corner.fromBufferAttribute(position, i).applyMatrix4(matrix));
+  return box;
+}
 
 /** A faint grid on the ground below the model that fades out, with cells of 1, 2 or 5 x 10ⁿ mm. */
 function gridBelow(box: THREE.Box3) {
