@@ -32,7 +32,7 @@ const PART: &str = ".part";
 /// How long a folder is tried again while it can't be renamed or removed: on Windows that fails
 /// while any file in it is open, as a virus scanner does with new files for a moment. The pause
 /// doubles from the first to the longest.
-const DENIED_FOR: Duration = Duration::from_secs(2);
+const DENIED_FOR: Duration = Duration::from_secs(10);
 const FIRST_PAUSE: Duration = Duration::from_millis(25);
 const LONGEST_PAUSE: Duration = Duration::from_millis(400);
 
@@ -467,13 +467,14 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_stays_denied_fails_after_about_two_seconds() {
+    fn a_step_that_stays_denied_fails_after_ten_seconds() {
         let (result, pauses, tries) = run(usize::MAX, Ok(7));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         let waited: Duration = pauses.iter().sum();
+        assert_eq!(waited, Duration::from_secs(10));
         assert!(
-            (Duration::from_millis(1500)..=Duration::from_millis(2500)).contains(&waited),
-            "{waited:?}"
+            pauses.iter().all(|pause| *pause <= LONGEST_PAUSE),
+            "{pauses:?}"
         );
         assert_eq!(tries, pauses.len() + 1);
     }
