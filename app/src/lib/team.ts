@@ -25,13 +25,14 @@ export const POSITION_HELP: Record<Position, string> = {
   mentor: "also runs the team",
 };
 
-export type Right = "keep" | "make_project" | "make_robot" | "use_ai" | "run_team";
+export type Right = "keep" | "make_project" | "make_robot" | "change_robot" | "use_ai" | "run_team";
 
 const LEAST: Record<Right, Position> = {
   keep: "builder",
   make_project: "builder",
   use_ai: "builder",
   make_robot: "lead",
+  change_robot: "lead",
   run_team: "mentor",
 };
 
@@ -41,6 +42,7 @@ const REFUSALS: Record<Right, string> = {
   make_project: "Builders and up can make projects.",
   use_ai: "Builders and up can use the AI.",
   make_robot: "Mechanical leads and mentors can make a robot project.",
+  change_robot: "Mechanical leads and mentors can change the robot.",
   run_team: "Only mentors can change the team.",
 };
 

@@ -20,8 +20,8 @@ import {
   plansNow,
   savedSettings,
 } from "../testingServer";
-import { shownSource } from "./session";
-import { type JoinProblem, REMOVED_HERE, Workspace, openSession, whyNotSend } from "./workspace";
+import { CONFLICT, shownSource } from "./session";
+import { type JoinProblem, REMOVED_HERE, ROBOT_NO_AI, Workspace, openSession, whyNotSend } from "./workspace";
 
 const CALL = "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36";
 const ODD = 'Say "hi"\nto the café 🤖 </script>';
@@ -305,6 +305,56 @@ test("if the answer to a new project gets lost, the list shows whether it was ma
   await seconds(0);
   expect(workspace.getState().projects.map(({ name }) => name)).toContain("Slide");
   expect(workspace.getState().openId).toBe(CLAW);
+});
+
+test("createRobot asks for kind robot", async () => {
+  await started();
+  const made = await workspace.createRobot("Robot 12-20-26");
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ name: "Robot 12-20-26", kind: "robot" });
+  expect(made).toEqual({ id: expect.any(String) });
+  const { id } = made as { id: string };
+  expect(workspace.getState()).toMatchObject({ openId: id });
+  expect(workspace.getState().projects.find((project) => project.id === id)).toMatchObject({ kind: "robot", latest: 1 });
+  expect(session()).toMatchObject({ project: { id, name: "Robot 12-20-26" }, version: 1, source: '{"robot": 1, "items": []}' });
+  expect(await workspace.createRobot(" ")).toEqual({ problem: "The project needs a name." });
+  // Subsystems are still made as subsystems.
+  await workspace.create("Claw 2");
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ name: "Claw 2", kind: "subsystem" });
+  expect(workspace.getState().projects.map(({ kind }) => kind)).toEqual(["subsystem", "subsystem", "robot", "subsystem"]);
+});
+
+test("the assistant can't be asked in a robot project", async () => {
+  await started();
+  expect(ROBOT_NO_AI).toBe("The assistant can't change a robot yet.");
+  await workspace.createRobot("Robot");
+  workspace.type("make it");
+  expect(whyNotSend(workspace.getState())).toBe(ROBOT_NO_AI);
+  workspace.send();
+  expect(server.receivedOf("job.start")).toEqual([]);
+  await workspace.open(CLAW);
+  expect(whyNotSend(workspace.getState())).toBeNull();
+});
+
+test("a robot is kept directly, and a 409 says so and offers the newer version", async () => {
+  await started();
+  const { id } = (await workspace.createRobot("Robot")) as { id: string };
+  const doc = '{"robot": 1, "items": [{"id": "x"}]}'; // the server checks it, not this side
+  expect(await workspace.keepRobot(id, 1, doc)).toEqual({ n: 2 });
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ base_version: 1, source: doc });
+  expect(session()).toMatchObject({ version: 2, source: doc });
+  expect(workspace.getState().projects.find((project) => project.id === id)?.latest).toBe(2);
+  server.projects.find((project) => project.id === id)!.versions.push("from another laptop");
+  expect(await workspace.keepRobot(id, 2, doc)).toEqual({ problem: CONFLICT, isConflict: true });
+  expect(session()).toMatchObject({ version: 2, newer: { n: 3, source: "from another laptop" } });
+  server.intercept = (request) => (request.startsWith("POST") ? "unreachable" : null);
+  expect(await workspace.keepRobot(id, 3, doc)).toEqual({ problem: "The server can't be reached.", isConflict: false });
+});
+
+test("projectVersion gets a project's newest version or version n", async () => {
+  await started();
+  expect(await workspace.projectVersion(ARM)).toMatchObject({ id: ARM, name: "Arm", kind: "subsystem", version: { n: 2, source: "arm 2" } });
+  expect(await workspace.projectVersion(ARM, 1)).toMatchObject({ version: { n: 1, source: "arm 1" } });
+  await expect(workspace.projectVersion(ARM, 5)).rejects.toMatchObject({ status: 404 });
 });
 
 test("after a reconnect a newer version is offered, and only the button loads it", async () => {

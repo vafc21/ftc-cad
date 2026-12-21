@@ -186,12 +186,12 @@ test("when a laptop was seen", () => {
   expect(seenText(iso(local(1, 9)), NOW)).toBe("seen 1 Dec");
 });
 
-const RIGHTS: Right[] = ["keep", "make_project", "make_robot", "use_ai", "run_team"];
+const RIGHTS: Right[] = ["keep", "make_project", "make_robot", "change_robot", "use_ai", "run_team"];
 /** The table of section 4.2 of the spec. */
 const TABLE: Record<Position, Right[]> = {
   none: [],
   builder: ["keep", "make_project", "use_ai"],
-  lead: ["keep", "make_project", "use_ai", "make_robot"],
+  lead: ["keep", "make_project", "use_ai", "make_robot", "change_robot"],
   mentor: RIGHTS,
 };
 /** As people.refusal on the server. */
@@ -200,6 +200,7 @@ const REFUSALS: Record<Right, string> = {
   make_project: "Builders and up can make projects.",
   use_ai: "Builders and up can use the AI.",
   make_robot: "Mechanical leads and mentors can make a robot project.",
+  change_robot: "Mechanical leads and mentors can change the robot.",
   run_team: "Only mentors can change the team.",
 };
 const me = (position: Position, ai = true): Me => ({
@@ -230,6 +231,13 @@ test("each position may do what the table of 4.2 says, and a refusal says why", 
   }
   expect(whyNot(me("none"), "keep")).toBe("Builders and up can keep versions on the Jetson. Your position: No position yet.");
   expect(whyNot(null, "run_team")).toBeNull(); // not known yet: the server still checks
+});
+
+test("change_robot greys builders with the server's sentence", () => {
+  expect(whyNot(me("builder"), "change_robot")).toBe("Mechanical leads and mentors can change the robot. Your position: Builder.");
+  expect(whyNot(me("none"), "change_robot")).toBe("Mechanical leads and mentors can change the robot. Your position: No position yet.");
+  expect(whyNot(me("lead"), "change_robot")).toBeNull();
+  expect(whyNot(me("mentor", false), "change_robot")).toBeNull(); // the AI switch is about the AI only
 });
 
 test("the position is checked before the AI switch, as on the server", () => {
