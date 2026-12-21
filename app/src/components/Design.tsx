@@ -1,6 +1,6 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { type EngineError, type Report, exportStep, runDesign, toEngineError } from "../lib/engine";
+import { type EngineError, type ExportState, type Report, exportStep, runDesign, toEngineError } from "../lib/engine";
 import { count, fileName, sides } from "../lib/format";
 import { ModelView } from "../view/ModelView";
 import { FailedIcon } from "./FailedIcon";
@@ -51,12 +51,6 @@ interface Shown {
   report: Report;
   glb: ArrayBuffer;
 }
-
-export type ExportState =
-  | { step: "saving" }
-  /** `isUnsaved`: it holds a change that wasn't kept when it was exported. */
-  | { step: "saved"; path: string; isUnsaved?: boolean }
-  | { step: "failed"; error: EngineError };
 
 /** The 3D view, its numbers and the export. Runs the project's design whenever it changes. */
 export const Design = memo(function Design({

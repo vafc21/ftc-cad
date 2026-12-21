@@ -20,6 +20,13 @@ export interface EngineError {
   line: number | null;
 }
 
+/** An export to a STEP file, from Export STEP until its end is told. */
+export type ExportState =
+  | { step: "saving" }
+  /** `isUnsaved`: it holds a change that wasn't kept when it was exported. */
+  | { step: "saved"; path: string; isUnsaved?: boolean }
+  | { step: "failed"; error: EngineError };
+
 /** Runs one design after the other. `sizes` replaces named sizes. Rejects with an `EngineError`. */
 export async function runDesign(
   projectId: string,

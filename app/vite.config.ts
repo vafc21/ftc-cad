@@ -4,6 +4,8 @@ import { defineConfig } from "vitest/config";
 
 /** Tests of the screen and of 3D drawing need a real browser. */
 const IN_CHROME = ["src/**/*.test.tsx", "src/view/**/*.test.ts"];
+/** The port of the browser that runs those tests. */
+const TEST_PORT = Number(process.env.FTCCAD_TEST_PORT) || undefined;
 
 export default defineConfig({
   plugins: [react()],
@@ -29,6 +31,8 @@ export default defineConfig({
             headless: true,
             screenshotFailures: false,
             viewport: { width: 1366, height: 768 },
+            // Vitest's own port unless FTCCAD_TEST_PORT is set: test runs in two worktrees at once need two.
+            api: TEST_PORT ? { port: TEST_PORT, strictPort: true } : undefined,
             instances: [{ browser: "chromium" }],
             provider: playwright({
               // The installed Chrome, so that no browser is downloaded. It draws without the

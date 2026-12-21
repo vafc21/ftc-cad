@@ -1,6 +1,6 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { memo, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { toEngineError } from "../lib/engine";
+import { type ExportState, toEngineError } from "../lib/engine";
 import { count, fileName, sides } from "../lib/format";
 import { type RobotItem, UNREADABLE, itemName } from "../lib/robot";
 import { type ExportItem, STAGE_WORDS, type Stage, exportRobot } from "../lib/robotFiles";
@@ -9,7 +9,6 @@ import type { RobotEditor, RobotState } from "../state/robot";
 import { ModelView } from "../view/ModelView";
 import type { Shown, ViewItem } from "../view/Viewer";
 import { AddSubsystem } from "./AddSubsystem";
-import type { ExportState } from "./Design";
 import { ExportDialog } from "./ExportDialog";
 import { FailedIcon } from "./FailedIcon";
 import { Icon } from "./Icons";
@@ -30,7 +29,16 @@ interface Props {
   onViewTurned: () => void;
   /** The newest kept version was opened after a conflict, so the project no longer offers it. */
   onGotLatest?: () => void;
+  /**
+   * This project's export, kept outside, so that a whole-robot export goes on being told after another
+   * project was opened and this one again. `onExported` gets the change to make to it.
+   */
+  exported?: RobotExport | null;
+  onExported?: (id: string, change: (now: RobotExport | null) => RobotExport | null) => void;
 }
+
+/** An export of the robot, with the stage the engine is at. */
+export type RobotExport = ExportState & { stage?: Stage };
 
 const KEEPING_ID = "robot-keeping";
 const UNREADABLE_ID = "robot-unreadable";
@@ -60,6 +68,8 @@ export const RobotDesign = memo(function RobotDesign({
   hasViewHelp,
   onViewTurned,
   onGotLatest,
+  exported: keptExport,
+  onExported,
 }: Props) {
   const state = useSyncExternalStore(editor.subscribe, editor.getState);
   const { doc, views, picked, keeping, notice, canKeep } = state;
@@ -68,7 +78,8 @@ export const RobotDesign = memo(function RobotDesign({
   const [closed, setClosed] = useState<RobotState["notice"]>(null);
   const exportButton = useRef<HTMLButtonElement>(null);
   const [isAskingExport, setIsAskingExport] = useState(false);
-  const [exported, setExported] = useState<(ExportState & { stage?: Stage }) | null>(null);
+  const [ownExport, setOwnExport] = useState<RobotExport | null>(null);
+  const exported = onExported ? (keptExport ?? null) : ownExport;
 
   /** The same array while nothing in it changes, so the view only moves what moved. */
   const items = useMemo(
@@ -126,6 +137,13 @@ export const RobotDesign = memo(function RobotDesign({
     });
   }
 
+  /** From the export as it is then: it may end after another project was opened. */
+  function setExported(change: RobotExport | null | ((now: RobotExport | null) => RobotExport | null)) {
+    const update = typeof change === "function" ? change : () => change;
+    if (onExported) onExported(id, update);
+    else setOwnExport(update);
+  }
+
   function closeExport() {
     setIsAskingExport(false);
     exportButton.current?.focus();
@@ -167,16 +185,10 @@ export const RobotDesign = memo(function RobotDesign({
           ref={exportButton}
           className={isChanged ? undefined : "primary"}
           {...greyed(cannotExport, isExporting ? EXPORTING_ID : WHY_NOT_EXPORT_ID)}
-          title={(!isExporting && whyNotExport) || undefined} // the reason, for the mouse too
           onClick={() => !cannotExport && setIsAskingExport(true)}
         >
           <Icon name="export" />Export STEP
         </button>
-        {whyNotExport && !isExporting && (
-          <p className="for-readers" id={WHY_NOT_EXPORT_ID}>
-            {whyNotExport}
-          </p>
-        )}
       </div>
       {isAskingExport && (
         <ExportDialog
@@ -196,6 +208,11 @@ export const RobotDesign = memo(function RobotDesign({
           {why !== null && (
             <p className="why" id={WHY_ID}>
               {why}
+            </p>
+          )}
+          {whyNotExport && !isExporting && (
+            <p className="why" id={WHY_NOT_EXPORT_ID}>
+              {whyNotExport}
             </p>
           )}
           {tellsUnreadable && (

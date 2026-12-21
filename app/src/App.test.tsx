@@ -18,6 +18,7 @@ const save = vi.fn();
 const exportStep = vi.fn();
 /** The Rust command that runs a subsystem's kept version for a robot. */
 const placedModel = vi.fn();
+const exportRobot = vi.fn();
 /** Stand-ins for the Rust commands check_for_updates and open_release_page. */
 const checkUpdates = vi.fn<() => Promise<UpdateCheck>>();
 const openReleasePage = vi.fn();
@@ -47,6 +48,7 @@ beforeEach(async () => {
   save.mockReset().mockResolvedValue(null);
   exportStep.mockReset().mockResolvedValue(null);
   placedModel.mockReset().mockImplementation(() => answer(JSON.stringify(REPORT), glb));
+  exportRobot.mockReset().mockResolvedValue(null);
   checkUpdates.mockReset().mockResolvedValue({ kind: "newest", version: "0.1.0" });
   openReleasePage.mockReset().mockResolvedValue(null);
   runDesign.mockReset().mockImplementation(({ source }) => {
@@ -60,6 +62,7 @@ beforeEach(async () => {
     if (command === "plugin:dialog|save") return save(args);
     if (command === "export_step") return exportStep(args);
     if (command === "placed_model") return placedModel(args);
+    if (command === "export_robot") return exportRobot(args);
     if (command === "plugin:window|set_title") return void titles.push(args.value);
     if (command === "check_for_updates") return checkUpdates();
     if (command === "open_release_page") return openReleasePage(args);
@@ -922,4 +925,29 @@ test("after a robot Keep conflict, Get latest opens the newest version and the p
   await expect.element(atX).toHaveValue("50");
   await expect.element(projectButton).toHaveTextContent("Robot version 2");
   expect(robotProject().versions).toHaveLength(2);
+});
+
+test("a robot export goes on while another project is open, and says how it went back in the robot", async () => {
+  await robotOpened();
+  const writing = Promise.withResolvers<null>();
+  save.mockResolvedValue("/home/robot.step");
+  exportRobot.mockReturnValue(writing.promise);
+  await exportButton.click();
+  await page.getByRole("dialog", { name: "Export STEP" }).getByRole("button", { name: "Export", exact: true }).click();
+  await expect.element(page.getByText("Saving the STEP file")).toBeVisible();
+  expect(exportRobot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: ROBOT, destPath: "/home/robot.step" }));
+
+  await openProject(/Claw/);
+  await expect.element(size("claw 1")).toBeVisible();
+  await openProject(/Robot/);
+  await expect.element(exportButton).toHaveAttribute("aria-disabled", "true"); // its export still runs
+  await expect.element(exportButton).toHaveAccessibleDescription("Saving the STEP file");
+
+  await openProject(/Claw/);
+  await expect.element(size("claw 1")).toBeVisible();
+  writing.resolve(null);
+  await openProject(/Robot/);
+  await expect.element(page.getByText("Saved to /home/robot.step")).toBeVisible();
+  await expect.element(exportButton).not.toHaveAttribute("aria-disabled");
+  expect(exportRobot).toHaveBeenCalledOnce();
 });

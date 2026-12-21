@@ -480,6 +480,13 @@ function mockRust() {
 
 const exportDialog = page.getByRole("dialog", { name: "Export STEP" });
 
+/** On screen at a size one can read: not only for screen readers. */
+async function seen(text: string) {
+  await expect.element(page.getByText(text, { exact: true })).toBeVisible();
+  const { width, height } = page.getByText(text, { exact: true }).element().getBoundingClientRect();
+  expect(width * height).toBeGreaterThan(100);
+}
+
 async function exportAs(choice: "Only my new parts" | "The whole robot with my new parts") {
   await button("Export STEP").click();
   await page.getByRole("radio", { name: choice }).click();
@@ -590,6 +597,10 @@ test("without a placed subsystem the whole robot is chosen", async () => {
   await userEvent.keyboard("{Escape}");
   await expect.element(exportDialog).not.toBeInTheDocument();
   await expect.element(button("Export STEP")).toHaveFocus();
+  await button("Export STEP").click();
+  await button("Cancel").click();
+  await expect.element(exportDialog).not.toBeInTheDocument();
+  await expect.element(button("Export STEP")).toHaveFocus();
   expect(save).not.toHaveBeenCalled();
 });
 
@@ -600,16 +611,19 @@ test("Export STEP waits until every item is shown", async () => {
   await render(editor);
   await expect.element(button("Export STEP")).toHaveAttribute("aria-disabled", "true");
   await expect.element(button("Export STEP")).toHaveAccessibleDescription(waiting);
+  await seen(waiting); // for everyone, not only screen readers
   press("Export STEP");
   expect(exportDialog.query()).toBeNull();
   editor.set({ views: { ...shown, [intake.id]: { step: "failed", error: { kind: "server", message: "No.", line: null } } } });
   await expect.element(button("Export STEP")).toHaveAccessibleDescription(waiting);
   editor.set({ views: shown });
   await expect.element(button("Export STEP")).not.toHaveAttribute("aria-disabled");
+  expect(page.getByText(waiting).query()).toBeNull();
 
   // An empty robot has nothing to export.
   editor.set({ doc: { robot: 1, items: [] }, kept: { robot: 1, items: [] }, views: {} });
   await expect.element(button("Export STEP")).toHaveAccessibleDescription("There is nothing to export.");
+  await seen("There is nothing to export.");
   press("Export STEP");
   expect(exportDialog.query()).toBeNull();
 });
