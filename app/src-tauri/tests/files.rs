@@ -611,7 +611,6 @@ fn an_export_waits_until_every_part_it_needs_is_there() {
 }
 
 #[test]
-#[ignore = "needs the engine's convert op (Task 1)"]
 fn the_three_part_robot_converts_with_the_real_engine() {
     let bench = Bench::new();
     let store = FileStore::new(&bench.path("data"));

@@ -3,6 +3,7 @@ pub mod files;
 pub mod robot;
 pub mod sandbox;
 pub mod settings;
+pub mod transfer;
 pub mod updates;
 
 use std::path::{Path, PathBuf};
@@ -125,6 +126,9 @@ pub fn run() {
             settings::cancel_join,
             settings::forget_key,
             settings::save_choices,
+            transfer::server_has_file,
+            transfer::upload_file,
+            transfer::download_file,
             updates::check_for_updates,
             updates::open_release_page,
         ])

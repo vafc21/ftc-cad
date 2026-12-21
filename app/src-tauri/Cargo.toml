@@ -14,6 +14,8 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# An upload's body, streamed from the file (src/transfer.rs).
+futures-util = { version = "0.3", default-features = false }
 getrandom = "0.3"
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -23,8 +25,10 @@ sha2 = "0.11"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 # TLS only for the update check, which Rust sends itself (src/updates.rs). The window's own
-# requests stay limited to the server's address, see capabilities/main.json.
-tauri-plugin-http = { version = "2", default-features = false, features = ["rustls-tls"] }
+# requests stay limited to the server's address, see capabilities/main.json. `blocking` and
+# `stream` for the robot's STEP files, which Rust gets from the server and sends to it
+# (src/transfer.rs).
+tauri-plugin-http = { version = "2", default-features = false, features = ["rustls-tls", "blocking", "stream"] }
 # Only from Rust, for the release page: the window has no permission for it.
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
@@ -32,6 +36,8 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-websocket = { version = "=2.5.1", default-features = false }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "macros"] }
+# The runtime that Tauri and reqwest use, for an upload (src/transfer.rs).
+tokio = { version = "1", features = ["fs", "io-util", "macros", "sync", "time"] }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 tauri = { version = "2", features = ["test"] }

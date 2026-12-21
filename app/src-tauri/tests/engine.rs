@@ -246,7 +246,6 @@ fn plate_step(bench: &Bench) -> PathBuf {
 }
 
 #[test]
-#[ignore = "needs the engine's convert op (Task 1)"]
 fn a_real_step_file_converts() {
     let bench = Bench::new();
     let step = plate_step(&bench);
