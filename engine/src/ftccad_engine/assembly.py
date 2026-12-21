@@ -52,7 +52,7 @@ _UNIT_NAMES = {"MILLIMETRE": "mm", "INCH": "in", "METRE": "m"}
 _SAVE_FAILED = "The file could not be saved."
 # Names some CAD exports give every body (Onshape via HOOPS writes "0"); the instance then has the real name.
 _GENERIC_NAMES = {"", "COMPOUND", "SOLID", "SHELL"}
-_OCCURRENCE = re.compile(r"\s*(<[0-9]+>|\([0-9]+\))$")  # "Roller Shim <3>", "Roller Shim (3)"
+_OCCURRENCE = re.compile(r"\s+(<[0-9]+>|\([0-9]+\))$")  # "Roller Shim <3>", "Roller Shim (3)"; not "Standoff(8)"
 
 
 class ImportProblem(Exception):
@@ -217,18 +217,21 @@ def _is_generic(name: str) -> bool:
     return name.strip().upper() in _GENERIC_NAMES or name.strip().isdecimal()
 
 
-def _part_name(shape: TDF_Label, instance: TDF_Label | None) -> str:
-    """The shape's own name; if that is generic, the name of its first instance without " <3>" or " (3)"."""
+def _part_name(shape: TDF_Label, instance_name: str) -> str:
+    """The shape's own name; if that is generic, instance_name without " <3>" or " (3)" (if it has one)."""
     own = _label_name(shape)
     if _is_generic(own):
-        from_instance = _OCCURRENCE.sub("", _label_name(instance)).strip()
+        from_instance = _OCCURRENCE.sub("", instance_name).strip()
         if from_instance:
             return from_instance
     return own or "Unnamed part"
 
 
 def _count_parts(label: TDF_Label, counts: dict[str, list], instance: TDF_Label | None = None) -> None:
-    """Add each simple shape met in label's expanded tree to counts (entry -> [label, first instance, times])."""
+    """Add each simple shape met in label's expanded tree to counts.
+
+    counts: entry -> [label, name of its first instance that has a real one ("" if none has), times used].
+    """
     if XCAFDoc_ShapeTool.IsReference_s(label):
         referred = TDF_Label()
         XCAFDoc_ShapeTool.GetReferredShape_s(label, referred)
@@ -241,7 +244,13 @@ def _count_parts(label: TDF_Label, counts: dict[str, list], instance: TDF_Label 
     else:
         entry = TCollection_AsciiString()
         TDF_Tool.Entry_s(label, entry)
-        counts.setdefault(entry.ToCString(), [label, instance, 0])[2] += 1
+        found = counts.setdefault(entry.ToCString(), [label, "", 0])
+        if not found[1]:
+            # An instance written without a name reads back as "=>[0:1:1:2]" (dropped by _label_name) or as
+            # a number the reader makes up: neither is a name.
+            name = _label_name(instance)
+            found[1] = "" if _is_generic(name) else name
+        found[2] += 1
 
 
 def report(doc: TDocStd_Document, units: str) -> dict:
@@ -261,11 +270,11 @@ def report(doc: TDocStd_Document, units: str) -> dict:
         _count_parts(label, counts)
     parts = [
         {
-            "name": _part_name(label, instance),
+            "name": _part_name(label, instance_name),
             "size": _meshed_size(XCAFDoc_ShapeTool.GetShape_s(label)),
             "count": count,
         }
-        for label, instance, count in counts.values()
+        for label, instance_name, count in counts.values()
     ]
     return {
         "units": units,

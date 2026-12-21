@@ -81,7 +81,10 @@ def write_three_part_step(path) -> None:
 
 
 def write_generic_names(path, shape_name="COMPOUND", instance_names=("Roller Shim <1>", "Roller Shim <2>")) -> None:
-    """"Rollers": one body named shape_name (generic, as some CAD exports write), used once per instance name."""
+    """"Rollers": one body named shape_name (generic, as some CAD exports write), used once per instance name.
+
+    An instance name of None leaves that instance unnamed.
+    """
     doc, shapes = _new_doc()
     root = shapes.NewShape()
     _name(root, "Rollers")
@@ -89,7 +92,9 @@ def write_generic_names(path, shape_name="COMPOUND", instance_names=("Roller Shi
     # OCCT writes a name of its own for an unnamed product, so an empty name is put in afterwards.
     _name(roller, shape_name or "NO NAME")
     for i, instance_name in enumerate(instance_names):
-        _name(shapes.AddComponent(root, roller, _at(20 * i, 0, 0)), instance_name)
+        instance = shapes.AddComponent(root, roller, _at(20 * i, 0, 0))
+        if instance_name is not None:  # None: an instance without a name
+            _name(instance, instance_name)
     shapes.UpdateAssemblies()
     _write(doc, path)
     if not shape_name:

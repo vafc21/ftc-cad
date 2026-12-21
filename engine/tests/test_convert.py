@@ -5,15 +5,10 @@ from collections import Counter
 
 import numpy as np
 import pytest
-from OCP.BRep import BRep_Tool
 from OCP.collections import Sequence_TDF_Label
 from OCP.Quantity import Quantity_Color
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDF import TDF_Label
-from OCP.TopAbs import TopAbs_FACE
-from OCP.TopExp import TopExp_Explorer
-from OCP.TopLoc import TopLoc_Location
-from OCP.TopoDS import TopoDS
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
 from assemblies import (
@@ -24,7 +19,7 @@ from assemblies import (
     write_no_solids,
     write_three_part_step,
 )
-from ftccad_engine.assembly import COPY_FILES, ImportProblem, open_copy
+from ftccad_engine.assembly import COPY_FILES, ImportProblem, open_copy, read_step, save_copy
 from ftccad_engine.convert import convert
 from test_worker import worker  # noqa: F401  (the fixture)
 
@@ -131,6 +126,20 @@ def test_a_generic_part_name_gives_way_to_its_instance_name(tmp_path, shape_name
     assert [(part["name"], part["count"]) for part in report["parts"]] == [("Roller Shim", 2)]
 
 
+@pytest.mark.parametrize("instance_names, name", [
+    ((None, "Roller Shim <2>"), "Roller Shim"),  # the first instance has only XCAF's "=>[0:1:1:2]"
+    (("", "Roller Shim (2)"), "Roller Shim"),
+    (("Standoff(8)", "Standoff(9)"), "Standoff(8)"),  # no space before it: not an occurrence number
+    (("Roller Shim<1>", "Roller Shim<2>"), "Roller Shim<1>"),
+    ((None, None), "COMPOUND"),  # nothing better in the file
+])
+def test_a_generic_part_takes_the_first_instance_that_has_a_name(tmp_path, instance_names, name):
+    step = tmp_path / "input.step"
+    write_generic_names(step, "COMPOUND", instance_names)
+    report = convert(str(step), str(tmp_path), lambda _stage: None)
+    assert [(part["name"], part["count"]) for part in report["parts"]] == [(name, 2)]
+
+
 def test_a_real_part_name_is_kept_over_its_instance_name(tmp_path):
     step = tmp_path / "input.step"
     write_generic_names(step, "Roller Shim 3 mm", ("Shim <1>", "Shim <2>"))
@@ -196,19 +205,15 @@ def test_a_step_without_solids_is_no_solids(tmp_path):
     assert (problem.value.kind, problem.value.message) == ("no_solids", "This STEP file has no solid parts.")
 
 
-def test_the_copy_has_no_triangles(converted):
+def test_the_copy_is_saved_before_meshing(converted, tmp_path):
+    # A reopened copy never shows triangles, even when they were saved, so compare with a copy saved
+    # straight after reading (the same bytes each time; a copy saved after meshing is larger).
     _, out, _ = converted
-    doc = open_copy(str(out))
-    free = Sequence_TDF_Label()
-    XCAFDoc_DocumentTool.ShapeTool_s(doc.Main()).GetFreeShapes(free)
-    faces = 0
-    for label in _labels(free):
-        explorer = TopExp_Explorer(XCAFDoc_ShapeTool.GetShape_s(label), TopAbs_FACE)
-        while explorer.More():
-            assert BRep_Tool.Triangulation_s(TopoDS.Face(explorer.Current()), TopLoc_Location()) is None
-            faces += 1
-            explorer.Next()
-    assert faces > 0
+    pristine = tmp_path / "pristine"
+    pristine.mkdir()
+    doc, _ = read_step(str(tmp_path / "input.step"))
+    save_copy(doc, str(pristine))
+    assert (out / "assembly.xbf").read_bytes() == (pristine / "assembly.xbf").read_bytes()
 
 
 def test_worker_convert_sends_stages_then_one_reply(worker, tmp_path):  # noqa: F811
