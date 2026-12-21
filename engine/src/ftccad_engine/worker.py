@@ -190,9 +190,12 @@ def main() -> int:
         result = _error(error.kind, error.message, error.line)
     except assembly_mod.ImportProblem as error:
         result = _error(error.kind, error.message)
-    except BaseException:  # design code can raise anything, even KeyboardInterrupt
+    except BaseException as error:  # design code can raise anything, even KeyboardInterrupt
         _log_traceback()
-        result = _error("internal", INTERNAL_MESSAGE)
+        if isinstance(error, OSError) and assembly_mod.is_out_of_space(error):
+            result = _error("space", assembly_mod.NO_SPACE)  # a full disk, wherever it was met
+        else:
+            result = _error("internal", INTERNAL_MESSAGE)
     _flush_output()  # first, because the app ends this process when it has the reply
     _send(reply, result)
     return 0

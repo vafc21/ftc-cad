@@ -1,10 +1,12 @@
 """A STEP file read as an assembly (XCAF): names, colours, and repeated parts kept once with their placements."""
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
 import re
+import shutil
 import struct
 from array import array
 from collections.abc import Callable, Iterable, Iterator
@@ -57,6 +59,11 @@ ANGULAR_DEFLECTION = 0.5  # radians
 _FORMAT = "BinXCAF"
 _UNIT_NAMES = {"MILLIMETRE": "mm", "INCH": "in", "METRE": "m"}
 _SAVE_FAILED = "The file could not be saved."
+NO_SPACE = "There isn't enough space on this laptop for this file."
+SPACE_ERRORS = frozenset({errno.ENOSPC, errno.EDQUOT})  # a full disk, or the user's share of it used up
+# OCCT says only that a write failed. With less than this left on the disk afterwards, the disk is the likely
+# cause: the convert's writes are 100-200 MB each for a big robot.
+_LOW_SPACE = 200 * 1024 * 1024
 # For write_step, put back afterwards. No display triangles; and no curve of each edge on each of its faces
 # (PCURVE): the original robot file has none and readers make them again, and with them its STEP was 767 MB,
 # 4.2 times the original (without them 333 MB, 1.8 times, as OCCT writes a point once per use: see
@@ -81,6 +88,22 @@ class ImportProblem(Exception):
         super().__init__(message)
         self.kind = kind
         self.message = message
+
+
+def is_out_of_space(error: OSError) -> bool:
+    return error.errno in SPACE_ERRORS
+
+
+def _write_failed(path: str, error: OSError | None = None) -> ImportProblem:
+    """Why writing path failed, for the user: no space left, or a plain failure."""
+    if error is not None:
+        full = is_out_of_space(error)
+    else:
+        try:
+            full = shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free < _LOW_SPACE
+        except OSError:
+            full = False
+    return ImportProblem("space", NO_SPACE) if full else ImportProblem("export", _SAVE_FAILED)
 
 
 _app_ready = False
@@ -136,7 +159,12 @@ def read_step(path: str) -> tuple[TDocStd_Document, str]:
     reader.SetNameMode(True)
     reader.SetColorMode(True)
     reader.SetLayerMode(False)
-    if reader.ReadFile(path) != IFSelect_RetDone or not reader.Transfer(doc):
+    try:
+        # OCCT throws on some broken files rather than saying it failed.
+        is_read = reader.ReadFile(path) == IFSelect_RetDone and reader.Transfer(doc)
+    except Exception:
+        is_read = False
+    if not is_read:
         raise ImportProblem("not_step", "This isn't a STEP file.")
     if not any(TopExp_Explorer(shape, TopAbs_SOLID).More() for shape in _free_shapes(doc)):
         raise ImportProblem("no_solids", "This STEP file has no solid parts.")
@@ -145,9 +173,9 @@ def read_step(path: str) -> tuple[TDocStd_Document, str]:
 
 def save_copy(doc: TDocStd_Document, folder: str) -> None:
     """Save the assembly copy into folder. Call before meshing, so that no triangles are saved."""
-    path = TCollection_ExtendedString(os.path.join(folder, COPY_FILES[0]), True)
-    if _app().SaveAs(doc, path) != PCDM_StoreStatus.PCDM_SS_OK:
-        raise ImportProblem("export", _SAVE_FAILED)
+    path = os.path.join(folder, COPY_FILES[0])
+    if _app().SaveAs(doc, TCollection_ExtendedString(path, True)) != PCDM_StoreStatus.PCDM_SS_OK:
+        raise _write_failed(path)
 
 
 def open_copy(folder: str) -> TDocStd_Document:
@@ -186,7 +214,7 @@ def write_step(doc: TDocStd_Document, path: str) -> None:
         writer.SetNameMode(True)
         writer.SetColorMode(True)
         if not writer.Transfer(doc, STEPControl_AsIs) or writer.Write(path) != IFSelect_RetDone:
-            raise ImportProblem("export", _SAVE_FAILED)
+            raise _write_failed(path)
     finally:
         for name, value in before.items():
             Interface_Static.SetCVal_s(name, value)
@@ -236,7 +264,7 @@ def merge_repeated_values(path: str) -> None:
         except OSError:
             pass
         if isinstance(error, OSError):
-            raise ImportProblem("export", _SAVE_FAILED) from None
+            raise _write_failed(path, error) from None
         raise
 
 
@@ -278,8 +306,11 @@ def write_glb(doc: TDocStd_Document, path: str) -> None:
         doc, IndexedDataMap_TCollection_AsciiString_TCollection_AsciiString(), Message_ProgressRange()
     )
     if not written:
-        raise ImportProblem("export", _SAVE_FAILED)
-    _share_repeated_meshes(path)
+        raise _write_failed(path)
+    try:
+        _share_repeated_meshes(path)
+    except OSError as error:
+        raise _write_failed(path, error) from None
 
 
 def _share_repeated_meshes(path: str) -> None:

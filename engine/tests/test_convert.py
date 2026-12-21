@@ -1,12 +1,16 @@
+import errno
 import json
 import os
 import struct
 from collections import Counter
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from OCP.collections import Sequence_TDF_Label
+from OCP.PCDM import PCDM_StoreStatus
 from OCP.Quantity import Quantity_Color
+from OCP.Standard import Standard_Failure
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDF import TDF_Label
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
@@ -19,11 +23,14 @@ from assemblies import (
     write_no_solids,
     write_three_part_step,
 )
-from ftccad_engine.assembly import COPY_FILES, ImportProblem, open_copy, read_step, save_copy
+from ftccad_engine import assembly
+from ftccad_engine.assembly import COPY_FILES, ImportProblem, open_copy, read_step, save_copy, write_glb
 from ftccad_engine.convert import convert
 from test_worker import worker  # noqa: F401  (the fixture)
 
 DEFLECTION = 0.3  # part sizes come from the model's triangles, so may be this much larger
+SPACE = ("space", "There isn't enough space on this laptop for this file.")
+SAVE_FAILED = ("export", "The file could not be saved.")
 
 
 @pytest.fixture(autouse=True)
@@ -233,3 +240,75 @@ def test_worker_turns_an_import_problem_into_its_error(worker, tmp_path):  # noq
     stages, reply = worker().request_with_stages({"op": "convert", "step": str(step), "out_dir": str(tmp_path)})
     assert stages == ["read"]
     assert reply == {"ok": False, "error": {"kind": "not_step", "message": "This isn't a STEP file.", "line": None}}
+
+
+@pytest.mark.parametrize("failing_step", ["ReadFile", "Transfer"])
+def test_an_occt_failure_while_reading_is_not_step(tmp_path, monkeypatch, failing_step):
+    step = tmp_path / "input.step"
+    write_three_part_step(step)
+
+    class FailingReader(assembly.STEPCAFControl_Reader):
+        pass
+
+    def fail(*_args):
+        raise Standard_Failure("broken")
+
+    setattr(FailingReader, failing_step, fail)
+    monkeypatch.setattr(assembly, "STEPCAFControl_Reader", FailingReader)
+    with pytest.raises(ImportProblem) as problem:
+        read_step(str(step))
+    assert (problem.value.kind, problem.value.message) == ("not_step", "This isn't a STEP file.")
+
+
+def _disk_free(monkeypatch, free: int) -> None:
+    """The disk check sees free bytes left; total and used don't matter."""
+    monkeypatch.setattr(assembly.shutil, "disk_usage", lambda _path: SimpleNamespace(total=10**12, used=0, free=free))
+
+
+@pytest.mark.parametrize(("free", "told"), [(0, SPACE), (10**12, SAVE_FAILED)])
+def test_a_copy_or_model_that_cant_be_written_says_space_only_on_a_full_disk(tmp_path, monkeypatch, free, told):
+    step = tmp_path / "input.step"
+    write_three_part_step(step)
+    doc, _ = read_step(str(step))
+    _disk_free(monkeypatch, free)
+    # OCCT can't write into a missing folder, as on a full disk. (The copy's save would print that it is
+    # missing, so it is told it failed instead.)
+    with pytest.raises(ImportProblem) as problem:
+        write_glb(doc, str(tmp_path / "missing" / "model.glb"))
+    assert (problem.value.kind, problem.value.message) == told
+    monkeypatch.setattr(assembly, "_app", lambda: SimpleNamespace(SaveAs=lambda *_: PCDM_StoreStatus.PCDM_SS_WriteFailure))
+    with pytest.raises(ImportProblem) as problem:
+        save_copy(doc, str(tmp_path))
+    assert (problem.value.kind, problem.value.message) == told
+
+
+@pytest.mark.parametrize(("error", "told"), [(errno.ENOSPC, SPACE), (errno.EDQUOT, SPACE), (errno.EACCES, SAVE_FAILED)])
+def test_a_failed_model_rewrite_says_space_only_on_a_full_disk(tmp_path, monkeypatch, error, told):
+    step = tmp_path / "input.step"
+    write_three_part_step(step)
+
+    def fail(_path):
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(assembly, "_share_repeated_meshes", fail)
+    with pytest.raises(ImportProblem) as problem:
+        convert(str(step), str(tmp_path), lambda _stage: None)
+    assert (problem.value.kind, problem.value.message) == told
+
+
+def test_worker_tells_a_full_disk_as_space(worker, tmp_path):  # noqa: F811
+    # Loaded by Python before the worker starts: the convert fails as on a full disk.
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(
+        "import errno, os\n"
+        "from ftccad_engine import convert\n"
+        "def full(*_args):\n"
+        "    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))\n"
+        "convert.convert = full\n"
+    )
+    path = os.pathsep.join(filter(None, [str(hook), os.environ.get("PYTHONPATH")]))
+    stages, reply = worker(env_extra={"PYTHONPATH": path}).request_with_stages(
+        {"op": "convert", "step": str(tmp_path / "input.step"), "out_dir": str(tmp_path)}
+    )
+    assert reply == {"ok": False, "error": {"kind": SPACE[0], "message": SPACE[1], "line": None}}
