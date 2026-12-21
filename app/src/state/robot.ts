@@ -60,7 +60,7 @@ const isPlace = (values: Vec3, limit: number) =>
   values.length === 3 && values.every((n) => Number.isFinite(n) && -limit <= n && n <= limit);
 
 /** "Robot 12-20-26" for "C:\robots\Robot 12-20-26.STEP". */
-const fileStem = (path: string) => (path.split(/[\\/]/).pop() ?? path).replace(/\.(step|stp)$/i, "");
+export const fileStem = (path: string) => (path.split(/[\\/]/).pop() ?? path).replace(/\.(step|stp)$/i, "");
 
 /** Errors of the server's requests are told in its words. */
 const asEngineError = (error: unknown): EngineError =>

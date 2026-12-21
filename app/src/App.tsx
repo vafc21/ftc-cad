@@ -3,6 +3,7 @@ import "./App.css";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { Design, type ExportState, type View } from "./components/Design";
 import { Icon, Mark } from "./components/Icons";
+import { chooseStepFile } from "./components/ImportProgress";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { JoinDialog, shownAddress } from "./components/JoinDialog";
 import { CHANGE_READY, ProjectMenu } from "./components/ProjectMenu";
@@ -15,7 +16,7 @@ import plate from "./lib/plate.py?raw";
 import * as robotFiles from "./lib/robotFiles";
 import { laptopNameFor } from "./lib/team";
 import { Updates, openReleasePage } from "./lib/updates";
-import { RobotEditor } from "./state/robot";
+import { RobotEditor, fileStem } from "./state/robot";
 import { type SessionState, isBusy, shownSource } from "./state/session";
 import { Workspace, openSession, whyNotHere } from "./state/workspace";
 
@@ -113,6 +114,8 @@ export function App() {
           onRefresh={() => void workspace.refreshProjects()}
           onCreated={focusMessage}
           whyNotCreate={whyNotHere(state, "make_project")}
+          onNewRobot={() => newRobot(workspace, robots)}
+          whyNotNewRobot={whyNotHere(state, "make_robot")}
         />
         {/* Always there, so that screen readers read out the line when it comes. It gives way first, cut
             with "…": the project's name and Download stay. */}
@@ -240,6 +243,20 @@ function robotOf(robots: Map<string, RobotEditor>, id: string, workspace: Worksp
     robots.set(id, robot);
   }
   return robot;
+}
+
+/**
+ * Asks for a STEP file, makes a robot project named after it, which opens, and imports the file into it.
+ * Returns what is wrong, in words; closing the dialog without a file is not.
+ */
+async function newRobot(workspace: Workspace, robots: Map<string, RobotEditor>): Promise<string | null> {
+  const path = await chooseStepFile().catch((error: unknown) => void console.error(error));
+  if (!path) return null;
+  const made = await workspace.createRobot(fileStem(path));
+  if ("problem" in made) return made.problem;
+  // The editor tells its own failures and progress on the robot's screen.
+  robotOf(robots, made.id, workspace).importFile(path).catch((error: unknown) => console.error(error));
+  return null;
 }
 
 /** The release page, in the browser. */

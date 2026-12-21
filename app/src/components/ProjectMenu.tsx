@@ -23,16 +23,21 @@ interface Props {
   onCreated?: () => void;
   /** Why this person's position can't make a project, or `null`. */
   whyNotCreate?: string | null;
+  /** Asks for a STEP file and makes a robot project of it. Returns what is wrong, in words. */
+  onNewRobot: () => Promise<string | null>;
+  /** Why this person's position can't make a robot project, or `null`. */
+  whyNotNewRobot: string | null;
 }
 
 /** The name of the open project. It opens a list of all projects, where a new one can be made. */
 export function ProjectMenu(props: Props) {
-  const { title, version, openId, projects, canUse, isSetUp, onOpen, onCreate, onRefresh, onCreated } = props;
+  const { title, version, openId, projects, canUse, isSetUp, onOpen, onCreate, onRefresh, onCreated, onNewRobot, whyNotNewRobot } = props;
   const why = props.whyNotCreate ?? null;
   const menu = useRef<HTMLDivElement>(null);
   const [name, setName] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
+  const [isMakingRobot, setIsMakingRobot] = useState(false);
   const blocked = !canUse || why !== null;
   const listSaid = !isSetUp
     ? "Set up the server in Settings to see your projects."
@@ -41,6 +46,8 @@ export function ProjectMenu(props: Props) {
       : "The list of projects is on the server, which can't be reached.";
   const reason = why ? "new-project-why" : !canUse ? "projects-offline" : null;
   const cannotCreate = blocked || isCreating || !name.trim();
+  const robotReason = whyNotNewRobot ? "new-robot-why" : !canUse ? "projects-offline" : null;
+  const cannotMakeRobot = robotReason !== null || isMakingRobot;
 
   async function open(id: string) {
     const problem = await onOpen(id);
@@ -59,6 +66,15 @@ export function ProjectMenu(props: Props) {
     setName("");
     menu.current?.hidePopover();
     onCreated?.();
+  }
+
+  async function newRobot() {
+    if (cannotMakeRobot) return;
+    setIsMakingRobot(true);
+    const problem = await onNewRobot();
+    setIsMakingRobot(false);
+    setProblem(problem);
+    if (problem === null) menu.current?.hidePopover();
   }
 
   /** Changes that wait in projects that are not open, which the user would not see. */
@@ -139,6 +155,15 @@ export function ProjectMenu(props: Props) {
         {why && (
           <p className="quiet" id="new-project-why">
             {why}
+          </p>
+        )}
+        <button type="button" className="new-robot" aria-disabled={cannotMakeRobot || undefined}
+          aria-describedby={robotReason ?? undefined} onClick={() => void newRobot()}>
+          <Icon name="import" />New robot from a STEP file
+        </button>
+        {whyNotNewRobot && (
+          <p className="quiet" id="new-robot-why">
+            {whyNotNewRobot}
           </p>
         )}
         {problem && (

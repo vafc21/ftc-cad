@@ -1,3 +1,4 @@
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { commands, page, userEvent } from "vitest/browser";
@@ -41,12 +42,19 @@ const projects: ProjectInfo[] = [
 
 let plate: ArrayBuffer;
 let shown: Record<string, ItemView>;
+/** The file dialog of Import: the path chosen, or `null` when it is closed without one. */
+const openDialog = vi.fn<(args: unknown) => string | null>();
 
 beforeEach(async () => {
   await commands.setTheme("light");
   await page.viewport(1366, 768);
   vi.spyOn(Date, "now").mockReturnValue(NOW);
   plate = await plateGlb();
+  openDialog.mockReset().mockReturnValue(null);
+  mockIPC((command, args) => {
+    if (command === "plugin:dialog|open") return openDialog(args);
+    throw new Error(`unexpected command ${command}`);
+  });
   shown = {
     [robot.id]: { step: "shown", glb: plate, size: [570, 446, 376], isFile: true },
     [intake.id]: { step: "shown", glb: plate, size: [60, 40, 6], isFile: false },
@@ -54,6 +62,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  clearMocks();
   vi.restoreAllMocks();
 });
 
@@ -213,6 +222,134 @@ test("the progress bar shows until the 3D view has placed every item", async () 
   expect(document.querySelector(".progress")).not.toBeNull(); // the models are read after a frame
   await expect.element(page.getByText("Size: 150 x 60 x 6 mm")).toBeVisible();
   expect(document.querySelector(".progress")).toBeNull();
+});
+
+// ---- Import ----
+
+const STEP_PATH = "C:\\robots\\Robot 12-20-26.step";
+const EMPTY: RobotDoc = { robot: 1, items: [] };
+const importing = (stage: NonNullable<RobotState["importing"]>["stage"], seconds: number): RobotState["importing"] => ({
+  name: "Robot 12-20-26",
+  stage,
+  since: NOW - seconds * 1000,
+});
+const importBlock = () => page.getByText("The first open of a big file takes a few minutes.");
+
+test("Import opens the file dialog and imports the chosen file", async () => {
+  openDialog.mockReturnValue(STEP_PATH);
+  const editor = fakeEditor({ doc: EMPTY, kept: EMPTY, views: {} });
+  editor.importFile.mockImplementation(async () => editor.set({ importing: importing("copying", 3) }));
+  await render(editor);
+  await button("Import").click();
+  await vi.waitFor(() => expect(editor.importFile).toHaveBeenCalledExactlyOnceWith(STEP_PATH));
+  expect(openDialog).toHaveBeenCalledExactlyOnceWith({
+    options: {
+      title: "Import a STEP file",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "STEP file", extensions: ["step", "stp"] }],
+    },
+  });
+
+  // Over the 3D view: the stage, the time and the note, with the progress bar.
+  await expect.element(page.getByText("Copying the file · 0:03")).toBeVisible();
+  await expect.element(importBlock()).toBeVisible();
+  expect(document.querySelector(".progress")).not.toBeNull();
+  editor.set({ importing: importing("read", 75) });
+  await expect.element(page.getByText("Reading the STEP file · 1:15")).toBeVisible();
+
+  // One import at a time: Import says what is going on.
+  await expect.element(button("Import")).toHaveAttribute("aria-disabled", "true");
+  await expect.element(button("Import")).toHaveAccessibleDescription("Reading the STEP file");
+  press("Import");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(openDialog).toHaveBeenCalledOnce();
+});
+
+test("closing the dialog without a file does nothing", async () => {
+  const editor = fakeEditor();
+  await render(editor);
+  await button("Import").click();
+  await vi.waitFor(() => expect(openDialog).toHaveBeenCalledOnce());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(editor.importFile).not.toHaveBeenCalled();
+  expect(importBlock().query()).toBeNull();
+  expect(page.getByRole("alert").query()).toBeNull();
+  await expect.element(button("Import")).not.toHaveAttribute("aria-disabled");
+});
+
+test("Cancel during import keeps nothing and adds no item", async () => {
+  const editor = fakeEditor({ doc: EMPTY, kept: EMPTY, views: {}, importing: importing("model", 134) });
+  editor.cancelImport.mockImplementation(() => editor.set({ importing: null }));
+  await render(editor);
+  await expect.element(page.getByText("Making the 3D model · 2:14")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  expect(editor.cancelImport).toHaveBeenCalledOnce();
+  await expect.element(importBlock()).not.toBeInTheDocument();
+  await expect.element(page.getByText("0 items", { exact: true })).toBeVisible();
+  expect(page.getByRole("list").query()).toBeNull();
+  expect(document.querySelector(".message")).toBeNull();
+  expect(document.querySelector(".progress")).toBeNull();
+  expect(button("Keep").query()).toBeNull(); // nothing changed
+  await expect.element(button("Import")).toHaveFocus(); // where the import began
+});
+
+test("an inch file says so after import", async () => {
+  openDialog.mockReturnValue(STEP_PATH);
+  const editor = fakeEditor({ doc: EMPTY, kept: EMPTY, views: {} });
+  editor.importFile.mockImplementation(async () => {
+    editor.set({ importing: importing("model", 40) });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const inches = "This file was in inches, so the app turned it into millimetres.";
+    editor.set({ importing: null, doc: { robot: 1, items: [robot] }, views: { [robot.id]: shown[robot.id] }, notice: { text: inches, isProblem: false } });
+  });
+  await render(editor);
+  await button("Import").click();
+  const notice = page.getByRole("status").filter({ hasText: "This file was in inches, so the app turned it into millimetres." });
+  await expect.element(notice).toBeVisible();
+  await expect.element(button("Robot 12-20-26 · 570 x 446 x 376 mm")).toBeVisible();
+  expect(importBlock().query()).toBeNull();
+  await notice.getByRole("button", { name: "Close" }).click();
+  await expect.element(notice).not.toBeInTheDocument();
+});
+
+test.for([
+  "This isn't a STEP file.",
+  "This file is over 500 MB, the largest the app takes.",
+  "This STEP file has no solid parts.",
+  "Opening this file needs more memory than this laptop could give. Close other programs and try again.",
+])("a refused file shows one sentence: %s", async (sentence) => {
+  openDialog.mockReturnValue(STEP_PATH);
+  const editor = fakeEditor({ doc: EMPTY, kept: EMPTY, views: {} });
+  editor.importFile.mockImplementation(async () => editor.set({ importing: null, notice: { text: sentence, isProblem: true } }));
+  await render(editor);
+  await button("Import").click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent(sentence);
+  expect(page.getByRole("alert").all()).toHaveLength(1);
+  expect(page.getByText(sentence).all()).toHaveLength(1);
+  await expect.element(page.getByText("0 items", { exact: true })).toBeVisible();
+  await page.getByRole("alert").getByRole("button", { name: "Close" }).click();
+  await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+});
+
+test.for(["light", "dark"] as const)("import progress fits 911 x 480 in %s, and Cancel is reached by keyboard", async (theme) => {
+  await commands.setTheme(theme);
+  await page.viewport(911, 480);
+  const editor = fakeEditor({ importing: importing("save", 61) });
+  await render(editor);
+  await expect.element(page.getByText("Saving a fast copy · 1:01")).toBeVisible();
+  const cancel = page.getByRole("button", { name: "Cancel" });
+  for (const element of [importBlock().element(), cancel.element(), button("Import").element()]) {
+    expect(isInside(element, 911, 480)).toBe(true);
+  }
+  const root = document.documentElement;
+  expect([root.scrollWidth, root.scrollHeight]).toEqual([911, 480]);
+  button("Import").element().focus();
+  // After Add a subsystem and the 3D view's own controls, before the items.
+  for (let tabs = 0; tabs < 5 && document.activeElement !== cancel.element(); tabs++) await userEvent.keyboard("{Tab}");
+  await expect.element(cancel).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(editor.cancelImport).toHaveBeenCalledOnce();
 });
 
 test("a builder sees every change control greyed with the reason", async () => {

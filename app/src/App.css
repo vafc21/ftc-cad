@@ -326,7 +326,8 @@ details[open] > summary .i-next { rotate: 90deg; }
 }
 .menu label { min-width: 0; flex: 1; }
 .menu form button { min-height: 33px; }
-.menu #projects-offline:not(:first-child), #new-project-why { margin-top: 8px; }
+.menu #projects-offline:not(:first-child), #new-project-why, #new-robot-why { margin-top: 8px; }
+.menu .new-robot { width: 100%; margin-top: 8px; }
 @supports (left: anchor(--project left)) {
   .top .menu#projects { left: anchor(--project left); }
 }
@@ -399,6 +400,19 @@ details[open] > summary .i-next { rotate: 90deg; }
   border-radius: var(--button);
 }
 .starting { display: grid; justify-items: center; gap: 12px; color: var(--quiet); }
+/* A STEP file being imported: over the robot's items too, so it stays readable on a model. */
+.starting.importing {
+  z-index: 1;
+  gap: 8px;
+  padding: 14px 18px;
+  border: 1px solid var(--frame);
+  background: var(--raised);
+  box-shadow: var(--floating);
+  color: var(--text);
+  text-align: center;
+}
+.importing p:first-child { font-weight: 600; font-variant-numeric: tabular-nums; }
+.importing .quiet { font-size: 12px; }
 .parts {
   top: var(--pad);
   left: calc(var(--gap) + var(--pad));

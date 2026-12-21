@@ -18,6 +18,11 @@ const save = vi.fn();
 const exportStep = vi.fn();
 /** The Rust command that runs a subsystem's kept version for a robot. */
 const placedModel = vi.fn();
+/** The file dialog of New robot from a STEP file, and the Rust commands that import the file. */
+const openDialog = vi.fn();
+const importRobotFile = vi.fn();
+const convertRobotFile = vi.fn();
+const robotFileModel = vi.fn();
 /** Stand-ins for the Rust commands check_for_updates and open_release_page. */
 const checkUpdates = vi.fn<() => Promise<UpdateCheck>>();
 const openReleasePage = vi.fn();
@@ -47,6 +52,10 @@ beforeEach(async () => {
   save.mockReset().mockResolvedValue(null);
   exportStep.mockReset().mockResolvedValue(null);
   placedModel.mockReset().mockImplementation(() => answer(JSON.stringify(REPORT), glb));
+  openDialog.mockReset().mockResolvedValue(null);
+  importRobotFile.mockReset();
+  convertRobotFile.mockReset();
+  robotFileModel.mockReset();
   checkUpdates.mockReset().mockResolvedValue({ kind: "newest", version: "0.1.0" });
   openReleasePage.mockReset().mockResolvedValue(null);
   runDesign.mockReset().mockImplementation(({ source }) => {
@@ -60,6 +69,11 @@ beforeEach(async () => {
     if (command === "plugin:dialog|save") return save(args);
     if (command === "export_step") return exportStep(args);
     if (command === "placed_model") return placedModel(args);
+    if (command === "plugin:dialog|open") return openDialog(args);
+    if (command === "import_robot_file") return importRobotFile(args);
+    if (command === "convert_robot_file") return convertRobotFile(args);
+    if (command === "robot_file_state") return "ready"; // the import has just converted it
+    if (command === "robot_file_model") return robotFileModel(args);
     if (command === "plugin:window|set_title") return void titles.push(args.value);
     if (command === "check_for_updates") return checkUpdates();
     if (command === "open_release_page") return openReleasePage(args);
@@ -922,4 +936,44 @@ test("after a robot Keep conflict, Get latest opens the newest version and the p
   await expect.element(atX).toHaveValue("50");
   await expect.element(projectButton).toHaveTextContent("Robot version 2");
   expect(robotProject().versions).toHaveLength(2);
+});
+
+test("New robot from a STEP file makes a robot named after the file and imports it", async () => {
+  const sha256 = "ab".repeat(32);
+  const report = { units: "mm", total_size: [60, 40, 6], solids: 1, parts: [], parts_cut: 0 };
+  openDialog.mockResolvedValue("C:\\robots\\Robot 12-20-26.step");
+  const copied = Promise.withResolvers<unknown>();
+  importRobotFile.mockReturnValue(copied.promise);
+  convertRobotFile.mockResolvedValue(report);
+  robotFileModel.mockImplementation(async () => answer(JSON.stringify(report), await plateGlb()));
+  await opened();
+  await projectButton.click();
+  await menu.getByRole("button", { name: "New robot from a STEP file" }).click();
+
+  await expect.element(projectButton).toHaveTextContent("Robot 12-20-26 version 1");
+  await expect.element(menu).not.toBeInTheDocument();
+  const made = server.projects.find(({ name }) => name === "Robot 12-20-26");
+  expect(made).toMatchObject({ kind: "robot", versions: ['{"robot": 1, "items": []}'] });
+  expect(openDialog).toHaveBeenCalledExactlyOnceWith({
+    options: { title: "Import a STEP file", multiple: false, directory: false, filters: [{ name: "STEP file", extensions: ["step", "stp"] }] },
+  });
+  expect(importRobotFile).toHaveBeenCalledExactlyOnceWith({ path: "C:\\robots\\Robot 12-20-26.step" });
+  await expect.element(page.getByText(/^Copying the file · \d:\d\d$/)).toBeVisible();
+
+  copied.resolve({ sha256, name: "Robot 12-20-26", bytes: 1000, wasNew: true });
+  await expect.element(page.getByRole("button", { name: "Robot 12-20-26 · 60 x 40 x 6 mm" })).toBeVisible();
+  expect(convertRobotFile).toHaveBeenCalledWith(expect.objectContaining({ projectId: made!.id, sha256 }));
+  await expect.element(robotMain.getByRole("button", { name: "Keep", exact: true })).toBeVisible(); // not kept yet
+});
+
+test("New robot from a STEP file does nothing when the dialog is closed without a file", async () => {
+  await opened();
+  const before = server.projects.length;
+  await projectButton.click();
+  await menu.getByRole("button", { name: "New robot from a STEP file" }).click();
+  await vi.waitFor(() => expect(openDialog).toHaveBeenCalledOnce());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(server.projects).toHaveLength(before);
+  expect(importRobotFile).not.toHaveBeenCalled();
+  await expect.element(projectButton).toHaveTextContent("Claw version 1");
 });
