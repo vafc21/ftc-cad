@@ -595,7 +595,8 @@ test("the list's New project follows the position the server sends", async () =>
   expect(menu.getByText(why).query()).toBeNull();
 });
 
-test("Team, before Settings, opens over the 3D view, and Escape gives the focus back to it", async () => {
+test.for(["", " in a wide font"])("Team, before Settings, opens over the 3D view%s, and Escape gives the focus back to it", async (font) => {
+  if (font) inWideFont();
   await page.viewport(911, 480);
   await opened();
   const team = page.getByRole("button", { name: "Team", exact: true });
