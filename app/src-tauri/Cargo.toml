@@ -23,8 +23,9 @@ sha2 = "0.11"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 # TLS only for the update check, which Rust sends itself (src/updates.rs). The window's own
-# requests stay limited to the server's address, see capabilities/main.json.
-tauri-plugin-http = { version = "2", default-features = false, features = ["rustls-tls"] }
+# requests stay limited to the server's address, see capabilities/main.json. `blocking` for the
+# robot's STEP files, which Rust sends to the server and gets from it (src/transfer.rs).
+tauri-plugin-http = { version = "2", default-features = false, features = ["rustls-tls", "blocking"] }
 # Only from Rust, for the release page: the window has no permission for it.
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"

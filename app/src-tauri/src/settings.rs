@@ -145,6 +145,14 @@ impl Settings {
         }
     }
 
+    /// The server's address and this laptop's key for it, for the requests that Rust sends
+    /// itself. `None` until the laptop has joined, and while the key can't be used.
+    pub(crate) fn server_and_key(&self) -> Option<(String, String)> {
+        let server = lock(&self.saved).server.clone()?;
+        let key = self.keys.read().ok()??;
+        Some((server, key))
+    }
+
     fn save_name(&self, typed: &str) -> Result<Loaded, String> {
         let name = check_name(typed)?;
         let mut saved = lock(&self.saved);
@@ -1265,6 +1273,18 @@ mod tests {
         assert!(settings.finish_join(URL, &elsewhere.key_hash).is_err());
         assert_eq!(settings.load().key.as_deref(), Some(key.as_str()));
         assert_eq!(settings.load().url.as_deref(), Some(URL));
+    }
+
+    #[test]
+    fn rust_s_own_requests_get_the_server_and_the_key_only_after_a_join() {
+        let computer = Lasting::new();
+        let settings = computer.start();
+        assert!(settings.server_and_key().is_none());
+        let key = joined(&settings, "100.101.102.103", CODE);
+        let (url, got) = settings.server_and_key().unwrap();
+        assert_eq!((url.as_str(), got), (URL, key));
+        settings.forget_key().unwrap();
+        assert!(settings.server_and_key().is_none());
     }
 
     #[test]
