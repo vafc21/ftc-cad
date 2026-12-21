@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import struct
 
 from build123d import Vector
@@ -49,6 +50,9 @@ ANGULAR_DEFLECTION = 0.5  # radians
 _FORMAT = "BinXCAF"
 _UNIT_NAMES = {"MILLIMETRE": "mm", "INCH": "in", "METRE": "m"}
 _SAVE_FAILED = "The file could not be saved."
+# Names some CAD exports give every body (Onshape via HOOPS writes "0"); the instance then has the real name.
+_GENERIC_NAMES = {"", "COMPOUND", "SOLID", "SHELL"}
+_OCCURRENCE = re.compile(r"\s*(<[0-9]+>|\([0-9]+\))$")  # "Roller Shim <3>", "Roller Shim (3)"
 
 
 class ImportProblem(Exception):
@@ -182,8 +186,8 @@ def _share_repeated_meshes(path: str) -> None:
         file.write(rest)
 
 
-def _add(box: Bnd_Box, shape) -> None:
-    BRepBndLib.AddOptimal_s(shape, box, False, False)  # exact geometry, not the mesh
+def _add_exact(box: Bnd_Box, shape) -> None:
+    BRepBndLib.AddOptimal_s(shape, box, False, False)  # the geometry, not the mesh
 
 
 def _size(box: Bnd_Box) -> list[float]:
@@ -193,25 +197,42 @@ def _size(box: Bnd_Box) -> list[float]:
     return _vec(Vector(high.X() - low.X(), high.Y() - low.Y(), high.Z() - low.Z()))
 
 
-def _shape_size(shape) -> list[float]:
+def _meshed_size(shape) -> list[float]:
+    """From the model's triangles, so call after write_glb: fast, and up to the deflection too large."""
     box = Bnd_Box()
-    _add(box, shape)
+    BRepBndLib.Add_s(shape, box, True)
     return _size(box)
 
 
-def _name(label: TDF_Label) -> str:
+def _label_name(label: TDF_Label | None) -> str:
+    """The label's name; "" when it has none, or only the "=>[0:1:1:2]" that XCAF makes up for an instance."""
     name = TDataStd_Name()
-    if label.FindAttribute(TDataStd_Name.GetID_s(), name):
-        return name.Get().ToExtString()
-    return "Unnamed part"
+    if label is None or not label.FindAttribute(TDataStd_Name.GetID_s(), name):
+        return ""
+    text = name.Get().ToExtString()
+    return "" if text.startswith("=>[") else text
 
 
-def _count_parts(label: TDF_Label, counts: dict[str, list]) -> None:
-    """Add each simple shape met in label's expanded tree to counts (entry -> [label, times])."""
+def _is_generic(name: str) -> bool:
+    return name.strip().upper() in _GENERIC_NAMES or name.strip().isdecimal()
+
+
+def _part_name(shape: TDF_Label, instance: TDF_Label | None) -> str:
+    """The shape's own name; if that is generic, the name of its first instance without " <3>" or " (3)"."""
+    own = _label_name(shape)
+    if _is_generic(own):
+        from_instance = _OCCURRENCE.sub("", _label_name(instance)).strip()
+        if from_instance:
+            return from_instance
+    return own or "Unnamed part"
+
+
+def _count_parts(label: TDF_Label, counts: dict[str, list], instance: TDF_Label | None = None) -> None:
+    """Add each simple shape met in label's expanded tree to counts (entry -> [label, first instance, times])."""
     if XCAFDoc_ShapeTool.IsReference_s(label):
         referred = TDF_Label()
         XCAFDoc_ShapeTool.GetReferredShape_s(label, referred)
-        _count_parts(referred, counts)
+        _count_parts(referred, counts, label)
     elif XCAFDoc_ShapeTool.IsAssembly_s(label):
         components = Sequence_TDF_Label()
         XCAFDoc_ShapeTool.GetComponents_s(label, components, False)
@@ -220,23 +241,31 @@ def _count_parts(label: TDF_Label, counts: dict[str, list]) -> None:
     else:
         entry = TCollection_AsciiString()
         TDF_Tool.Entry_s(label, entry)
-        counts.setdefault(entry.ToCString(), [label, 0])[1] += 1
+        counts.setdefault(entry.ToCString(), [label, instance, 0])[2] += 1
 
 
 def report(doc: TDocStd_Document, units: str) -> dict:
-    """Units, total size, number of solids (every repeat counted) and the parts list, sorted by name then size."""
+    """Units, total size, number of solids (every repeat counted) and the parts list, sorted by name then size.
+
+    Call after write_glb: part sizes come from its triangles (within LINEAR_DEFLECTION; exact boxes of the
+    real robot's parts took 27 s). The total size stays exact (53 s on the real robot).
+    """
     total, solids, counts = Bnd_Box(), 0, {}
     for label in _free_labels(doc):
         shape = XCAFDoc_ShapeTool.GetShape_s(label)
-        _add(total, shape)
+        _add_exact(total, shape)
         explorer = TopExp_Explorer(shape, TopAbs_SOLID)
         while explorer.More():
             solids += 1
             explorer.Next()
         _count_parts(label, counts)
     parts = [
-        {"name": _name(label), "size": _shape_size(XCAFDoc_ShapeTool.GetShape_s(label)), "count": count}
-        for label, count in counts.values()
+        {
+            "name": _part_name(label, instance),
+            "size": _meshed_size(XCAFDoc_ShapeTool.GetShape_s(label)),
+            "count": count,
+        }
+        for label, instance, count in counts.values()
     ]
     return {
         "units": units,

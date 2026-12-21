@@ -80,6 +80,26 @@ def write_three_part_step(path) -> None:
     _write(doc, path)
 
 
+def write_generic_names(path, shape_name="COMPOUND", instance_names=("Roller Shim <1>", "Roller Shim <2>")) -> None:
+    """"Rollers": one body named shape_name (generic, as some CAD exports write), used once per instance name."""
+    doc, shapes = _new_doc()
+    root = shapes.NewShape()
+    _name(root, "Rollers")
+    roller = shapes.AddShape(Box(10, 10, 4).wrapped, False)
+    # OCCT writes a name of its own for an unnamed product, so an empty name is put in afterwards.
+    _name(roller, shape_name or "NO NAME")
+    for i, instance_name in enumerate(instance_names):
+        _name(shapes.AddComponent(root, roller, _at(20 * i, 0, 0)), instance_name)
+    shapes.UpdateAssemblies()
+    _write(doc, path)
+    if not shape_name:
+        with open(path, encoding="utf-8") as file:
+            text = file.read()
+        assert "PRODUCT('NO NAME','NO NAME'" in text
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(text.replace("PRODUCT('NO NAME','NO NAME'", "PRODUCT('',''"))
+
+
 def write_inch_cube(path) -> None:
     """A 25.4 mm cube in a file whose length unit is the inch."""
     doc, shapes = _new_doc()

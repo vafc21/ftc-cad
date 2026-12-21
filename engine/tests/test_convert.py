@@ -16,10 +16,19 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-from assemblies import quiet_occt, write_broken_step, write_inch_cube, write_no_solids, write_three_part_step
+from assemblies import (
+    quiet_occt,
+    write_broken_step,
+    write_generic_names,
+    write_inch_cube,
+    write_no_solids,
+    write_three_part_step,
+)
 from ftccad_engine.assembly import COPY_FILES, ImportProblem, open_copy
 from ftccad_engine.convert import convert
 from test_worker import worker  # noqa: F401  (the fixture)
+
+DEFLECTION = 0.3  # part sizes come from the model's triangles, so may be this much larger
 
 
 @pytest.fixture(autouse=True)
@@ -99,9 +108,34 @@ def test_three_parts_report_counts_repeats_once(converted):
     assert report["units"] == "mm"
     assert report["solids"] == 3
     assert report["total_size"] == pytest.approx([120, 60, 22.5], abs=1e-3)
-    assert report["parts"] == [{"name": "Base plate", "size": [100, 60, 5], "count": 1},
-                               {"name": "Wheel", "size": [40, 40, 10], "count": 2}]  # sorted by name
+    assert [(part["name"], part["count"]) for part in report["parts"]] == [("Base plate", 1), ("Wheel", 2)]  # by name
+    sizes = [part["size"] for part in report["parts"]]
+    assert sizes == [pytest.approx([100, 60, 5], abs=DEFLECTION), pytest.approx([40, 40, 10], abs=DEFLECTION)]
+    assert all(low >= exact for size, ideal in zip(sizes, [[100, 60, 5], [40, 40, 10]])
+               for low, exact in zip(size, ideal))  # never smaller than the part
     assert stages == ["read", "save", "model"]
+
+
+@pytest.mark.parametrize("shape_name, instance_names", [
+    ("COMPOUND", ("Roller Shim <1>", "Roller Shim <2>")),
+    ("0", ("Roller Shim (1)", "Roller Shim (2)")),
+    ("", ("Roller Shim <1>", "Roller Shim <2>")),
+    ("SOLID", ("Roller Shim", "Roller Shim")),
+    ("SHELL", ("Roller Shim <1>", "Roller Shim <2>")),
+    ("12", ("Roller Shim <1>", "Roller Shim <2>")),
+])
+def test_a_generic_part_name_gives_way_to_its_instance_name(tmp_path, shape_name, instance_names):
+    step = tmp_path / "input.step"
+    write_generic_names(step, shape_name, instance_names)
+    report = convert(str(step), str(tmp_path), lambda _stage: None)
+    assert [(part["name"], part["count"]) for part in report["parts"]] == [("Roller Shim", 2)]
+
+
+def test_a_real_part_name_is_kept_over_its_instance_name(tmp_path):
+    step = tmp_path / "input.step"
+    write_generic_names(step, "Roller Shim 3 mm", ("Shim <1>", "Shim <2>"))
+    report = convert(str(step), str(tmp_path), lambda _stage: None)
+    assert [(part["name"], part["count"]) for part in report["parts"]] == [("Roller Shim 3 mm", 2)]
 
 
 def test_the_copy_reopens_with_names_colours_and_one_wheel_body(converted):
@@ -182,7 +216,9 @@ def test_worker_convert_sends_stages_then_one_reply(worker, tmp_path):  # noqa: 
     write_three_part_step(step)
     stages, reply = worker().request_with_stages({"op": "convert", "step": str(step), "out_dir": str(tmp_path)})
     assert stages == ["read", "save", "model"] and reply["ok"] is True
-    assert reply["report"]["parts"][1] == {"name": "Wheel", "size": [40, 40, 10], "count": 2}
+    wheel = reply["report"]["parts"][1]
+    assert (wheel["name"], wheel["count"]) == ("Wheel", 2)
+    assert wheel["size"] == pytest.approx([40, 40, 10], abs=DEFLECTION)
     assert sorted(os.listdir(tmp_path)) == sorted(["input.step", "model.glb", *COPY_FILES])
 
 
