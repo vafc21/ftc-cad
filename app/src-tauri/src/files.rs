@@ -11,6 +11,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -27,6 +29,12 @@ pub const SOURCE_FILE: &str = "source.sha256";
 const STAMP_FILE: &str = "engine.txt";
 /// In the names of files and folders that are not complete yet.
 const PART: &str = ".part";
+/// How long a folder is tried again while it can't be renamed or removed: on Windows that fails
+/// while any file in it is open, as a virus scanner does with new files for a moment. The pause
+/// doubles from the first to the longest.
+const DENIED_FOR: Duration = Duration::from_secs(2);
+const FIRST_PAUSE: Duration = Duration::from_millis(25);
+const LONGEST_PAUSE: Duration = Duration::from_millis(400);
 
 // `ENGINE_FILES`: each Python file of the engine and its lock file, by name. See build.rs.
 include!(concat!(env!("OUT_DIR"), "/engine_files.rs"));
@@ -321,16 +329,29 @@ impl PartFolder {
 
     /// Writes `engine.txt` and the `extra` files (name, text), and puts the folder in place of
     /// an older one.
-    pub fn finish(mut self, extra: &[(&str, &str)]) -> io::Result<PathBuf> {
+    pub fn finish(self, extra: &[(&str, &str)]) -> io::Result<PathBuf> {
+        self.finish_with(extra, &mut |from, to| fs::rename(from, to))
+    }
+
+    fn finish_with(
+        mut self,
+        extra: &[(&str, &str)],
+        rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<PathBuf> {
         for (name, text) in extra {
             fs::write(self.path.join(name), text)?;
         }
         fs::write(self.path.join(STAMP_FILE), engine_stamp())?;
-        match remove(&self.target) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        fs::rename(&self.path, &self.target)?;
+        retry_while_denied(
+            || {
+                match remove(&self.target) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+                rename(&self.path, &self.target)
+            },
+            &mut thread::sleep,
+        )?;
         self.finished = true;
         Ok(self.target.clone())
     }
@@ -340,6 +361,27 @@ impl Drop for PartFolder {
     fn drop(&mut self) {
         if !self.finished {
             let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Runs `step` again after a `pause` while it fails with access denied, for up to `DENIED_FOR`.
+fn retry_while_denied<T>(
+    mut step: impl FnMut() -> io::Result<T>,
+    pause: &mut dyn FnMut(Duration),
+) -> io::Result<T> {
+    let (mut next, mut waited) = (FIRST_PAUSE, Duration::ZERO);
+    loop {
+        match step() {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && waited < DENIED_FOR =>
+            {
+                let this = next.min(DENIED_FOR - waited);
+                pause(this);
+                waited += this;
+                next = (next * 2).min(LONGEST_PAUSE);
+            }
+            result => return result,
         }
     }
 }
@@ -390,4 +432,77 @@ pub(crate) fn cant_read() -> EngineError {
         "read",
         "The app can't read that file. Check that it isn't open in another program.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A step that is denied `denials` times, then does what it does. Also returns the pauses.
+    fn run(denials: usize, then: io::Result<u8>) -> (io::Result<u8>, Vec<Duration>, usize) {
+        let (mut tries, mut pauses) = (0, Vec::new());
+        let result = retry_while_denied(
+            || {
+                tries += 1;
+                if tries <= denials {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                match &then {
+                    Ok(value) => Ok(*value),
+                    Err(error) => Err(error.kind().into()),
+                }
+            },
+            &mut |pause| pauses.push(pause),
+        );
+        (result, pauses, tries)
+    }
+
+    #[test]
+    fn a_step_that_is_denied_for_a_moment_is_tried_again() {
+        let (result, pauses, tries) = run(3, Ok(7));
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(tries, 4);
+        assert_eq!(pauses.len(), 3);
+        assert!(pauses.windows(2).all(|two| two[0] <= two[1]), "{pauses:?}");
+    }
+
+    #[test]
+    fn a_step_that_stays_denied_fails_after_about_two_seconds() {
+        let (result, pauses, tries) = run(usize::MAX, Ok(7));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let waited: Duration = pauses.iter().sum();
+        assert!(
+            (Duration::from_millis(1500)..=Duration::from_millis(2500)).contains(&waited),
+            "{waited:?}"
+        );
+        assert_eq!(tries, pauses.len() + 1);
+    }
+
+    #[test]
+    fn other_failures_are_not_tried_again() {
+        let (result, pauses, tries) = run(0, Err(io::ErrorKind::NotFound.into()));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!((pauses.len(), tries), (0, 1));
+    }
+
+    /// As on Windows while a virus scanner holds a new file in the folder.
+    #[test]
+    fn finish_tries_the_rename_again() {
+        let root = tempfile::tempdir().unwrap();
+        let part = PartFolder::new(root.path(), "done").unwrap();
+        fs::write(part.path().join("model.glb"), "model").unwrap();
+        let mut denials = 2;
+        let folder = part
+            .finish_with(&[], &mut |from, to| {
+                if denials > 0 {
+                    denials -= 1;
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            })
+            .unwrap();
+        assert_eq!(folder, root.path().join("done"));
+        assert_eq!(fs::read(folder.join("model.glb")).unwrap(), b"model");
+        assert_eq!(denials, 0);
+    }
 }
