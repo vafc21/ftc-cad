@@ -19,7 +19,8 @@ from pathlib import Path
 
 from . import people
 from .adapters import Adapter, ClaudeAdapter, CodexAdapter
-from .config import DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env
+from .config import DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env, files_dir_of
+from .files import backup_files
 from .launch import Launcher, sudo_launcher
 from .protocol import clean_text
 from .share import ShareBook, _starts_again, shown
@@ -433,7 +434,8 @@ def _parser() -> argparse.ArgumentParser:
     limit = sub.add_parser("limit", help="show how much of each plan's limits FTC CAD may use, or change it")
     limit.add_argument("words", nargs="*", metavar="[PLAN] [PERCENT]",
                        help="PERCENT alone sets both plans; PLAN (claude or gpt) and PERCENT sets one")
-    sub.add_parser("backup", help="save a checked copy of the database; the last 14 are kept")
+    sub.add_parser("backup", help="save a checked copy of the database (the last 14 are kept) and copy the new "
+                                  "STEP files")
     return parser
 
 
@@ -463,7 +465,15 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             if not db_path.exists():   # do not make one just to copy it
                 print("No database yet: nothing to back up.")
                 return 0
-            print(f"Saved {backup_database(db_path, backup_dir_from_env(env), datetime.now(UTC))}.")
+            folder = backup_dir_from_env(env)
+            print(f"Saved {backup_database(db_path, folder, datetime.now(UTC))}.")
+            try:
+                copied = backup_files(files_dir_of(db_path.parent), folder / "files")
+            except OSError as error:
+                print(f"The database was saved, but the STEP files could not be copied: {error}", file=sys.stderr)
+                return 1
+            if copied:
+                print(f"Copied {copied} new file{'' if copied == 1 else 's'} to {folder / 'files'}.")
             return 0
         if args.command == "limit":
             return _limit(_open(db_path), args.words)

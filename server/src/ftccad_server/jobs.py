@@ -60,6 +60,9 @@ RESTARTED = "The server was restarted."
 LOST_CHAT = "The assistant lost its earlier chat for this project. Send your message again."
 NO_REASON = "The assistant stopped without saying why."
 BROKEN = "Something went wrong on the server."
+# A robot's version is a list, not code: the assistant would run it as Python. The AI against the robot comes later
+# (import design section 9).
+ROBOT_NO_AI = "The assistant can't change a robot yet."
 PROGRAMS = {"claude": "Claude Code", "codex": "Codex"}
 
 
@@ -272,6 +275,8 @@ class Jobs:
             raise Refused(str(error)) from None
         except OverflowError:   # a number no database can hold
             raise Refused("No such version.") from None
+        if self._store.project_kind(msg.project_id) == "robot":
+            raise Refused(ROBOT_NO_AI)
         if any(job.start.project_id == msg.project_id for job in self._jobs.values()):
             raise Refused(BUSY)
         # What is known now, without a wait: a job at the share is not even queued. Model ids are the

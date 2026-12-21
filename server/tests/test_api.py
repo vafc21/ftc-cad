@@ -24,13 +24,16 @@ import ftccad_server.jobs as jobs_module
 import ftccad_server.share as share_module
 import ftccad_server.usage as usage_module
 from fake_cli import PLATE, fake_adapters
+from ftccad_server import people
 from ftccad_server.app import create_app, serve
 from ftccad_server.config import ConfigError, Settings
+from ftccad_server.jobs import ROBOT_NO_AI
 from ftccad_server.protocol import (
     ErrorMsg, JobDismiss, JobProposal, JobStart, JobStateMsg, JobStop, JobText, MeMsg, Refusal, ToolCall, dump,
     parse_server,
 )
 from ftccad_server.people import AI_OFF
+from ftccad_server.robots import EMPTY_ROBOT
 from ftccad_server.store import JETSON, Busy, Store
 from ftccad_server.usage import Limit
 from test_jobs import Launches, Messages, good, locked, report_for, running
@@ -441,20 +444,23 @@ async def test_projects_can_be_made_listed_and_read(server):
     async with server.http() as http:
         made = (await http.post("/projects", json={"name": " Greifer 🤖 ", "kind": "robot"})).json()
         start = made["version"].pop("source")
-        assert "def build(s):" in start
+        assert start == EMPTY_ROBOT
         created = made["version"].pop("created_at")
         assert made == {"id": made["id"], "name": "Greifer 🤖", "kind": "robot", "latest": 1, "version": {"n": 1}}
         assert (await http.get("/projects")).json() == [
             {"id": server.project, "name": "claw", "kind": "subsystem", "latest": 1},
             {"id": made["id"], "name": "Greifer 🤖", "kind": "robot", "latest": 1}]
+        placed = robot_list(subsystem_item(server.project, 1))
         kept = await http.post(f"/projects/{made['id']}/versions",
-                               json={"base_version": 1, "source": PLATE, "job_id": None})
+                               json={"base_version": 1, "source": placed, "job_id": None})
         assert (kept.status_code, kept.json()) == (200, {"n": 2})
         newest = (await http.get(f"/projects/{made['id']}")).json()
-        assert newest["latest"] == 2 and newest["version"]["n"] == 2 and newest["version"]["source"] == PLATE
+        assert newest["latest"] == 2 and newest["version"]["n"] == 2 and newest["version"]["source"] == placed
         first = (await http.get(f"/projects/{made['id']}?version=1")).json()
         assert first["latest"] == 2
         assert first["version"] == {"n": 1, "source": start, "created_at": created}
+        subsystem = (await http.get(f"/projects/{server.project}")).json()
+        assert "def build(s):" in subsystem["version"]["source"]   # a subsystem still starts with code
 
 
 @pytest.mark.parametrize("path, status, error", [
@@ -543,6 +549,179 @@ async def test_a_kept_version_names_only_a_job_of_this_project_and_laptop(server
         assert (await http.post(url, json={"base_version": 1, "source": PLATE, "job_id": mine})).json() == {"n": 2}
     kept = server.store.get_version(server.project)
     assert (kept["job_id"], kept["laptop_id"]) == (mine, server.laptop_id())
+
+
+# ---- robot projects: a checked list, changed only by leads and mentors ----
+
+UNREADABLE = "The server can't read this robot list. Update the app."
+NOT_SENT = "The robot's STEP file isn't on the server yet. Press Keep again to send it."
+NO_SUBSYSTEM = "A placed subsystem version isn't on the server."
+NOT_THIS_JOB = "That job is not from this project and laptop."
+ROBOT_STEP = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',(0.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n"
+
+
+def robot_list(*items) -> str:
+    return json.dumps({"robot": 1, "items": list(items)})
+
+
+def file_item(sha256: str, name="Robot 12-20-26") -> dict:
+    return {"id": str(uuid.uuid4()), "kind": "file", "file": sha256, "name": name, "at": [0, 0, 0], "turn": [0, 0, 0]}
+
+
+def subsystem_item(project: str, version: int, name="Intake") -> dict:
+    return {"id": str(uuid.uuid4()), "kind": "subsystem", "project": project, "version": version, "name": name,
+            "at": [0, 120, 40], "turn": [0, 0, 90]}
+
+
+def teammate(server, name: str, position: str) -> str:
+    """Someone with one laptop called `name`."""
+    from test_team_api import person   # it imports this module, so not at the top
+    return person(server, name, position, laptop=name)
+
+
+async def test_a_new_robot_starts_with_an_empty_list(server):
+    teammate(server, "Lea", "lead")
+    async with server.http("Lea") as http:
+        made = (await http.post("/projects", json={"name": "Robot", "kind": "robot"})).json()
+        assert made["version"]["source"] == EMPTY_ROBOT == '{"robot": 1, "items": []}'
+        assert (await http.get(f"/projects/{made['id']}?version=1")).json()["version"]["source"] == EMPTY_ROBOT
+    assert server.store.project_kind(made["id"]) == "robot"
+    assert server.store.project_kind(server.project) == "subsystem"
+
+
+async def test_a_builder_cannot_keep_a_robot(server):
+    robot = server.store.create_project("Robot", "robot")
+    teammate(server, "Ben", "builder")
+    teammate(server, "Noa", "none")
+    teammate(server, "Lea", "lead")
+    url, placed = f"/projects/{robot}/versions", robot_list(subsystem_item(server.project, 1))
+    for laptop, position in (("Ben", "builder"), ("Noa", "none")):
+        async with server.http(laptop) as http:
+            answer = await http.post(url, json={"base_version": 1, "source": placed})
+            assert (answer.status_code, answer.json()) == (403, {"error": people.refusal(position, "change_robot")})
+            assert answer.json()["error"].startswith("Mechanical leads and mentors can change the robot. ")
+    assert server.store.get_version(robot)["n"] == 1
+    async with server.http("Lea") as http:
+        answer = await http.post(url, json={"base_version": 1, "source": placed})
+        assert (answer.status_code, answer.json()) == (200, {"n": 2})
+    async with server.http() as http:   # Vlad, a mentor
+        answer = await http.post(url, json={"base_version": 2, "source": EMPTY_ROBOT})
+        assert (answer.status_code, answer.json()) == (200, {"n": 3})
+    assert server.store.get_version(robot)["source"] == EMPTY_ROBOT
+
+
+@pytest.mark.parametrize("source", [
+    PLATE,
+    '{"robot": 2, "items": []}',
+    '{"robot": 1, "items": [], "name": "Robot"}',
+    '{"robot": 1, "items": [{"id": "x"}]}',
+    '{"robot": 1, "items": [{"kind": []}]}',   # not an error in the server: the same 400
+    '{"robot": 1, "items": [{"kind": {}}]}',
+    "",
+])
+async def test_a_robot_version_must_be_a_valid_list(server, source):
+    robot = server.store.create_project("Robot", "robot")
+    async with server.http() as http:
+        answer = await http.post(f"/projects/{robot}/versions", json={"base_version": 1, "source": source})
+        assert (answer.status_code, answer.json()) == (400, {"error": UNREADABLE})
+    assert server.store.get_version(robot) == {**server.store.get_version(robot, 1), "n": 1}
+    assert [p["latest"] for p in server.store.list_projects() if p["id"] == robot] == [1]
+
+
+async def test_a_robot_keep_needs_its_files_on_the_server(server):
+    robot = server.store.create_project("Robot", "robot")
+    teammate(server, "Lea", "lead")
+    sha = hashlib.sha256(ROBOT_STEP).hexdigest()
+    url, placed = f"/projects/{robot}/versions", robot_list(file_item(sha), subsystem_item(server.project, 1))
+    async with server.http("Lea") as http:
+        answer = await http.post(url, json={"base_version": 1, "source": placed})
+        assert (answer.status_code, answer.json()) == (400, {"error": NOT_SENT})
+        assert server.store.get_version(robot)["n"] == 1
+        sent = await http.put(f"/files/{sha}", content=ROBOT_STEP)
+        assert sent.status_code == 200
+        answer = await http.post(url, json={"base_version": 1, "source": placed})
+        assert (answer.status_code, answer.json()) == (200, {"n": 2})
+        other = hashlib.sha256(b"another robot").hexdigest()   # every file of the list, not only the first
+        answer = await http.post(url, json={"base_version": 2, "source": robot_list(file_item(sha), file_item(other))})
+        assert (answer.status_code, answer.json()) == (400, {"error": NOT_SENT})
+    assert server.store.get_version(robot)["source"] == placed
+
+
+async def test_a_placed_subsystem_must_be_a_kept_subsystem_version(server):
+    robot, other_robot = (server.store.create_project(name, "robot") for name in ("Robot", "Old robot"))
+    url = f"/projects/{robot}/versions"
+    async with server.http() as http:
+        for project, version in ((str(uuid.uuid4()), 1), (other_robot, 1), (server.project, 99),
+                                 (server.project, 2), (server.project, 2**70)):
+            answer = await http.post(url, json={"base_version": 1, "source": robot_list(
+                subsystem_item(server.project, 1), subsystem_item(project, version))})
+            assert (answer.status_code, answer.json()) == (400, {"error": NO_SUBSYSTEM}), (project, version)
+        assert server.store.get_version(robot)["n"] == 1
+        assert (await http.post(f"/projects/{server.project}/versions",
+                                json={"base_version": 1, "source": PLATE})).json() == {"n": 2}
+        placed = robot_list(subsystem_item(server.project, 2), subsystem_item(server.project, 1))
+        answer = await http.post(url, json={"base_version": 1, "source": placed})
+        assert (answer.status_code, answer.json()) == (200, {"n": 2})
+
+
+async def test_a_robot_keep_cannot_name_a_job(server):
+    robot = server.store.create_project("Robot", "robot")
+    mine = str(uuid.uuid4())
+    server.store.add_job(mine, robot, server.laptop_id())   # of this project and laptop: still no
+    async with server.http() as http:
+        for job in (mine, str(uuid.uuid4())):
+            answer = await http.post(f"/projects/{robot}/versions",
+                                     json={"base_version": 1, "source": EMPTY_ROBOT, "job_id": job})
+            assert (answer.status_code, answer.json()) == (400, {"error": NOT_THIS_JOB})
+    assert server.store.get_version(robot)["n"] == 1
+
+
+async def test_a_robot_keep_on_an_old_base_is_a_conflict(server):
+    robot = server.store.create_project("Robot", "robot")
+    async with server.http() as http:
+        url = f"/projects/{robot}/versions"
+        assert (await http.post(url, json={"base_version": 1, "source": EMPTY_ROBOT})).json() == {"n": 2}
+        answer = await http.post(url, json={"base_version": 1, "source": EMPTY_ROBOT})
+        assert (answer.status_code, answer.json()) == (
+            409, {"error": "The project is already at version 2.", "latest": 2})
+
+
+async def test_an_older_robot_with_python_versions_can_get_a_list(server):
+    """A robot made before lists has build123d starter code (and maybe more) as its versions: only what is kept
+    now is checked."""
+    robot = server.store.create_project("Robot", "robot")
+    server.store.keep_version(robot, 1, PLATE, server.laptop_id(), None)
+    async with server.http() as http:
+        answer = await http.post(f"/projects/{robot}/versions", json={"base_version": 2, "source": EMPTY_ROBOT})
+        assert (answer.status_code, answer.json()) == (200, {"n": 3})
+
+
+async def test_subsystem_keeps_are_unchanged(server):
+    teammate(server, "Ben", "builder")
+    teammate(server, "Noa", "none")
+    url = f"/projects/{server.project}/versions"
+    async with server.http("Ben") as http:
+        answer = await http.post(url, json={"base_version": 1, "source": PLATE})
+        assert (answer.status_code, answer.json()) == (200, {"n": 2})
+    async with server.http("Noa") as http:
+        answer = await http.post(url, json={"base_version": 2, "source": PLATE})
+        assert (answer.status_code, answer.json()) == (403, {"error": people.refusal("none", "keep")})
+    async with server.http() as http:   # a subsystem's version is code: a list is not checked as one
+        answer = await http.post(url, json={"base_version": 2, "source": '{"robot": 2}'})
+        assert (answer.status_code, answer.json()) == (200, {"n": 3})
+    assert server.store.get_version(server.project, 2)["source"] == PLATE
+
+
+async def test_the_assistant_is_refused_on_a_robot(server):
+    robot = server.store.create_project("Robot", "robot")
+    async with server.ws() as desk:
+        await desk.send(server.ask(project=robot))
+        assert await desk.error() == ROBOT_NO_AI == "The assistant can't change a robot yet."
+        await desk.send(server.ask())   # a subsystem still has the assistant
+        job = await job_of(desk)
+        assert (await desk.got.end(job)).state == "done"
+    with sqlite3.connect(server.settings.db_path) as db:   # never queued
+        assert db.execute("SELECT COUNT(*) FROM jobs WHERE project_id=?", (robot,)).fetchone() == (0,)
 
 
 async def test_too_much_data_is_refused(server):

@@ -68,7 +68,7 @@ class Settings:
     @property
     def files_dir(self) -> Path:
         """The file store: imported STEP files, once per SHA-256."""
-        return self.data_dir / "files"
+        return files_dir_of(self.data_dir)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -93,12 +93,18 @@ def data_dir_from_env(env: Mapping[str, str]) -> Path:
     return Path(value)
 
 
+def files_dir_of(data_dir: Path) -> Path:
+    """The file store in a data folder."""
+    return data_dir / "files"
+
+
 def mcp_port_from_env(env: Mapping[str, str]) -> int:
     return _number(env, "FTCCAD_MCP_PORT", 8788, 1, 65535)
 
 
 def backup_dir_from_env(env: Mapping[str, str]) -> Path:
-    """Where the nightly copies of the database go: FTCCAD_BACKUP_DIR, else `backups` next to the data."""
+    """Where the nightly copies of the database (and, in `files`, of the file store) go: FTCCAD_BACKUP_DIR, else
+    `backups` next to the data."""
     value = env.get("FTCCAD_BACKUP_DIR", "").strip()
     return Path(value) if value else data_dir_from_env(env).parent / "backups"
 

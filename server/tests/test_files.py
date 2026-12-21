@@ -32,8 +32,10 @@ SHA = hashlib.sha256(STEP).hexdigest()
 
 @pytest.fixture
 async def api(tmp_path):
-    """The server with Vlad's laptop ("desk"), a builder's ("builder") and one with no position ("none")."""
+    """The server with Vlad's laptop ("desk"), a Mechanical lead's ("lead"), a builder's ("builder") and one with no
+    position ("none"). Only a robot's Keep sends files, so only those who may change a robot send them."""
     async with serving(tmp_path) as server:
+        person(server, "Lea", "lead", laptop="lead")
         person(server, "Ben", "builder", laptop="builder")
         person(server, "Noa", "none", laptop="none")
         yield server
@@ -44,12 +46,12 @@ def stored(api) -> list[str]:
     return sorted(path.name for path in api.settings.files_dir.iterdir())
 
 
-async def put(api, data=STEP, sha=SHA, laptop="builder"):
+async def put(api, data=STEP, sha=SHA, laptop="lead"):
     async with api.http(laptop) as http:
         return await http.put(f"/files/{sha}", content=data)
 
 
-async def asgi_put(api, sha, length, messages, laptop="builder"):
+async def asgi_put(api, sha, length, messages, laptop="lead"):
     """PUT /files/<sha> handed straight to the app, as uvicorn hands it over: the body as these ASGI messages.
     Returns the answer's status and JSON, and how many messages the app read."""
     taken, sent = [], []
@@ -130,15 +132,17 @@ async def test_a_wrong_hash_is_damaged_and_keeps_nothing(api):
     assert stored(api) == []
 
 
-async def test_no_position_cannot_upload_but_can_download(api):
-    answer = await put(api, laptop="none")
-    assert (answer.status_code, answer.json()) == (403, {"error": people.refusal("none", "keep")})
+async def test_only_leads_and_mentors_upload_but_everyone_downloads(api):
+    for laptop in ("none", "builder"):
+        answer = await put(api, laptop=laptop)
+        assert (answer.status_code, answer.json()) == (403, {"error": people.refusal(laptop, "change_robot")})
     assert stored(api) == []
-    assert (await put(api, laptop="builder")).status_code == 200
-    async with api.http("none") as http:
-        assert (await http.head(f"/files/{SHA}")).status_code == 200
-        got = await http.get(f"/files/{SHA}")
-        assert (got.status_code, got.content) == (200, STEP)
+    assert (await put(api, laptop="lead")).status_code == 200
+    for laptop in ("none", "builder"):
+        async with api.http(laptop) as http:
+            assert (await http.head(f"/files/{SHA}")).status_code == 200
+            got = await http.get(f"/files/{SHA}")
+            assert (got.status_code, got.content) == (200, STEP)
 
 
 async def test_upload_without_key_gets_401(api):
@@ -152,7 +156,7 @@ async def test_upload_without_key_gets_401(api):
 
 
 async def test_over_500_mb_is_refused_before_reading(api):
-    head = (f"PUT /files/{SHA} HTTP/1.1\r\nHost: jetson\r\nAuthorization: Bearer {api.keys['builder']}\r\n"
+    head = (f"PUT /files/{SHA} HTTP/1.1\r\nHost: jetson\r\nAuthorization: Bearer {api.keys['lead']}\r\n"
             f"Content-Length: {files_module.MAX_FILE_BYTES + 1}\r\n\r\n")
     assert await raw(api, head) == (413, TOO_BIG)
     assert stored(api) == []
@@ -161,7 +165,7 @@ async def test_over_500_mb_is_refused_before_reading(api):
 
 
 async def test_an_upload_without_its_length_is_411_before_reading(api):
-    head = (f"PUT /files/{SHA} HTTP/1.1\r\nHost: jetson\r\nAuthorization: Bearer {api.keys['builder']}\r\n"
+    head = (f"PUT /files/{SHA} HTTP/1.1\r\nHost: jetson\r\nAuthorization: Bearer {api.keys['lead']}\r\n"
             "Transfer-Encoding: chunked\r\n\r\n")
     assert await raw(api, head) == (411, NO_LENGTH)
     assert stored(api) == []
@@ -219,7 +223,7 @@ async def test_two_uploads_of_one_file_at_once_store_it_once(api):
         async with api.http(laptop) as http:
             return await http.put(f"/files/{SHA}", content=body(), headers={"Content-Length": str(len(STEP))})
 
-    answers = await asyncio.gather(upload("builder"), upload("desk"))
+    answers = await asyncio.gather(upload("lead"), upload("desk"))
     assert [(a.status_code, a.json()) for a in answers] == [(200, {"sha256": SHA, "size": len(STEP)})] * 2
     assert stored(api) == [f"{SHA}.gz"]
     assert gzip.decompress((api.settings.files_dir / f"{SHA}.gz").read_bytes()) == STEP
@@ -228,7 +232,7 @@ async def test_two_uploads_of_one_file_at_once_store_it_once(api):
 @pytest.mark.parametrize("bad", ["ABC", "a" * 63, SHA.upper(), "a" * 65, "g" * 64, f"{SHA}%0A", f"{SHA}.gz",
                                  "%2e%2e"])
 async def test_bad_hash_strings_are_400(api, bad):
-    async with api.http("builder") as http:
+    async with api.http("lead") as http:
         answer = await http.put(f"/files/{bad}", content=b"x")
         assert (answer.status_code, answer.json()) == (400, NOT_A_HASH)
         got = await http.get(f"/files/{bad}")
@@ -237,6 +241,20 @@ async def test_bad_hash_strings_are_400(api, bad):
     assert stored(api) == []
     others = {path.name for path in api.settings.data_dir.iterdir()} - {"files"}
     assert all(name.startswith("ftccad.db") for name in others), others   # the database and its journal only
+
+
+def test_a_new_store_deletes_parts_left_from_before(tmp_path):
+    """Parts of uploads cut off by a power cut or a crash: when the store starts, no upload can be running."""
+    root = tmp_path / "files"
+    root.mkdir()
+    whole = f"{SHA}.gz"
+    (root / whole).write_bytes(gzip.compress(STEP))
+    for name in (f".{SHA}.4f0e9a1c-0b6e-4c55-9d1e-7c8a2f3b5e61.part", f".{'b' * 64}.x.part"):
+        (root / name).write_bytes(b"half a file")
+    (root / ".somebody.part").mkdir()   # not a file: not the store's
+    store = files_module.FileStore(root)
+    assert sorted(path.name for path in root.iterdir()) == [".somebody.part", whole]
+    assert store.has(SHA)
 
 
 async def test_other_routes_keep_the_2_mb_limit(api):
