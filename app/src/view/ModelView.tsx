@@ -1,22 +1,38 @@
 import { useEffect, useRef, useState } from "react";
 import type { EngineError } from "../lib/engine";
-import { Viewer } from "./Viewer";
+import { type Shown, type ViewItem, Viewer } from "./Viewer";
 
-interface Props {
+/** One model file. */
+interface OneModel {
   glb: ArrayBuffer | null;
   /** The view now shows this file. */
   onShown: (glb: ArrayBuffer) => void;
   /** The view can't show the file. If it showed another one before, it still does. */
   onRefused: (error: EngineError) => void;
+  items?: never;
+  onPlaced?: never;
+}
+
+/** Several models at their places. Keep `items` the same array while nothing in it changes. */
+interface Placed {
+  items: ViewItem[];
+  /** The view now shows these items, except those it refused. */
+  onPlaced: (shown: Shown) => void;
+  glb?: never;
+  onShown?: never;
+  onRefused?: never;
+}
+
+type Props = (OneModel | Placed) & {
   /** Says how to use the mouse. */
   hasHelp?: boolean;
   /** The user turned the view. */
   onTurned?: () => void;
-}
+};
 
 const HELP = "3D view. Arrow keys move, Shift and arrow keys turn, plus and minus zoom.";
 
-export function ModelView({ glb, onShown, onRefused, hasHelp = false, onTurned }: Props) {
+export function ModelView({ glb = null, onShown, onRefused, items, onPlaced, hasHelp = false, onTurned }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [viewer, setViewer] = useState<Viewer | null>(null);
   const [problem, setProblem] = useState<"lost" | "none" | null>(null);
@@ -51,20 +67,28 @@ export function ModelView({ glb, onShown, onRefused, hasHelp = false, onTurned }
     if (!viewer || !glb) return;
     let isCurrent = true;
     viewer.load(glb).then(
-      () => isCurrent && onShown(glb),
-      (error: EngineError) => isCurrent && onRefused(error),
+      () => isCurrent && onShown?.(glb),
+      (error: EngineError) => isCurrent && onRefused?.(error),
     );
     return () => void (isCurrent = false);
   }, [viewer, glb, onShown, onRefused]);
 
+  useEffect(() => {
+    if (!viewer || !items) return;
+    let isCurrent = true;
+    void viewer.show(items).then((shown) => isCurrent && onPlaced?.(shown));
+    return () => void (isCurrent = false);
+  }, [viewer, items, onPlaced]);
+
+  const hasModel = glb !== null || (items?.length ?? 0) > 0;
   return (
     <div className="view" ref={host}>
-      {glb && !problem && (
+      {hasModel && !problem && (
         <button type="button" className="fit" onClick={() => viewer?.fit()}>
           Fit
         </button>
       )}
-      {glb && !problem && hasHelp && (
+      {hasModel && !problem && hasHelp && (
         <p className="view-help">Drag: turn · Right-drag or Shift+drag: move · Scroll: zoom</p>
       )}
       {problem && (

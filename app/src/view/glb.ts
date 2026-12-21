@@ -12,19 +12,38 @@ import type { EngineError } from "../lib/engine";
 
 export const TOO_BIG: EngineError = { kind: "too_big", message: "This model is too big to show.", line: null };
 
+/** What a model may have in all, where a part that is used twice counts twice. */
+export interface Limits {
+  triangles: number;
+  /** Faces, loose edges and points, and nodes. Each one costs time, however small it is. */
+  pieces: number;
+  /** The text that describes the model. */
+  jsonBytes: number;
+  /**
+   * Lines drawn at sharp corners (scene.ts). Triangles that don't touch each other have three lines each,
+   * which takes long to draw; honest models have about one line for two triangles.
+   */
+  lines: number;
+}
+
 /**
- * What a model may have in all, where a part that is used twice counts twice. A design with 1,500
- * socket head screws has 534,000 triangles and 19,500 pieces.
+ * For designs, which an AI writes. A design with 1,500 socket head screws has 534,000 triangles,
+ * 19,500 pieces and 279,000 lines. The engine writes about 500 bytes of JSON for each new face, and 80 for one that it
+ * can repeat. So 24 MiB is enough for 48,000 different faces, or for all the pieces if most of them
+ * are repeated, as screws are. 5,000 boxes of different sizes need 17 MB.
  */
-const MAX_TRIANGLES = 1_000_000;
-/** Faces, loose edges and points, and nodes. Each one costs time, however small it is. */
-const MAX_PIECES = 100_000;
+export const DESIGN_LIMITS: Limits = { triangles: 1_000_000, pieces: 100_000, jsonBytes: 24 * 1024 * 1024, lines: 500_000 };
+
 /**
- * The text that describes the model. The engine writes about 500 bytes for each new face, and 80
- * for one that it can repeat. So this is enough for 48,000 different faces, or for all the pieces
- * above if most of them are repeated, as screws are. 5,000 boxes of different sizes need 17 MB.
+ * For imported STEP files, whose model the engine made from a whole robot: the team's robot has 5.0
+ * million triangles where they are placed, 31 MB of JSON and 2.0 million lines.
  */
-const MAX_JSON_BYTES = 24 * 1024 * 1024;
+export const FILE_LIMITS: Limits = {
+  triangles: 8_000_000,
+  pieces: 1_000_000,
+  jsonBytes: 128 * 1024 * 1024,
+  lines: 4_000_000,
+};
 
 /** The engine's files are in metres with Y up. The app uses millimetres with Z up. */
 const TO_MM_Z_UP = new THREE.Matrix4().makeRotationX(Math.PI / 2).scale(new THREE.Vector3(1000, 1000, 1000));
@@ -68,11 +87,11 @@ const NUMBER_TYPES = { 5121: Uint8Array, 5123: Uint16Array, 5125: Uint32Array, 5
 const FLOAT = 5126;
 
 /** Throws `TOO_BIG`, or any other error if the file is broken. */
-export function readGlb(glb: ArrayBuffer): Part[] {
+export function readGlb(glb: ArrayBuffer, limits: Limits = DESIGN_LIMITS): Part[] {
   // A header of 12 bytes, then two chunks: the description as JSON, and the numbers. Each begins
   // with its length and its kind.
   const jsonBytes = new DataView(glb).getUint32(12, true);
-  if (jsonBytes > MAX_JSON_BYTES) throw TOO_BIG;
+  if (jsonBytes > limits.jsonBytes) throw TOO_BIG;
   const gltf: Gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(glb, 20, jsonBytes)));
   const numbersStart = 20 + jsonBytes + 8;
 
@@ -103,7 +122,7 @@ export function readGlb(glb: ArrayBuffer): Part[] {
   }
 
   const meshes = new Map<number, Part>();
-  return usedMeshes(gltf).map(({ mesh, place }) => {
+  return usedMeshes(gltf, limits).map(({ mesh, place }) => {
     let part = meshes.get(mesh);
     if (!part) {
       const faces = gltf.meshes[mesh].primitives.filter(isFace);
@@ -115,7 +134,7 @@ export function readGlb(glb: ArrayBuffer): Part[] {
 }
 
 /** Each use of a mesh that has faces, with its place. Throws `TOO_BIG` before the costly work. */
-function usedMeshes(gltf: Gltf): { mesh: number; place: THREE.Matrix4 }[] {
+function usedMeshes(gltf: Gltf, limits: Limits): { mesh: number; place: THREE.Matrix4 }[] {
   const faces = gltf.meshes.map(({ primitives }) => primitives.filter(isFace));
   const triangles = faces.map((list) => list.reduce((sum, face) => sum + trianglesOf(gltf, face), 0));
   const used = [];
@@ -135,7 +154,7 @@ function usedMeshes(gltf: Gltf): { mesh: number; place: THREE.Matrix4 }[] {
     }
     const children = node.children ?? [];
     pieces += children.length;
-    if (allTriangles > MAX_TRIANGLES || pieces > MAX_PIECES) throw TOO_BIG;
+    if (allTriangles > limits.triangles || pieces > limits.pieces) throw TOO_BIG;
     for (const child of children) open.push({ index: child, parent: place });
   }
   return used;

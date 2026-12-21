@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import "./App.css";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { Design, type ExportState, type View } from "./components/Design";
@@ -6,13 +6,16 @@ import { Icon, Mark } from "./components/Icons";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { JoinDialog, shownAddress } from "./components/JoinDialog";
 import { CHANGE_READY, ProjectMenu } from "./components/ProjectMenu";
+import { RobotDesign } from "./components/RobotDesign";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { TeamScreen } from "./components/TeamScreen";
 import { UpdateLine } from "./components/UpdateLine";
 import { WelcomeDialog } from "./components/WelcomeDialog";
 import plate from "./lib/plate.py?raw";
+import * as robotFiles from "./lib/robotFiles";
 import { laptopNameFor } from "./lib/team";
 import { Updates, openReleasePage } from "./lib/updates";
+import { RobotEditor } from "./state/robot";
 import { type SessionState, isBusy, shownSource } from "./state/session";
 import { Workspace, openSession, whyNotHere } from "./state/workspace";
 
@@ -50,6 +53,8 @@ export function App() {
   const [joined, setJoined] = useState<string | null>(null);
   const [exported, setExported] = useState<ExportState | null>(null);
   const [view, setView] = useState<View | null>(null);
+  /** One for each robot project, for the app's life: a change that isn't kept survives opening another project. */
+  const [robots] = useState(() => new Map<string, RobotEditor>());
 
   useEffect(() => {
     workspace.start();
@@ -67,6 +72,20 @@ export function App() {
   const title = titleOf(Object.values(state.sessions));
   const isUnsaved = !!session?.proposal && source === session.proposal.source;
   const loading = state.url === undefined;
+  const robotId = session && state.projects.some(({ id, kind }) => id === session.project.id && kind === "robot") ? session.project.id : null;
+  const robot = robotId === null ? null : robotOf(robots, robotId, workspace);
+  const getLatest = useCallback(() => workspace.getLatest(), [workspace]);
+
+  // The robot shows the kept version the workspace has, but never over a change that isn't kept: Keep then
+  // tells of the newer version, and Undo opens it.
+  const keptN = robot ? session!.version : null;
+  const keptSource = robot ? session!.source : null;
+  useEffect(() => {
+    if (!robot || keptN === null || keptSource === null) return;
+    const openUnchanged = () => !robot.isChanged() && robot.open({ n: keptN, source: keptSource });
+    openUnchanged();
+    return robot.subscribe(openUnchanged);
+  }, [robot, keptN, keptSource]);
 
   // For the taskbar, while the user is in another program.
   useEffect(() => {
@@ -127,6 +146,18 @@ export function App() {
 
       {state.isOpening ? (
         <Opening />
+      ) : robot ? (
+        <RobotDesign
+          key={robotId}
+          id={robotId!}
+          name={session!.project.name}
+          editor={robot}
+          projects={state.projects}
+          whyNotChange={whyNotHere(state, "change_robot")}
+          hasViewHelp={state.url !== undefined && !state.knowsView}
+          onViewTurned={workspace.viewTurned}
+          onGotLatest={getLatest}
+        />
       ) : (
         <Design
           key={design.id}
@@ -198,6 +229,17 @@ export function App() {
       )}
     </div>
   );
+}
+
+/** The robot project's editor, made the first time it is opened. */
+function robotOf(robots: Map<string, RobotEditor>, id: string, workspace: Workspace): RobotEditor {
+  let robot = robots.get(id);
+  if (!robot) {
+    const deps = { files: robotFiles, projectVersion: workspace.projectVersion, keep: workspace.keepRobot, now: Date.now };
+    robot = new RobotEditor(id, deps);
+    robots.set(id, robot);
+  }
+  return robot;
 }
 
 /** The release page, in the browser. */

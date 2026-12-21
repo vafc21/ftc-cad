@@ -1,0 +1,460 @@
+import type { ReactNode } from "react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { commands, page, userEvent } from "vitest/browser";
+import { render as renderAlone } from "vitest-browser-react";
+import "../App.css";
+import { type FileItem, type RobotDoc, type SubsystemItem, writeRobot } from "../lib/robot";
+import type { ProjectInfo } from "../lib/serverClient";
+import type { ItemView, RobotEditor, RobotState } from "../state/robot";
+import { plateGlb } from "../testing";
+import { RobotDesign } from "./RobotDesign";
+
+const WHY = "Mechanical leads and mentors can change the robot. Your position: Builder.";
+const INTAKE = "11111111-1111-4111-8111-111111111111";
+const CLAW = "22222222-2222-4222-8222-222222222222";
+const ROBOT_PROJECT = "33333333-3333-4333-8333-333333333333";
+const NOW = 1_800_000_000_000;
+
+const robot: FileItem = {
+  id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  kind: "file",
+  file: "ab".repeat(32),
+  name: "Robot 12-20-26",
+  at: [0, 0, 0],
+  turn: [0, 0, 0],
+};
+const intake: SubsystemItem = {
+  id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  kind: "subsystem",
+  project: INTAKE,
+  version: 7,
+  name: "Intake",
+  at: [100, 0, 0],
+  turn: [0, 0, 90],
+};
+const doc: RobotDoc = { robot: 1, items: [robot, intake] };
+const projects: ProjectInfo[] = [
+  { id: ROBOT_PROJECT, name: "Robot", latest: 3, kind: "robot" },
+  { id: INTAKE, name: "Intake", latest: 7, kind: "subsystem" },
+  { id: CLAW, name: "Claw", latest: 2, kind: "subsystem" },
+];
+
+let plate: ArrayBuffer;
+let shown: Record<string, ItemView>;
+
+beforeEach(async () => {
+  await commands.setTheme("light");
+  await page.viewport(1366, 768);
+  vi.spyOn(Date, "now").mockReturnValue(NOW);
+  plate = await plateGlb();
+  shown = {
+    [robot.id]: { step: "shown", glb: plate, size: [570, 446, 376], isFile: true },
+    [intake.id]: { step: "shown", glb: plate, size: [60, 40, 6], isFile: false },
+  };
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+/** Only the state and the methods the screen uses; each method is a spy. */
+function fakeEditor(state: Partial<RobotState> = {}) {
+  let current: RobotState = {
+    keptVersion: 3,
+    kept: doc,
+    doc,
+    picked: null,
+    views: shown,
+    importing: null,
+    keeping: null,
+    notice: null,
+    canKeep: true,
+    ...state,
+  };
+  const listeners = new Set<() => void>();
+  const fake = {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+    getState: () => current,
+    set(change: Partial<RobotState>) {
+      current = { ...current, ...change };
+      for (const listener of [...listeners]) listener();
+    },
+    isChanged: () => writeRobot(current.doc) !== writeRobot(current.kept),
+    pick: vi.fn((id: string | null) => fake.set({ picked: id })),
+    move: vi.fn(),
+    remove: vi.fn(),
+    useNewer: vi.fn(),
+    undo: vi.fn(),
+    keep: vi.fn(async () => {}),
+    retry: vi.fn(),
+    addSubsystem: vi.fn(async () => {}),
+    getLatest: vi.fn(async () => {}),
+    importFile: vi.fn(async () => {}),
+    cancelImport: vi.fn(),
+  };
+  return fake;
+}
+type Fake = ReturnType<typeof fakeEditor>;
+
+/** At its place in the window. */
+function render(editor: Fake, more: { projects?: ProjectInfo[]; whyNotChange?: string | null } = {}) {
+  const design: ReactNode = (
+    <RobotDesign
+      id={ROBOT_PROJECT}
+      name="Robot"
+      editor={editor as unknown as RobotEditor}
+      projects={more.projects ?? projects}
+      whyNotChange={more.whyNotChange ?? null}
+      hasViewHelp={false}
+      onViewTurned={() => {}}
+    />
+  );
+  return renderAlone(design, { wrapper: ({ children }) => <div className="app">{children}</div> });
+}
+
+const button = (name: string) => page.getByRole("button", { name, exact: true });
+/** A DOM click: Playwright's own waits for a control that isn't greyed out. */
+const press = (name: string) => (button(name).element() as HTMLElement).click();
+const field = (name: string) => page.getByRole("textbox", { name, exact: true });
+const at = page.getByRole("region", { name: "At" });
+
+test("the list shows each item with its size and version", async () => {
+  await render(fakeEditor());
+  await expect.element(button("Robot 12-20-26 · 570 x 446 x 376 mm")).toBeVisible();
+  await expect.element(page.getByText("Intake v7", { exact: true })).toBeVisible();
+  await expect.element(button("Intake v7 · 60 x 40 x 6 mm")).toBeVisible();
+  await expect.element(page.getByRole("list", { name: "2 items" })).toBeVisible();
+});
+
+test("a renamed subsystem shows its new name", async () => {
+  const renamed = projects.map((project) => (project.id === INTAKE ? { ...project, name: "Intake 2" } : project));
+  await render(fakeEditor(), { projects: renamed });
+  await expect.element(page.getByText("Intake 2 v7", { exact: true })).toBeVisible();
+  expect(page.getByText("Intake v7", { exact: true }).query()).toBeNull();
+});
+
+test("picking an item opens At with its numbers", async () => {
+  const editor = fakeEditor();
+  await render(editor);
+  expect(at.query()).toBeNull();
+  await button("Intake v7 · 60 x 40 x 6 mm").click();
+  expect(editor.pick).toHaveBeenCalledWith(intake.id);
+  await expect.element(at).toBeVisible();
+  await expect.element(field("X")).toHaveValue("100");
+  await expect.element(field("Y")).toHaveValue("0");
+  await expect.element(field("Turn Z")).toHaveValue("90");
+  await expect.element(button("Intake v7 · 60 x 40 x 6 mm")).toHaveAttribute("aria-pressed", "true");
+  await expect.element(field("X")).toHaveFocus(); // At is one key away
+
+  await field("X").fill("abc");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(at.getByText("Type a number.")).toBeVisible();
+  await expect.element(field("X")).toHaveAttribute("aria-invalid", "true");
+  await expect.element(field("X")).toHaveAccessibleDescription("Type a number.");
+  await field("X").fill("20000");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(at.getByText("Use a number from -10000 to 10000.")).toBeVisible();
+  await field("Turn X").fill("400");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(at.getByText("Use a number from -360 to 360.")).toBeVisible();
+  expect(editor.move).not.toHaveBeenCalled();
+
+  await field("Turn X").fill("-15.5");
+  await userEvent.keyboard("{Enter}");
+  expect(editor.move).toHaveBeenLastCalledWith(intake.id, [100, 0, 0], [-15.5, 0, 90]);
+  await field("X").fill("25");
+  await userEvent.keyboard("{Enter}");
+  expect(editor.move).toHaveBeenLastCalledWith(intake.id, [25, 0, 0], [0, 0, 90]);
+  await expect.element(field("X")).not.toHaveAttribute("aria-invalid");
+  expect(at.getByText("Type a number.").query()).toBeNull();
+
+  await at.getByRole("button", { name: "Remove from the robot" }).click();
+  expect(editor.remove).toHaveBeenCalledWith(intake.id);
+});
+
+test("a moved item shows its new numbers", async () => {
+  const editor = fakeEditor({ picked: intake.id });
+  await render(editor);
+  await expect.element(field("X")).toHaveValue("100");
+  const moved = { ...intake, at: [12.5, -3, 0] as [number, number, number] };
+  editor.set({ doc: { robot: 1, items: [robot, moved] } });
+  await expect.element(field("X")).toHaveValue("12.5");
+  await expect.element(field("Y")).toHaveValue("-3");
+});
+
+test("Escape in At closes it without taking what was typed, and the focus goes back to the item", async () => {
+  const editor = fakeEditor({ picked: intake.id });
+  await render(editor);
+  for (const typed of ["abc", "25"]) {
+    editor.pick(intake.id);
+    await field("X").fill(typed);
+    await userEvent.keyboard("{Escape}");
+    expect(editor.pick).toHaveBeenLastCalledWith(null);
+    await expect.element(at).not.toBeInTheDocument();
+    await expect.element(button("Intake v7 · 60 x 40 x 6 mm")).toHaveFocus();
+  }
+  expect(editor.move).not.toHaveBeenCalled();
+});
+
+test("Close in At gives the focus back to the item", async () => {
+  const editor = fakeEditor();
+  await render(editor);
+  await button("Robot 12-20-26 · 570 x 446 x 376 mm").click();
+  await at.getByRole("button", { name: "Close" }).click();
+  await expect.element(at).not.toBeInTheDocument();
+  await expect.element(button("Robot 12-20-26 · 570 x 446 x 376 mm")).toHaveFocus();
+});
+
+test("the progress bar shows until the 3D view has placed every item", async () => {
+  await render(fakeEditor());
+  expect(document.querySelector(".progress")).not.toBeNull(); // the models are read after a frame
+  await expect.element(page.getByText("Size: 150 x 60 x 6 mm")).toBeVisible();
+  expect(document.querySelector(".progress")).toBeNull();
+});
+
+test("a builder sees every change control greyed with the reason", async () => {
+  const editor = fakeEditor({ picked: intake.id });
+  await render(editor, { whyNotChange: WHY });
+  await expect.element(at).toBeVisible();
+  const controls = [
+    ...["Import", "Add a subsystem", "Keep", "Undo", "Remove from the robot"].map(button),
+    ...["X", "Y", "Z", "Turn X", "Turn Y", "Turn Z"].map(field),
+  ];
+  for (const control of controls) {
+    await expect.element(control).toHaveAttribute("aria-disabled", "true");
+    await expect.element(control).toHaveAccessibleDescription(WHY);
+    control.element().focus();
+    expect(document.activeElement).toBe(control.element());
+  }
+  await expect.element(page.getByText(WHY)).toBeVisible(); // said once, for everyone
+  await expect.element(button("Export STEP")).not.toHaveAttribute("aria-disabled");
+
+  // Greyed controls can be pressed, and do nothing.
+  for (const name of ["Add a subsystem", "Keep", "Undo", "Remove from the robot", "Import"]) press(name);
+  expect(page.getByRole("menu", { name: "Add a subsystem" }).query()).toBeNull();
+  field("X").element().focus();
+  await userEvent.keyboard("5{Enter}");
+  await expect.element(field("X")).toHaveValue("100");
+  expect([editor.keep, editor.undo, editor.remove, editor.move, editor.addSubsystem].map((spy) => spy.mock.calls)).toEqual([[], [], [], [], []]);
+});
+
+test("Keep and Undo are there once the robot has a change", async () => {
+  const editor = fakeEditor();
+  await render(editor);
+  expect(button("Keep").query()).toBeNull();
+  expect(button("Undo").query()).toBeNull();
+  editor.set({ doc: { robot: 1, items: [robot] } });
+  await button("Keep").click();
+  expect(editor.keep).toHaveBeenCalled();
+  await button("Undo").click();
+  expect(editor.undo).toHaveBeenCalled();
+});
+
+test("Add a subsystem lists subsystem projects only", async () => {
+  const editor = fakeEditor();
+  await render(editor);
+  await button("Add a subsystem").click();
+  const menu = page.getByRole("menu", { name: "Add a subsystem" });
+  await expect.element(menu).toBeVisible();
+  expect(menu.getByRole("menuitem").all().map((choice) => choice.element().textContent)).toEqual(["Intake", "Claw"]);
+  await menu.getByRole("menuitem", { name: "Claw" }).click();
+  expect(editor.addSubsystem).toHaveBeenCalledWith(projects[2]);
+  await expect.element(menu).not.toBeInTheDocument();
+  await expect.element(button("Add a subsystem")).toHaveFocus();
+});
+
+test("the Add a subsystem menu works by keyboard and keeps the focus until it closes", async () => {
+  const editor = fakeEditor();
+  await render(editor);
+  button("Add a subsystem").element().focus();
+  await userEvent.keyboard("{Enter}");
+  const menu = page.getByRole("menu", { name: "Add a subsystem" });
+  const choice = (name: string) => menu.getByRole("menuitem", { name });
+  await expect.element(choice("Intake")).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.element(choice("Claw")).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.element(choice("Intake")).toHaveFocus(); // round again
+  await userEvent.keyboard("{End}");
+  await expect.element(choice("Claw")).toHaveFocus();
+  await userEvent.keyboard("{ArrowUp}{Home}");
+  await expect.element(choice("Intake")).toHaveFocus();
+  await userEvent.keyboard("{Tab}"); // Tab doesn't leave the menu open behind the focus
+  await expect.element(menu).not.toBeInTheDocument();
+  await expect.element(button("Add a subsystem")).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(choice("Intake")).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}{Enter}");
+  expect(editor.addSubsystem).toHaveBeenCalledWith(projects[2]);
+  await expect.element(button("Add a subsystem")).toHaveFocus();
+});
+
+test("Add a subsystem without subsystem projects says so", async () => {
+  await render(fakeEditor(), { projects: [projects[0]] });
+  await button("Add a subsystem").click();
+  const dialog = page.getByRole("dialog", { name: "Add a subsystem" });
+  await expect.element(dialog.getByText("There are no subsystem projects yet.")).toBeVisible();
+  await expect.element(dialog).toHaveFocus();
+  expect(dialog.getByRole("button").query()).toBeNull();
+  await userEvent.keyboard("{Tab}");
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(button("Add a subsystem")).toHaveFocus();
+});
+
+test("a newer kept version is offered", async () => {
+  const editor = fakeEditor();
+  const newer = projects.map((project) => (project.id === INTAKE ? { ...project, latest: 9 } : project));
+  await render(editor, { projects: newer });
+  await expect.element(page.getByText("Intake has a newer kept version")).toBeVisible();
+  await button("Use it").click();
+  expect(editor.useNewer).toHaveBeenCalledWith(intake.id, 9);
+});
+
+test("a builder is not offered to use a newer version", async () => {
+  const editor = fakeEditor();
+  const newer = projects.map((project) => (project.id === INTAKE ? { ...project, latest: 9 } : project));
+  await render(editor, { projects: newer, whyNotChange: WHY });
+  await expect.element(button("Use it")).toHaveAttribute("aria-disabled", "true");
+  await expect.element(button("Use it")).toHaveAccessibleDescription(WHY);
+  press("Use it");
+  expect(editor.useNewer).not.toHaveBeenCalled();
+});
+
+test("item progress is shown in words", async () => {
+  const editor = fakeEditor({
+    views: {
+      [robot.id]: { step: "converting", stage: "read", since: NOW - 5_000 },
+      [intake.id]: { step: "making", name: "Intake" },
+    },
+  });
+  await render(editor);
+  await expect.element(page.getByText("Reading the STEP file · 0:05")).toBeVisible();
+  await expect.element(page.getByText("Making Intake v7")).toBeVisible();
+  editor.set({ views: { [robot.id]: { step: "getting", done: 45, total: 100 } } });
+  await expect.element(page.getByText("Getting Robot 12-20-26 from the server: 45 %")).toBeVisible();
+  editor.set({ views: { [robot.id]: { step: "converting", stage: "model", since: NOW - 134_000 } } });
+  await expect.element(page.getByText("Making the 3D model · 2:14")).toBeVisible();
+
+  const missing = "A placed subsystem version isn't on the server.";
+  editor.set({ views: { ...shown, [intake.id]: { step: "failed", error: { kind: "server", message: missing, line: null } } } });
+  await expect.element(page.getByText(missing)).toBeVisible();
+  await button("Try again").click();
+  expect(editor.retry).toHaveBeenCalledWith(intake.id);
+});
+
+test("the status bar shows the whole size and the item count", async () => {
+  await render(fakeEditor());
+  // Both plates, the second at X 100 and turned: from -30 to 120 along X.
+  await expect.element(page.getByText("Size: 150 x 60 x 6 mm")).toBeVisible();
+  await expect.element(page.getByText("2 items", { exact: true })).toBeVisible();
+});
+
+test("keeping shows sending progress", async () => {
+  const editor = fakeEditor({ doc: { robot: 1, items: [robot] } });
+  await render(editor);
+  editor.set({ keeping: { step: "sending", name: "Robot 12-20-26", done: 45, total: 100 } });
+  await expect.element(page.getByText("Sending Robot 12-20-26 to the server: 45 %")).toBeVisible();
+  await expect.element(button("Keep")).toHaveAttribute("aria-disabled", "true");
+  editor.set({ keeping: { step: "keeping" } });
+  await expect.element(page.getByText("Keeping", { exact: true })).toBeVisible();
+  await expect.element(button("Keep")).toHaveAccessibleDescription("Keeping");
+  press("Keep");
+  expect(editor.keep).not.toHaveBeenCalled();
+});
+
+test("a notice is shown, and a conflict offers Get latest", async () => {
+  const onGotLatest = vi.fn();
+  const conflict = "This project changed on another laptop. Your change was not saved over it.";
+  const editor = fakeEditor({ doc: { robot: 1, items: [robot] }, notice: { text: conflict, isProblem: true, canGetLatest: true } });
+  await renderAlone(
+    <RobotDesign id={ROBOT_PROJECT} name="Robot" editor={editor as unknown as RobotEditor} projects={projects}
+      whyNotChange={null} hasViewHelp={false} onViewTurned={() => {}} onGotLatest={onGotLatest} />,
+    { wrapper: ({ children }) => <div className="app">{children}</div> },
+  );
+  await expect.element(page.getByRole("alert")).toHaveTextContent(conflict);
+  await button("Get latest").click();
+  expect(editor.getLatest).toHaveBeenCalled();
+  await vi.waitFor(() => expect(onGotLatest).toHaveBeenCalledTimes(1));
+  // A fault of the app is told on the console, and the project still stops offering the newer version.
+  const details = vi.spyOn(console, "error").mockReturnValue();
+  editor.getLatest.mockRejectedValueOnce(new Error("broken"));
+  await button("Get latest").click();
+  await vi.waitFor(() => expect(onGotLatest).toHaveBeenCalledTimes(2));
+  expect(details).toHaveBeenCalledWith(new Error("broken"));
+
+  const inches = "This file was in inches, so the app turned it into millimetres.";
+  editor.set({ notice: { text: inches, isProblem: false } });
+  await expect.element(page.getByRole("status").filter({ hasText: inches })).toBeVisible();
+  await button("Close").click();
+  expect(page.getByText(inches).query()).toBeNull();
+});
+
+test("Keep is greyed while the kept version can't be read", async () => {
+  const unreadable = "The server can't read this robot list. Update the app.";
+  const editor = fakeEditor({ doc: { robot: 1, items: [robot] }, canKeep: false, notice: { text: unreadable, isProblem: true } });
+  await render(editor);
+  await expect.element(button("Keep")).toHaveAttribute("aria-disabled", "true");
+  await expect.element(button("Keep")).toHaveAccessibleDescription(unreadable);
+  // Said once, in the toolbar, where it stays as long as Keep is greyed: it can't be closed.
+  await expect.element(page.getByRole("alert")).toHaveTextContent(unreadable);
+  expect(page.getByText(unreadable).all()).toHaveLength(1);
+  expect(page.getByRole("button", { name: "Close" }).query()).toBeNull();
+  editor.set({ notice: null }); // as Undo does
+  await expect.element(page.getByText(unreadable)).toBeVisible();
+  await expect.element(button("Keep")).toHaveAccessibleDescription(unreadable);
+});
+
+const isInside = (element: Element, width: number, height: number) => {
+  const { left, right, top, bottom } = element.getBoundingClientRect();
+  return left >= 0 && right <= width && top >= 0 && bottom <= height;
+};
+
+test.for(["light", "dark"] as const)("fits 911 x 480 in %s, and works by keyboard alone", async (theme) => {
+  await commands.setTheme(theme);
+  await page.viewport(911, 480);
+  const many: SubsystemItem[] = Array.from({ length: 30 }, (_, i) => ({
+    ...intake,
+    id: `cccccccc-cccc-4ccc-8ccc-${String(i).padStart(12, "0")}`,
+    at: [i * 70, 0, 0],
+  }));
+  const views = Object.fromEntries(many.map(({ id }) => [id, shown[intake.id]]));
+  const editor = fakeEditor({ doc: { robot: 1, items: [robot, ...many] }, views: { ...shown, ...views } });
+  await render(editor);
+  await expect.element(page.getByText("31 items", { exact: true })).toBeVisible();
+
+  // The list scrolls inside the view; the bars and their buttons are all on screen.
+  const list = page.getByRole("list", { name: "31 items" }).element();
+  expect(list.scrollHeight).toBeGreaterThan(list.clientHeight);
+  for (const name of ["Import", "Add a subsystem", "Keep", "Undo", "Export STEP", "Fit"]) {
+    expect(isInside(button(name).element(), 911, 480), name).toBe(true);
+  }
+  const root = document.documentElement;
+  expect([root.scrollWidth, root.scrollHeight]).toEqual([911, 480]);
+
+  // Add a subsystem opens from the keyboard and Escape closes it.
+  button("Add a subsystem").element().focus();
+  await userEvent.keyboard("{Enter}");
+  const menu = page.getByRole("menu", { name: "Add a subsystem" });
+  await expect.element(menu).toBeVisible();
+  await expect.element(menu.getByRole("menuitem", { name: "Intake" })).toHaveFocus();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(menu).not.toBeInTheDocument();
+  await expect.element(button("Add a subsystem")).toHaveFocus();
+
+  // Pick the last item with the keyboard: the focus goes to At, and Escape brings it back.
+  const last = page.getByRole("button", { name: /^Intake v7/ }).last();
+  last.element().focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(at).toBeVisible();
+  expect(isInside(at.element(), 911, 480)).toBe(true);
+  expect(isInside(at.getByRole("button", { name: "Remove from the robot" }).element(), 911, 480)).toBe(true);
+  await expect.element(field("X")).toHaveFocus();
+  await userEvent.keyboard("7{Enter}"); // the number is selected, so it is replaced
+  expect(editor.move).toHaveBeenCalledWith(many[29].id, [7, 0, 0], [0, 0, 90]);
+  await userEvent.keyboard("{Tab}{Tab}{Escape}");
+  await expect.element(last).toHaveFocus();
+  expect([root.scrollWidth, root.scrollHeight]).toEqual([911, 480]);
+});

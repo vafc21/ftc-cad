@@ -1,7 +1,8 @@
 import * as THREE from "three";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { commands } from "vitest/browser";
-import { Viewer } from "./Viewer";
+import threePartsUrl from "./fixtures/three-parts.glb?url";
+import { type ViewItem, Viewer } from "./Viewer";
 import {
   BROKEN,
   DRAW_CALLS,
@@ -429,4 +430,143 @@ test("dispose frees everything and stops drawing", async () => {
   expect(draws.count).toBe(0);
   expect(canvas.getContext("webgl2")!.isContextLost()).toBe(true);
   expect(lost).not.toHaveBeenCalled();
+});
+
+// ---- several models at their places, as a robot shows its items ----
+
+const item = (key: string, glb: ArrayBuffer, place: Partial<ViewItem> = {}): ViewItem => ({
+  key,
+  glb,
+  isFile: false,
+  at: [0, 0, 0],
+  turn: [0, 0, 0],
+  ...place,
+});
+const near = (box: THREE.Box3, min: number[], max: number[]) => {
+  box.min.toArray().forEach((mm, i) => expect(mm, `min ${box.min.toArray()}`).toBeCloseTo(min[i], 2));
+  box.max.toArray().forEach((mm, i) => expect(mm, `max ${box.max.toArray()}`).toBeCloseTo(max[i], 2));
+};
+
+test("show places each item and returns the whole box", async () => {
+  const { box, boxes, refused } = await viewer.show([
+    item("plate", plate, { at: [100, 0, 0], turn: [0, 0, 90] }),
+    item("other", plate, { at: [0, 0, 50] }),
+  ]);
+  // The plate is 60 x 40 x 6 around the origin: turned a quarter about Z it is 40 x 60.
+  near(boxes.plate, [80, -30, -3], [120, 30, 3]);
+  near(boxes.other, [-30, -20, 47], [30, 20, 53]);
+  near(box!, [-30, -30, -3], [120, 30, 53]);
+  expect(refused).toEqual({});
+  await frames(2);
+  const seen = edges();
+  expect(seen.width).toBeGreaterThan(400); // fitted to both
+  expect(seen.width).toBeLessThan(780);
+});
+
+test("show with no items shows nothing and has no box", async () => {
+  await viewer.show([item("plate", plate)]);
+  await frames(2);
+  expect((await viewer.show([])).box).toBeNull();
+  await frames(2);
+  expect(edges().width).toBe(-Infinity); // no dark pixel left
+});
+
+test("moving an item reuses its model", async () => {
+  await viewer.show([item("plate", plate)]);
+  await frames(2);
+  const before = edges();
+  const read = vi.spyOn(ArrayBuffer.prototype, "slice"); // readGlb copies each face's numbers out of the file
+  const { boxes } = await viewer.show([item("plate", plate, { at: [10, 0, 0] })]);
+  expect(read).not.toHaveBeenCalled();
+  near(boxes.plate, [-20, -20, -3], [40, 20, 3]);
+  await frames(2);
+  expect(edges().x).toBeGreaterThan(before.x + 20); // moved right, and the camera stayed
+});
+
+test("a model that is no longer shown is freed", async () => {
+  const other = changed(plate, (gltf) => (gltf.nodes[0].scale = [1.2, 1.2, 1.2]));
+  await viewer.show([item("a", plate), item("b", other)]);
+  await frames(2);
+  const freed = countCalls(["deleteBuffer"]);
+  await viewer.show([item("a", plate)]);
+  await frames(2);
+  expect(freed.count).toBeGreaterThan(0);
+  const draws = countCalls([...DRAW_CALLS]);
+  await viewer.show([item("a", plate), item("a2", plate, { at: [80, 0, 0] })]); // one model, drawn twice
+  await frames(2);
+  expect(draws.count).toBeGreaterThan(0);
+});
+
+test("load after show shows only the loaded model, and show after load only the items", async () => {
+  await viewer.show([item("a", plate, { at: [500, 0, 0] })]);
+  expect(sizeOf(await viewer.load(plate))[0]).toBeCloseTo(60, 3);
+  viewer.fit();
+  await frames(2);
+  const alone = edges();
+  expect(Math.abs(alone.x - 400)).toBeLessThan(20);
+  const { box } = await viewer.show([item("b", plate, { at: [0, 100, 0] })]);
+  near(box!, [-30, 80, -3], [30, 120, 3]);
+});
+
+test("a model the view can't show is left out and named, the others are shown", async () => {
+  vi.spyOn(console, "error").mockReturnValue();
+  const broken = new TextEncoder().encode("not a model").buffer;
+  const { box, boxes, refused } = await viewer.show([item("bad", broken), item("good", plate)]);
+  expect(refused).toEqual({ bad: BROKEN });
+  expect(Object.keys(boxes)).toEqual(["good"]);
+  near(box!, [-30, -20, -3], [30, 20, 3]);
+});
+
+test("a file model above the design limits is shown with file limits", { timeout: 120_000 }, async () => {
+  // About 1,210,000 triangles: more than a design may have, far less than an imported robot can.
+  const big = copies(plate, 3400, inRows);
+  expect((await viewer.show([item("design", big)])).refused).toEqual({ design: TOO_BIG });
+  const { refused, boxes } = await viewer.show([item("file", big, { isFile: true })]);
+  expect(refused).toEqual({});
+  expect(sizeOf(boxes.file)[0]).toBeGreaterThan(6000);
+});
+
+test("three-parts.glb, an imported assembly, shows 120 x 60 x 22.5", async () => {
+  const assembly = await (await fetch(threePartsUrl)).arrayBuffer();
+  const { box } = await viewer.show([item("robot", assembly, { isFile: true })]);
+  [120, 60, 22.5].forEach((mm, i) => expect(sizeOf(box!)[i]).toBeCloseTo(mm, 1));
+});
+
+test("a new model waits for a frame, so the page can say so before the long read", async () => {
+  let drawnFirst = false;
+  requestAnimationFrame(() => (drawnFirst = true));
+  const read = vi.spyOn(ArrayBuffer.prototype, "slice").mockImplementation(function (this: ArrayBuffer, ...args) {
+    expect(drawnFirst).toBe(true);
+    read.mockRestore();
+    return this.slice(...args);
+  });
+  await viewer.show([item("plate", plate)]);
+  expect(drawnFirst).toBe(true);
+});
+
+test("of two shows at once, only the last one changes the view, and both tell what it shows", async () => {
+  const other = changed(plate, (gltf) => (gltf.nodes[0].scale = [2, 2, 2]));
+  const [first, last] = await Promise.all([
+    viewer.show([item("big", other)]),
+    viewer.show([item("plate", plate, { at: [0, 0, 100] })]),
+  ]);
+  expect(Object.keys(first.boxes)).toEqual(["plate"]);
+  expect(first).toEqual(last);
+  near(last.box!, [-30, -20, 97], [30, 20, 103]);
+  // A show that waits while load comes changes nothing: the loaded model stays.
+  const late = viewer.show([item("bigger", changed(plate, (gltf) => (gltf.nodes[0].scale = [3, 3, 3])))]);
+  await viewer.load(plate);
+  const { box, boxes } = await late;
+  expect(boxes).toEqual({});
+  near(box!, [-30, -20, -3], [30, 20, 3]);
+});
+
+test("a model the view refused is not read again", async () => {
+  const details = vi.spyOn(console, "error").mockReturnValue();
+  const broken = new TextEncoder().encode("not a model").buffer;
+  for (const at of [0, 10, 20]) {
+    const { refused } = await viewer.show([item("bad", broken, { at: [at, 0, 0] }), item("good", plate)]);
+    expect(refused).toEqual({ bad: BROKEN });
+  }
+  expect(details).toHaveBeenCalledTimes(1);
 });
