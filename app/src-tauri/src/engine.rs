@@ -4,12 +4,12 @@
 //! The app opens only paths that it chose itself, refuses links, and takes only the known
 //! fields out of the reply.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use indexmap::IndexMap;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -387,10 +387,27 @@ pub struct Engine {
     /// For converts and whole-robot exports.
     long_limits: Limits,
     waiting: Mutex<Option<WaitingWorker>>,
-    /// How many cancels there were. A convert or export that began before the last one is
-    /// stopped. A count rather than a flag, so that a new request never clears a cancel that is
-    /// meant for the one before it.
-    cancels: AtomicU64,
+    /// The ids of the converts and exports that were cancelled, newest last. A request is
+    /// stopped once its id is here, also when its cancel came before the request did; its id
+    /// goes when it ends.
+    cancelled: Mutex<VecDeque<String>>,
+}
+
+/// The most cancelled ids kept: one whose request never comes, or ended before its cancel,
+/// stays until newer ones push it out.
+const MAX_CANCELLED: usize = 64;
+/// The app makes each id new (a UUID); a longer one is not the app's.
+const MAX_CANCEL_ID_CHARS: usize = 64;
+
+/// Forgets a request's cancel id when dropped.
+struct Forget<'a>(Option<(&'a Engine, &'a str)>);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        if let Some((engine, id)) = self.0 {
+            engine.cancelled().retain(|known| known != id);
+        }
+    }
 }
 
 struct WaitingWorker {
@@ -404,6 +421,8 @@ struct How<'a> {
     work: Work,
     /// Only for converts and robot exports, which can be cancelled: where their stages go.
     stages: Option<&'a mut dyn FnMut(Stage)>,
+    /// What `cancel` is given to stop this request.
+    cancel_id: Option<&'a str>,
 }
 
 impl Engine {
@@ -413,7 +432,7 @@ impl Engine {
             limits,
             long_limits,
             waiting: Mutex::new(None),
-            cancels: AtomicU64::new(0),
+            cancelled: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -422,6 +441,7 @@ impl Engine {
             limits: self.limits,
             work: Work::Design,
             stages: None,
+            cancel_id: None,
         }
     }
 
@@ -475,12 +495,14 @@ impl Engine {
         project_id: &str,
         step: &Path,
         into: &Path,
+        cancel_id: &str,
         on_stage: &mut dyn FnMut(Stage),
     ) -> Result<FileReport, EngineError> {
         let how = How {
             limits: self.long_limits,
             work: Work::Convert,
             stages: Some(on_stage),
+            cancel_id: Some(cancel_id),
         };
         let request = |out_dir: &Path| {
             let input = out_dir.join("input.step");
@@ -504,6 +526,7 @@ impl Engine {
 
     /// Copies each item's files into the run folder, exports, saves to `dest` (.step/.stp).
     /// `whole` picks the long limits; without it, only the subsystems are exported.
+    #[allow(clippy::too_many_arguments)]
     pub fn export_robot(
         &self,
         project_id: &str,
@@ -511,6 +534,7 @@ impl Engine {
         items: &[ExportItem],
         whole: bool,
         dest: &Path,
+        cancel_id: &str,
         on_stage: &mut dyn FnMut(Stage),
     ) -> Result<(), EngineError> {
         if !is_step_path(dest) {
@@ -530,6 +554,7 @@ impl Engine {
                 Work::Export
             },
             stages: Some(on_stage),
+            cancel_id: Some(cancel_id),
         };
         const NAME: &str = "robot.step";
         let request = |out_dir: &Path| {
@@ -573,10 +598,25 @@ impl Engine {
         })
     }
 
-    /// Stops the converts and exports that run or wait now. Does nothing to designs, nor to
-    /// requests that come later.
-    pub fn cancel(&self) {
-        self.cancels.fetch_add(1, Ordering::SeqCst);
+    /// Stops the convert or export that was given `id`: while it runs or waits for the engine,
+    /// or as soon as it comes, if it hasn't yet. Designs have no id and are never stopped.
+    pub fn cancel(&self, id: &str) {
+        if id.is_empty() || id.len() > MAX_CANCEL_ID_CHARS {
+            return;
+        }
+        let mut cancelled = self.cancelled();
+        if !cancelled.iter().any(|known| known == id) {
+            cancelled.push_back(id.into());
+            if cancelled.len() > MAX_CANCELLED {
+                cancelled.pop_front();
+            }
+        }
+    }
+
+    fn cancelled(&self) -> MutexGuard<'_, VecDeque<String>> {
+        self.cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Writes the design to `dest`, a full path that ends in .step or .stp.
@@ -627,9 +667,11 @@ impl Engine {
             project_id: project_id.into(),
             job_dir: self.files.jobs_dir.join(project_id),
         };
-        // A cancel from before this request is not for it; one from while it waits or runs is.
-        let (can_cancel, cancels) = (how.stages.is_some(), self.cancels.load(Ordering::SeqCst));
-        let is_cancelled = || can_cancel && self.cancels.load(Ordering::SeqCst) != cancels;
+        let cancel_id = how.cancel_id;
+        let is_cancelled =
+            || cancel_id.is_some_and(|id| self.cancelled().iter().any(|known| known == id));
+        // Once the request ends, its id is of no more use.
+        let _forget = Forget(cancel_id.map(|id| (self, id)));
         // Everything below happens while this lock is held, so requests go one at a time.
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         if is_cancelled() {
@@ -708,6 +750,13 @@ impl Engine {
         let mut error = reply
             .error
             .ok_or_else(|| Failure::broken("the reply has no error"))?;
+        if error.kind == "space" {
+            // In the app's own words, as for its own full disk.
+            return Err(Failure {
+                details: format!("{error:?}"),
+                shown: EngineError::no_space(),
+            });
+        }
         shorten(&mut error.kind, MAX_KIND_CHARS);
         shorten(&mut error.message, MAX_MESSAGE_CHARS);
         Err(Failure::plain(error))

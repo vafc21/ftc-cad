@@ -74,7 +74,6 @@ beforeEach(() => {
     robotFileModel: vi.fn(logged("model", async () => ({ report: REPORT, glb: GLB }))),
     placedModel: vi.fn(logged("placed", async () => ({ report: DESIGN, glb: PLACED_GLB }))),
     exportRobot: vi.fn(),
-    cancelEngine: vi.fn(async () => void log.push("cancel")),
     forgetRobotFile: vi.fn(async (sha: string) => void log.push(`forget ${sha.slice(0, 8)}`)),
     serverHasFile: vi.fn(async () => true),
     uploadFile: vi.fn(async () => {}),
@@ -248,7 +247,7 @@ test("importing adds the file at the origin as a change that isn't kept", async 
   expect(state()).toMatchObject({ keptVersion: 1, kept: robot(), notice: null });
   expect(editor.isChanged()).toBe(true);
   expect(files.importRobotFile).toHaveBeenCalledWith("C:\\robots\\Robot 12-20-26.STEP");
-  expect(files.convertRobotFile).toHaveBeenCalledWith(PROJECT, SHA_A, expect.any(Function));
+  expect(files.convertRobotFile).toHaveBeenCalledWith(PROJECT, SHA_A, expect.any(Function), expect.any(AbortSignal));
   expect(files.forgetRobotFile).not.toHaveBeenCalled();
 });
 
@@ -259,7 +258,11 @@ test("Cancel during import keeps nothing", async () => {
     editor.open(version(1, robot()));
     files.importRobotFile.mockResolvedValueOnce({ sha256: SHA_A, name: "Robot", bytes: 1000, wasNew });
     const converting = deferred<FileReport>();
-    files.convertRobotFile.mockImplementationOnce(() => (log.push("convert"), converting.promise));
+    files.convertRobotFile.mockImplementationOnce((_p: string, _s: string, _o: unknown, signal: AbortSignal) => {
+      log.push("convert");
+      signal.addEventListener("abort", () => log.push("cancel"));
+      return converting.promise;
+    });
     const importing = editor.importFile("/robots/Robot.step");
     await settle();
     editor.cancelImport();
@@ -281,8 +284,7 @@ test("Cancel while copying keeps nothing", async () => {
   editor.cancelImport();
   copied.resolve({ sha256: SHA_A, name: "Robot", bytes: 1000, wasNew: true });
   await importing;
-  expect(files.cancelEngine).not.toHaveBeenCalled(); // the engine had nothing of it yet
-  expect(files.convertRobotFile).not.toHaveBeenCalled();
+  expect(files.convertRobotFile).not.toHaveBeenCalled(); // the engine had nothing of it yet
   expect(files.forgetRobotFile).toHaveBeenCalledWith(SHA_A);
   expect(state()).toMatchObject({ doc: robot(), notice: null, importing: null });
 });

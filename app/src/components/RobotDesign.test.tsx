@@ -672,6 +672,7 @@ test("export sends current names", async () => {
     ],
     whole: true,
     destPath: SAVED,
+    cancelId: expect.any(String),
     onStage: expect.anything(),
   });
 });
@@ -747,6 +748,18 @@ test("an export of an unkept change says so, a failed one says why, and a closed
   await expect.element(button("Export STEP")).not.toHaveAttribute("aria-disabled");
   expect(exportRobot).not.toHaveBeenCalled();
   expect(page.getByText(/Saved to/).query()).toBeNull();
+});
+
+test("a cancelled export shows nothing", async () => {
+  mockRust();
+  exportRobot.mockRejectedValueOnce({ kind: "cancelled", message: "Stopped.", line: null });
+  await render(fakeEditor());
+  await exportAs("Only my new parts");
+  await vi.waitFor(() => expect(exportRobot).toHaveBeenCalledOnce());
+  await expect.element(button("Export STEP")).not.toHaveAttribute("aria-disabled");
+  expect(page.getByText(/Stopped/).query()).toBeNull();
+  expect(page.getByRole("alert").query()).toBeNull();
+  expect(document.querySelector(".progress")).toBeNull();
 });
 
 test("without a placed subsystem the whole robot is chosen", async () => {

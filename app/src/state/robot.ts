@@ -69,8 +69,8 @@ const asEngineError = (error: unknown): EngineError =>
 /** One import, from Import until its item is added or it is given up. */
 interface ImportRun {
   isCancelled: boolean;
-  /** The engine has it only while it converts. */
-  phase: "waiting" | "copying" | "converting";
+  /** Stops its convert, and only that. */
+  stop: AbortController;
 }
 
 export class RobotEditor {
@@ -134,7 +134,7 @@ export class RobotEditor {
   /** Copies a STEP file into this laptop's store, converts it and adds it at the origin, unkept. */
   importFile(path: string): Promise<void> {
     if (this.#import && !this.#import.isCancelled) return Promise.resolve(); // one at a time
-    const run: ImportRun = { isCancelled: false, phase: "waiting" };
+    const run: ImportRun = { isCancelled: false, stop: new AbortController() };
     this.#import = run;
     const name = fileStem(path);
     const since = this.#deps.now();
@@ -147,13 +147,16 @@ export class RobotEditor {
     let copied: Imported | null = null;
     try {
       if (run.isCancelled) return;
-      run.phase = "copying";
       copied = await files.importRobotFile(path);
       if (run.isCancelled) return;
-      run.phase = "converting";
-      const report = await files.convertRobotFile(this.#projectId, copied.sha256, (stage) => {
-        if (this.#import === run && !run.isCancelled) this.#set({ importing: { name, stage, since } });
-      });
+      const report = await files.convertRobotFile(
+        this.#projectId,
+        copied.sha256,
+        (stage) => {
+          if (this.#import === run && !run.isCancelled) this.#set({ importing: { name, stage, since } });
+        },
+        run.stop.signal,
+      );
       if (run.isCancelled) return;
       const item = fileItem(copied.sha256, copied.name);
       copied = null; // it is in the robot now
@@ -172,12 +175,12 @@ export class RobotEditor {
     }
   }
 
-  /** Nothing of the import is kept. The engine is stopped only if it has the file already. */
+  /** Nothing of the import is kept. Only its own convert is stopped, if it began. */
   cancelImport(): void {
     const run = this.#import;
     if (!run || run.isCancelled) return;
     run.isCancelled = true;
-    if (run.phase === "converting") void this.#deps.files.cancelEngine().catch(() => {});
+    run.stop.abort();
     this.#set({ importing: null });
   }
 

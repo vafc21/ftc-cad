@@ -60,7 +60,12 @@ test("convert passes stages from the channel in order", async () => {
   const stages: string[] = [];
   expect(await convertRobotFile(PROJECT, SHA, (stage) => stages.push(stage))).toEqual(REPORT);
   expect(stages).toEqual(["read", "save", "model"]);
-  expect(invoke).toHaveBeenCalledWith("convert_robot_file", { projectId: PROJECT, sha256: SHA, onStage: expect.any(FakeChannel) });
+  expect(invoke).toHaveBeenCalledWith("convert_robot_file", {
+    projectId: PROJECT,
+    sha256: SHA,
+    cancelId: expect.any(String),
+    onStage: expect.any(FakeChannel),
+  });
 });
 
 test("a model answer is split into report and glb", async () => {
@@ -92,8 +97,8 @@ test("the other commands are called with Tauri's names for their arguments", asy
   expect(invoke).toHaveBeenLastCalledWith("server_has_file", { sha256: SHA });
 
   invoke.mockResolvedValue(null);
-  await cancelEngine();
-  expect(invoke).toHaveBeenLastCalledWith("cancel_engine");
+  await cancelEngine("4c1d0a6e-2b7f-4e9a-8d3c-5f6e7a8b9c0d");
+  expect(invoke).toHaveBeenLastCalledWith("cancel_engine", { id: "4c1d0a6e-2b7f-4e9a-8d3c-5f6e7a8b9c0d" });
   await forgetRobotFile(SHA);
   expect(invoke).toHaveBeenLastCalledWith("forget_robot_file", { sha256: SHA });
 
@@ -111,6 +116,7 @@ test("the other commands are called with Tauri's names for their arguments", asy
     items,
     whole: true,
     destPath: "/a/robot.step",
+    cancelId: expect.any(String),
     onStage: expect.any(FakeChannel),
   });
 });
@@ -185,7 +191,7 @@ test("errors become EngineErrors", async () => {
     () => robotFileModel(SHA),
     () => placedModel(PROJECT, 1, ""),
     () => exportRobot(PROJECT, "R", [], false, "/a.step", () => {}),
-    () => cancelEngine(),
+    () => cancelEngine("an id"),
     () => forgetRobotFile(SHA),
     () => serverHasFile(SHA),
     () => downloadFile(SHA, () => {}),
@@ -197,4 +203,79 @@ test("errors become EngineErrors", async () => {
     invoke.mockResolvedValue(broken);
     await expect(robotFileModel(SHA)).rejects.toEqual(PLAIN);
   }
+});
+
+/** Commands that wait until the test answers them; cancel_engine answers at once. */
+function waitingCommands() {
+  const asked = new Map<string, { args: Record<string, unknown>; resolve: (answer: unknown) => void; reject: (error: unknown) => void }>();
+  invoke.mockImplementation((command: string, args: Record<string, unknown>) =>
+    command === "cancel_engine" ? Promise.resolve(null) : new Promise((resolve, reject) => asked.set(command, { args, resolve, reject })),
+  );
+  const cancels = () => invoke.mock.calls.filter(([command]) => command === "cancel_engine").map(([, args]) => args.id);
+  return { asked, cancels };
+}
+const STOPPED = { kind: "cancelled", message: "Stopped.", line: null };
+
+test("cancelling an import's convert stops only it, not an export that runs meanwhile", async () => {
+  const { asked, cancels } = waitingCommands();
+  const exporting = exportRobot(PROJECT, "Robot", [], true, "/a/robot.step", () => {});
+  const stop = new AbortController();
+  const converting = convertRobotFile(PROJECT, SHA, () => {}, stop.signal);
+  const [exportId, convertId] = [asked.get("export_robot")?.args.cancelId, asked.get("convert_robot_file")?.args.cancelId];
+  expect(typeof convertId).toBe("string");
+  expect(convertId).not.toBe(exportId);
+  expect(cancels()).toEqual([]);
+  stop.abort();
+  expect(cancels()).toEqual([convertId]);
+  asked.get("convert_robot_file")?.reject(STOPPED);
+  await expect(converting).rejects.toEqual(STOPPED);
+  asked.get("export_robot")?.resolve(null);
+  await expect(exporting).resolves.toBeNull();
+  expect(cancels()).toEqual([convertId]);
+  // Each convert has its own id.
+  const again = convertRobotFile(PROJECT, SHA, () => {});
+  expect(asked.get("convert_robot_file")?.args.cancelId).not.toBe(convertId);
+  asked.get("convert_robot_file")?.resolve(REPORT);
+  await again;
+});
+
+test("a shared convert is stopped only once nobody wants it", async () => {
+  const { asked, cancels } = waitingCommands();
+  const [first, second] = [new AbortController(), new AbortController()];
+  const heard: string[] = [];
+  const one = convertRobotFile(PROJECT, SHA, (stage) => heard.push(`one ${stage}`), first.signal);
+  const two = convertRobotFile(PROJECT, SHA, (stage) => heard.push(`two ${stage}`), second.signal);
+  const { args } = asked.get("convert_robot_file")!;
+  first.abort();
+  expect(cancels()).toEqual([]); // the second still wants it
+  (args.onStage as FakeChannel<string>).onmessage("save");
+  expect(heard).toEqual(["two save"]); // the first hears no more
+  second.abort();
+  expect(cancels()).toEqual([args.cancelId]);
+  // An ask from now on starts a new run rather than join the one that stops.
+  const stopping = asked.get("convert_robot_file")!;
+  const fresh = convertRobotFile(PROJECT, SHA, () => {});
+  const restarted = asked.get("convert_robot_file")!;
+  expect(restarted.args.cancelId).not.toBe(args.cancelId);
+  stopping.reject(STOPPED);
+  await expect(Promise.allSettled([one, two])).resolves.toMatchObject([{ status: "rejected" }, { status: "rejected" }]);
+  // The old run's end leaves the new one in place: a later ask joins it.
+  const joining = convertRobotFile(PROJECT, SHA, () => {});
+  expect(invoke.mock.calls.filter(([command]) => command === "convert_robot_file")).toHaveLength(2);
+  restarted.resolve(REPORT);
+  expect(await fresh).toEqual(REPORT);
+  expect(await joining).toEqual(REPORT);
+
+  // One that can't be cancelled (an item's view) keeps it going; a signal aborted already leaves at once.
+  invoke.mockClear();
+  const view = convertRobotFile(PROJECT, SHA, () => {});
+  const late = convertRobotFile(PROJECT, SHA, () => {}, AbortSignal.abort());
+  expect(cancels()).toEqual([]);
+  asked.get("convert_robot_file")!.resolve(REPORT);
+  expect(await view).toEqual(REPORT);
+  expect(await late).toEqual(REPORT);
+  const alone = convertRobotFile(PROJECT, SHA, () => {}, AbortSignal.abort());
+  expect(cancels()).toEqual([asked.get("convert_robot_file")!.args.cancelId]);
+  asked.get("convert_robot_file")!.reject(STOPPED);
+  await expect(alone).rejects.toEqual(STOPPED);
 });

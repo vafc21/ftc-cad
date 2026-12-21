@@ -187,8 +187,10 @@ export const RobotDesign = memo(function RobotDesign({
         setExported((now) => (now?.step === "saving" ? { step: "saving", stage } : now)),
       );
       setExported({ step: "saved", path, isUnsaved });
-    } catch (error) {
-      setExported({ step: "failed", error: toEngineError(error) });
+    } catch (thrown) {
+      const error = toEngineError(thrown);
+      // Nothing says "Stopped.": a cancelled export just ends.
+      setExported(error.kind === "cancelled" ? null : { step: "failed", error });
     }
   }
 
