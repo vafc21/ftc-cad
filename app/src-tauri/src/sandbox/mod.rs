@@ -218,9 +218,14 @@ impl LockedWorker {
                 self.stop();
                 return Err(SandboxError::Cancelled);
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            let line = match self.receive(left.min(CANCEL_CHECK)) {
-                Err(SandboxError::TimedOut) if !left.is_zero() => continue,
+            // Here, because a worker that prints stages without a pause always has a line ready.
+            let now = Instant::now();
+            if now >= deadline {
+                self.stop();
+                return Err(SandboxError::TimedOut);
+            }
+            let line = match self.receive((deadline - now).min(CANCEL_CHECK)) {
+                Err(SandboxError::TimedOut) => continue,
                 result => result.inspect_err(|_| self.stop())?,
             };
             match serde_json::from_str::<StageLine>(&line) {

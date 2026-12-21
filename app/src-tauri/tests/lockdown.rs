@@ -4,6 +4,8 @@
 //! that only the lock-down stops it. `blocked` checks that the design failed at that very line.
 #![cfg(windows)]
 
+mod common;
+
 use std::fs;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -291,6 +293,36 @@ fn a_file_put_in_the_run_folder_by_the_app_is_readable_by_the_design() {
     assert_eq!(reply["ok"], json!(true), "{reply}");
 
     assert_denied(&project.blocked("pass", &format!("open({}).read()", py(&stored))));
+}
+
+/// The engine moves results out of the run folder into the app's own folders. There they must
+/// be closed to the project's designs, which could otherwise change a cached model by its path.
+#[test]
+fn results_moved_out_of_the_job_folder_are_closed_to_the_design() {
+    let bench = common::Bench::new();
+    let into = bench.new_folder("placed");
+    // `run_placed` asks for `model.step` too; this design writes one in its run folder.
+    let write_step =
+        r#"import glob; open(glob.glob("run-*")[0] + "/model.step", "w").write("ISO-10303-21;")"#;
+    bench
+        .engine
+        .run_placed("test-moved", &design(write_step, "pass"), &into)
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+    for name in ["model.glb", "model.step", "report.json"] {
+        let file = into.join(name);
+        assert!(!fs::read(&file).unwrap().is_empty(), "{name}");
+        let read = format!("open({}, 'rb').read()", py(&file));
+        let error = bench
+            .engine
+            .run_design("test-moved", &design("pass", &read), None)
+            .unwrap_err();
+        assert_eq!(
+            (error.kind.as_str(), error.line),
+            ("build", Some(ACTION_LINE as u32)),
+            "{name}: {error:?}"
+        );
+        assert_denied(&error.message);
+    }
 }
 
 #[test]

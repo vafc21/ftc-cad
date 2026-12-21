@@ -195,9 +195,21 @@ fn memory_and_timeout_words_for_convert_and_export() {
         ),
         (
             SandboxError::TimedOut,
-            Work::Export,
+            Work::WholeExport,
             "timeout",
             "The export took longer than 15 minutes and was stopped.".to_string(),
+        ),
+        (
+            SandboxError::OutOfMemory,
+            Work::WholeExport,
+            "memory",
+            format!("The export needs more memory than this laptop could give. {close}"),
+        ),
+        (
+            SandboxError::TimedOut,
+            Work::Export,
+            "timeout",
+            "The export took too long and was stopped.".to_string(),
         ),
         (
             SandboxError::OutOfMemory,
@@ -841,13 +853,14 @@ mod fakes {
             step
         }
 
+        /// In the project of `run`, so that it finds that project's waiting worker.
         fn convert(
             &self,
             into: &Path,
             stages: &mut Vec<Stage>,
         ) -> Result<ftccad_app::engine::FileReport, EngineError> {
             let step = self.step();
-            (self.engine).convert("robot", &step, into, &mut |stage| stages.push(stage))
+            (self.engine).convert("fake", &step, into, &mut |stage| stages.push(stage))
         }
     }
 
@@ -909,19 +922,38 @@ mod fakes {
             wall_time: Duration::from_secs(count),
             ..Limits::default()
         };
+        // Each worker notes which request it got, and takes 2 s for it.
         let bench = python_fake(
-            &("time.sleep(2)\n".to_string() + &convert_or_design("converted(request['out_dir'])")),
+            &("with open(os.path.join(ROOT, 'handled'), 'a') as handled:\n    \
+               handled.write(f\"{os.getpid()} {request['op']}\\n\")\n\
+               time.sleep(2)\n"
+                .to_string()
+                + &convert_or_design("converted(request['out_dir'])")),
             seconds(1),
             seconds(4),
         );
-        let error = bench.run().unwrap_err();
-        assert_eq!(error.kind, "timeout");
-        // Not the waiting worker of the design limits.
-        let into = bench.new_folder("into");
-        bench
-            .convert(&into, &mut Vec::new())
-            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+        let handled = || {
+            let handled = fs::read_to_string(bench.path("handled")).unwrap();
+            handled.lines().map(str::to_string).collect::<Vec<_>>()
+        };
         assert_eq!(bench.run().unwrap_err().kind, "timeout");
+        let design_worker = bench.starts(2)[1].clone(); // waits until it is there
+        bench
+            .convert(&bench.new_folder("into"), &mut Vec::new())
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+        // A new worker with the long limits, not the waiting one with the design limits.
+        let starts = bench.starts(4);
+        assert_eq!(
+            handled(),
+            [
+                format!("{} run", starts[0]),
+                format!("{} convert", starts[2])
+            ]
+        );
+        assert!(!is_running(&design_worker), "the unused worker still runs");
+        // The worker that waits after the convert has the design limits again.
+        assert_eq!(bench.run().unwrap_err().kind, "timeout");
+        assert_eq!(handled()[2], format!("{} run", starts[3]));
     }
 
     #[test]
@@ -930,29 +962,42 @@ mod fakes {
             wall_time: Duration::from_secs(1),
             ..Limits::CONVERT
         };
-        let bench = python_fake(
-            "while True:\n    stage('read')\n    time.sleep(0.2)",
-            Limits::default(),
-            long,
-        );
-        let begin = Instant::now();
-        let mut stages = Vec::new();
-        let error = bench
-            .convert(&bench.new_folder("into"), &mut stages)
-            .unwrap_err();
-        assert!(
-            begin.elapsed() < Duration::from_secs(3),
-            "{:?}",
-            begin.elapsed()
-        );
-        assert!(stages.len() >= 3, "{stages:?}");
-        assert_eq!(
-            (error.kind.as_str(), error.message.as_str()),
-            (
-                "timeout",
-                "Opening this file took longer than 15 minutes and was stopped."
-            )
-        );
+        // Also when the worker prints many at once and the app is slower to take each one, so
+        // that a line is always ready.
+        let many = "sys.stdout.write('{\"stage\": \"read\"}\\n' * 10000); sys.stdout.flush()";
+        for (pause, slow) in [("time.sleep(0.2)", false), (many, true)] {
+            let bench = python_fake(
+                &format!("while True:\n    {pause}\n    stage('read')"),
+                Limits::default(),
+                long,
+            );
+            let step = bench.step();
+            let into = bench.new_folder("into");
+            let begin = Instant::now();
+            let mut stages = 0;
+            let error = (bench.engine)
+                .convert("robot", &step, &into, &mut |_| {
+                    stages += 1;
+                    if slow {
+                        sleep(Duration::from_millis(1));
+                    }
+                })
+                .unwrap_err();
+            assert!(
+                begin.elapsed() < Duration::from_secs(3),
+                "{pause}: {:?}",
+                begin.elapsed()
+            );
+            assert!(stages >= 3, "{pause}: {stages} stages");
+            assert_eq!(
+                (error.kind.as_str(), error.message.as_str()),
+                (
+                    "timeout",
+                    "Opening this file took longer than 15 minutes and was stopped."
+                ),
+                "{pause}"
+            );
+        }
     }
 
     #[test]
@@ -1096,6 +1141,32 @@ mod fakes {
             assert_eq!(error.message, BROKEN, "{model}");
             assert!(bench.log().contains("not a GLB file"), "{}", bench.log());
             assert_eq!(names_in(&into), Vec::<String>::new());
+        }
+    }
+
+    /// Results are copied into new files, so a design that kept a hard link to one can't reach
+    /// the app's copy. On Windows a new file also gets the rights of `into`, see lockdown.rs.
+    #[test]
+    fn results_are_new_files_in_their_folder() {
+        use std::os::unix::fs::MetadataExt;
+        // The reply waits until the links are made.
+        let bench = python_bench(
+            "replies, reply = [], say\n\
+             say = replies.append\n\
+             converted(request['out_dir'])\n\
+             for name in ('model.glb', 'assembly.xbf'):\n    \
+                 os.link(os.path.join(request['out_dir'], name), os.path.join(ROOT, 'kept-' + name))\n\
+             reply(replies[0])",
+        );
+        let into = bench.new_folder("into");
+        bench
+            .convert(&into, &mut Vec::new())
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+        for name in ["model.glb", "assembly.xbf"] {
+            let kept = fs::metadata(bench.path(&format!("kept-{name}"))).unwrap();
+            let result = fs::metadata(into.join(name)).unwrap();
+            assert_ne!(kept.ino(), result.ino(), "{name}");
+            assert_eq!(result.nlink(), 1, "{name}");
         }
     }
 
@@ -1271,8 +1342,8 @@ mod fakes {
         };
         export(true).unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
         assert_eq!(
-            export(false).unwrap_err(),
-            EngineError::from(SandboxError::TimedOut)
+            export(false).unwrap_err().message,
+            "The export took too long and was stopped."
         );
 
         let bench = python_fake("time.sleep(60)", Limits::default(), seconds(1));

@@ -208,11 +208,12 @@ pub enum ExportItem {
 /// What the engine was doing when its worker was stopped. It picks the words for the user.
 #[derive(Clone, Copy, Debug)]
 pub enum Work {
-    /// Within the limits for designs.
     Design,
     Convert,
-    /// The whole robot, within the convert limits.
+    /// Only the new parts of a robot, within the limits for designs.
     Export,
+    /// The whole robot, within the convert limits.
+    WholeExport,
 }
 
 /// A problem in words for the user.
@@ -247,7 +248,10 @@ impl EngineError {
                 "timeout",
                 "Opening this file took longer than 15 minutes and was stopped.",
             ),
-            (SandboxError::TimedOut, Work::Export) => (
+            (SandboxError::TimedOut, Work::Export) => {
+                ("timeout", "The export took too long and was stopped.")
+            }
+            (SandboxError::TimedOut, Work::WholeExport) => (
                 "timeout",
                 "The export took longer than 15 minutes and was stopped.",
             ),
@@ -259,7 +263,7 @@ impl EngineError {
                 "memory",
                 "Opening this file needs more memory than this laptop could give. Close other programs and try again.",
             ),
-            (SandboxError::OutOfMemory, Work::Export) => (
+            (SandboxError::OutOfMemory, Work::Export | Work::WholeExport) => (
                 "memory",
                 "The export needs more memory than this laptop could give. Close other programs and try again.",
             ),
@@ -513,7 +517,11 @@ impl Engine {
         }
         let how = How {
             limits: if whole { self.long_limits } else { self.limits },
-            work: if whole { Work::Export } else { Work::Design },
+            work: if whole {
+                Work::WholeExport
+            } else {
+                Work::Export
+            },
             stages: Some(on_stage),
         };
         const NAME: &str = "robot.step";
@@ -862,17 +870,28 @@ fn is_glb_start(start: &[u8], size: u64) -> bool {
         && number(8).map(u32::from_le_bytes).map(u64::from) == Some(size)
 }
 
-/// Copies a file of the app into a run folder. Into a new file rather than with `fs::copy`, so
-/// that on Windows it gets the rights of the run folder, which the worker has.
+/// Copies a file of the app into a run folder, where the worker may use it.
 fn copy_in(from: &Path, to: &Path) -> Result<(), Failure> {
-    let copy = || io::copy(&mut File::open(from)?, &mut File::create_new(to)?);
-    copy()
-        .map(drop)
-        .map_err(|error| Failure::files(error, from))
+    copy_to_new(from, to).map_err(|error| Failure::files(error, from))
+}
+
+/// Copies into a new file, which on Windows gets the rights of its folder. `fs::copy` and
+/// `fs::rename` would keep the rights that the file had: a result moved out of the job folder
+/// would stay open to the project's designs. Leaves no half file.
+fn copy_to_new(from: &Path, to: &Path) -> io::Result<()> {
+    let mut from = File::open(from)?;
+    let mut file = File::create_new(to)?;
+    let copied = io::copy(&mut from, &mut file);
+    if copied.is_err() {
+        drop(file);
+        let _ = fs::remove_file(to);
+    }
+    copied.map(drop)
 }
 
 /// Moves checked results from the run folder into `into`, an empty folder of the app, and
-/// writes `report` there as report.json. If that fails, `into` is left empty.
+/// writes `report` there as report.json. If that fails, `into` is left empty. Each result is
+/// copied into a new file, see `copy_to_new`.
 fn move_results(
     out_dir: &Path,
     names: &[&str],
@@ -883,9 +902,11 @@ fn move_results(
     let mut moved = Vec::new();
     let mut move_all = || {
         for name in names {
-            let to = into.join(name);
-            fs::rename(out_dir.join(name), &to).map_err(|error| Failure::files(error, &to))?;
+            let (from, to) = (out_dir.join(name), into.join(name));
+            copy_to_new(&from, &to).map_err(|error| Failure::files(error, &to))?;
             moved.push(to);
+            // If this fails, the next request empties the job folder anyway.
+            let _ = fs::remove_file(&from);
         }
         let to = into.join("report.json");
         moved.push(to.clone());
