@@ -19,13 +19,18 @@ on:
     branches: ["**"]
     # The server and the web part of the app have their own workflows (server.yml, app.yml).
     # Windows minutes cost double, so a push that only touches those does not start this one. The
-    # engine's tests read the server's start design, so that one file still does. A later pattern
-    # wins over an earlier one.
+    # engine's tests read the server's start design, so that one file still does, and the app's
+    # transfer tests run the real server, so its code and packages do too. A later pattern wins
+    # over an earlier one.
     paths:
       - "**"
       - "!**/*.md"
       - "!docs/**"
       - "!server/**"
+      - "server/src/**"
+      - "server/tests/**"
+      - "server/pyproject.toml"
+      - "server/requirements-jetson.lock"
       - "!protocol/**"
       - "!app/**"
       - "app/scripts/**"
@@ -68,7 +73,7 @@ jobs:
       - run: pytest
 
   # The tests run designs with the engine from engine/.venv, which they find by that path. They
-  # set the unlock switch themselves.
+  # set the unlock switch themselves. The transfer tests start the real server from server/.venv.
   app-unix:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -80,8 +85,17 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: engine/pyproject.toml
+          cache-dependency-path: |
+            engine/pyproject.toml
+            server/pyproject.toml
+            server/requirements-jetson.lock
       - run: python -m venv engine/.venv && engine/.venv/bin/pip install -e engine
+      # As server.yml installs it: the packages the Jetson gets, then the tests' own.
+      - name: The server, for the transfer tests
+        run: |
+          python -m venv server/.venv
+          server/.venv/bin/pip install --require-hashes --no-deps --only-binary :all: -r server/requirements-jetson.lock
+          server/.venv/bin/pip install -e "server[dev]"
       - name: What Tauri needs on Linux # https://v2.tauri.app/start/prerequisites/#linux
         run: |
           sudo apt-get update

@@ -358,11 +358,12 @@ fn has_file_reads_200_and_404() {
     let (url, server) = stand_in(vec![
         Answer::With(200, Vec::new()),
         Answer::With(404, json(r#"{"error": "Not found."}"#)),
-        Answer::With(401, json(r#"{"error": "That key is not valid."}"#)),
+        Answer::With(500, Vec::new()),
+        Answer::With(200, b"the file".to_vec()),
     ]);
     assert!(has_file(&url, KEY, &sha256).unwrap());
     assert!(!has_file(&url, KEY, &sha256).unwrap());
-    // A HEAD answer has no body, so no sentence comes with a refusal.
+    // A refused HEAD is asked again as a GET; one that is not refused has no sentence.
     assert_eq!(
         message(has_file(&url, KEY, &sha256)),
         "The server had a problem. Try again."
@@ -371,7 +372,24 @@ fn has_file_reads_200_and_404() {
     assert_eq!(seen[0].method, "HEAD");
     assert_eq!(seen[0].path, format!("/files/{sha256}"));
     assert_eq!(seen[0].headers["authorization"], format!("Bearer {KEY}"));
+    assert_eq!(seen[3].method, "GET");
+    assert_eq!(seen[3].path, format!("/files/{sha256}"));
+    assert_eq!(seen[3].headers["authorization"], format!("Bearer {KEY}"));
     assert_eq!(message(has_file(&nobody(), KEY, &sha256)), UNREACHABLE);
+}
+
+#[test]
+fn a_refused_question_brings_the_sentence_of_the_same_get() {
+    let sha256 = sha256_hex(b"a file");
+    let removed = "This laptop was removed from the team.";
+    let (url, server) = stand_in(vec![
+        Answer::With(401, Vec::new()),
+        Answer::With(401, json(&format!(r#"{{"error": "{removed}"}}"#))),
+    ]);
+    assert_eq!(message(has_file(&url, KEY, &sha256)), removed);
+    let seen = server.join().unwrap();
+    let asked: Vec<_> = seen.iter().map(|seen| seen.method.as_str()).collect();
+    assert_eq!(asked, ["HEAD", "GET"]);
 }
 
 #[test]
@@ -384,6 +402,7 @@ fn the_key_is_never_in_an_error() {
         Answer::With(403, json(r#"{"error": "Only a builder can do this."}"#)),
         Answer::SendHalf(source.bytes.clone()),
         Answer::With(200, b"other bytes".to_vec()),
+        Answer::With(500, Vec::new()),
         Answer::With(500, Vec::new()),
     ]);
     let errors = [
@@ -444,10 +463,17 @@ mod real_server {
                 .stderr(fs::File::create(&errors).unwrap())
                 .spawn()
                 .unwrap();
-            let mut line = String::new();
-            BufReader::new(child.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
+            // Read in a thread, so that a server that hangs can't hang the tests.
+            let (tell, told) = std::sync::mpsc::channel();
+            let stdout = child.stdout.take().unwrap();
+            thread::spawn(move || {
+                let mut line = String::new();
+                let _ = BufReader::new(stdout).read_line(&mut line);
+                let _ = tell.send(line);
+            });
+            let line = told
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap_or_default();
             let said: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| {
                 let _ = child.kill();
                 panic!(
@@ -521,6 +547,10 @@ mod real_server {
             server.sentence("too_big")
         );
         assert!(!has_file(&server.url, &server.key("lead"), &source.sha256).unwrap());
+        assert_eq!(
+            message(has_file(&server.url, "not-a-key", &source.sha256)),
+            server.sentence("bad_key")
+        );
     }
 
     #[test]

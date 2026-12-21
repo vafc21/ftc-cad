@@ -98,14 +98,29 @@ fn has_file_within(
     stall: Duration,
 ) -> Result<bool, EngineError> {
     checked_sha256(sha256)?;
-    let response = (client(stall)?.head(file_url(url, sha256)))
-        .bearer_auth(key)
-        .send()
-        .map_err(no_answer)?;
-    match response.status() {
+    let client = client(stall)?;
+    let ask = |client: &Client| {
+        (client.head(file_url(url, sha256)))
+            .bearer_auth(key)
+            .send()
+            .map_err(no_answer)
+    };
+    match ask(&client)?.status() {
         StatusCode::OK => Ok(true),
         StatusCode::NOT_FOUND => Ok(false),
-        _ => Err(refusal(response)),
+        _ => Err(refusal_of_get(&client, url, key, sha256)),
+    }
+}
+
+/// A HEAD answer has no body, so a refused one is asked again as a GET, whose answer brings the
+/// sentence: a key that was removed, a server that is busy. A GET that is not refused has
+/// nothing to say about it, and its file is not read.
+fn refusal_of_get(client: &Client, url: &str, key: &str, sha256: &str) -> EngineError {
+    let answer = (client.get(file_url(url, sha256))).bearer_auth(key).send();
+    match answer {
+        Ok(response) if response.status() != StatusCode::OK => refusal(response),
+        Ok(_) => refusal_in(b""),
+        Err(error) => no_answer(error),
     }
 }
 
