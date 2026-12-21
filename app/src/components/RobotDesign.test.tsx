@@ -7,7 +7,7 @@ import "../App.css";
 import { type FileItem, type RobotDoc, type SubsystemItem, writeRobot } from "../lib/robot";
 import type { ProjectInfo } from "../lib/serverClient";
 import type { ItemView, RobotEditor, RobotState } from "../state/robot";
-import { plateGlb } from "../testing";
+import { inWideFont, plateGlb } from "../testing";
 import { RobotDesign } from "./RobotDesign";
 
 const WHY = "Mechanical leads and mentors can change the robot. Your position: Builder.";
@@ -574,7 +574,12 @@ const isInside = (element: Element, width: number, height: number) => {
   return left >= 0 && right <= width && top >= 0 && bottom <= height;
 };
 
-test.for(["light", "dark"] as const)("fits 911 x 480 in %s, and works by keyboard alone", async (theme) => {
+test.for([
+  ["light", ""],
+  ["dark", ""],
+  ["dark", " in a wide font"],
+] as const)("fits 911 x 480 in %s%s, and works by keyboard alone", async ([theme, font]) => {
+  if (font) inWideFont();
   await commands.setTheme(theme);
   await page.viewport(911, 480);
   const many: SubsystemItem[] = Array.from({ length: 30 }, (_, i) => ({

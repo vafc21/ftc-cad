@@ -178,14 +178,16 @@ details[open] > summary .i-next { rotate: 90deg; }
 .line { display: flex; align-items: center; gap: 6px 8px; }
 .problem { margin-top: 8px; color: var(--failed); overflow-wrap: anywhere; }
 
-/* A single rail for the project and application actions. Export belongs to Design. */
+/* A single rail for the project and application actions. Export belongs to Design. Its column grows
+   with a wider font (Segoe UI Variable, Linux's DejaVu Sans) rather than break "Export STEP" in two: the
+   top bar gives way instead. */
 .app {
   display: grid;
   grid-template:
     "top    top       export"    var(--bar)
     "middle assistant assistant" minmax(0, 1fr)
     "bottom usage     usage"     minmax(var(--status), auto)
-    / minmax(0, 1fr) calc(var(--side) - var(--export)) var(--export);
+    / minmax(0, 1fr) calc(var(--side) - var(--export)) minmax(var(--export), max-content);
   height: 100vh;
 }
 .top, .export, .bottom, .brand, .notices, .server, .bottom p {

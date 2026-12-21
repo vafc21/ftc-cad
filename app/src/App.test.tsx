@@ -8,7 +8,7 @@ import type { Report } from "./lib/engine";
 import plate from "./lib/plate.py?raw";
 import type { Settings } from "./lib/settings";
 import { AUTO_CHECK_MS, type UpdateCheck } from "./lib/updates";
-import { DRAW_CALLS, answer, countCalls, frames, plateGlb } from "./testing";
+import { DRAW_CALLS, answer, countCalls, frames, inWideFont, plateGlb } from "./testing";
 import { ARM, CLAW, FakeLaptop, FakeServer, JOB, JOB_2, REMOVED, REPORT, json, proposalFor, savedSettings } from "./testingServer";
 
 let server: FakeServer;
@@ -827,11 +827,13 @@ test("Check for updates in the settings also brings the line to the top bar", as
   await expect.element(updateLine).toHaveTextContent("FTC CAD 0.2.0 is available · Download");
 });
 
-// A 1366 x 768 laptop, and the same one with Windows set to 150 %.
+// A 1366 x 768 laptop, and the same one with Windows set to 150 %, also in a font wider than the Mac's.
 test.for([
-  [1366, 768],
-  [911, 480],
-] as const)("it fits a window of %i x %i, with much to show", async ([width, height]) => {
+  [1366, 768, ""],
+  [911, 480, ""],
+  [911, 480, " in a wide font"],
+] as const)("it fits a window of %i x %i%s, with much to show", async ([width, height, font]) => {
+  if (font) inWideFont();
   await page.viewport(width, height);
   const long = "Long words ".repeat(90) + "x".repeat(300);
   server.projects[0].name = long;

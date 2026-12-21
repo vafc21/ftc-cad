@@ -1,11 +1,23 @@
 /** Helpers for tests. */
-import { vi } from "vitest";
+import { onTestFinished, vi } from "vitest";
 import plateUrl from "./view/fixtures/plate.glb?url";
 
 declare module "vitest/browser" {
   interface BrowserCommands {
     setTheme: (theme: "light" | "dark") => Promise<void>;
   }
+}
+
+/**
+ * Draws every word of the page, for this test only, in a font wider than the Mac's: Verdana (Mac and Windows) or
+ * DejaVu Sans (Linux, as on GitHub). Both are wider than Segoe UI Variable, so a screen that fits in it fits on
+ * Windows too.
+ */
+export function inWideFont(): void {
+  const style = document.createElement("style");
+  style.textContent = '*, ::before, ::after { font-family: Verdana, "DejaVu Sans", sans-serif !important; }';
+  document.head.append(style);
+  onTestFinished(() => style.remove());
 }
 
 /** What src-tauri/src/engine.rs answers: the length of the report, the report, the model file. */
