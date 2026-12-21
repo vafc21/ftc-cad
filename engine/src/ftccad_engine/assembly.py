@@ -1,0 +1,284 @@
+"""A STEP file read as an assembly (XCAF): names, colours, and repeated parts kept once with their placements."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import struct
+
+from build123d import Vector
+from OCP.BinXCAFDrivers import BinXCAFDrivers, BinXCAFDrivers_DocumentRetrievalDriver
+from OCP.Bnd import Bnd_Box
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.collections import (
+    IndexedDataMap_TCollection_AsciiString_TCollection_AsciiString,
+    Sequence_TCollection_AsciiString,
+    Sequence_TDF_Label,
+)
+from OCP.IFSelect import IFSelect_RetDone
+from OCP.Message import Message_ProgressRange
+from OCP.PCDM import PCDM_ReaderStatus, PCDM_StoreStatus
+from OCP.RWGltf import RWGltf_CafWriter
+from OCP.RWMesh import RWMesh_CoordinateSystem
+from OCP.STEPCAFControl import STEPCAFControl_Reader
+from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
+from OCP.TDataStd import TDataStd_Name
+from OCP.TDF import TDF_Label, TDF_Tool
+from OCP.TDocStd import TDocStd_Document
+from OCP.TopAbs import TopAbs_SOLID
+from OCP.TopExp import TopExp_Explorer
+from OCP.XCAFApp import XCAFApp_Application
+from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
+
+from .measure import _vec
+
+COPY_FILES: tuple[str, ...] = ("assembly.xbf",)
+"""The files of the assembly copy, inside the folder given to save_copy and open_copy.
+
+One XBF (OCCT's binary XCAF document). Chosen by the Task 1 spike on 2026-12-20: a three-part fixture
+saved with XCAFApp_Application.SaveAs came back in a new process through
+BinXCAFDrivers_DocumentRetrievalDriver.Read (PCDM_RS_OK, 1-2 ms) with its names, the red colour, and both
+wheel components pointing at one shape label; no face triangulated; a STEP written from it has 3 assembly
+occurrences and 2 solid bodies. The real robot's XBF (194 MB) saves in about 1 s and reopens in 2.6 s.
+(XCAFApp_Application.Open hands back an empty document from Python, so it is not used.)
+"""
+
+LINEAR_DEFLECTION = 0.3  # mm, for the 3D model
+ANGULAR_DEFLECTION = 0.5  # radians
+
+_FORMAT = "BinXCAF"
+_UNIT_NAMES = {"MILLIMETRE": "mm", "INCH": "in", "METRE": "m"}
+_SAVE_FAILED = "The file could not be saved."
+# Names some CAD exports give every body (Onshape via HOOPS writes "0"); the instance then has the real name.
+_GENERIC_NAMES = {"", "COMPOUND", "SOLID", "SHELL"}
+_OCCURRENCE = re.compile(r"\s+(<[0-9]+>|\([0-9]+\))$")  # "Roller Shim <3>", "Roller Shim (3)"; not "Standoff(8)"
+
+
+class ImportProblem(Exception):
+    """A STEP file that can't be used, or a copy that can't be written; kind and message go to the app."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+_app_ready = False
+
+
+def _app() -> XCAFApp_Application:
+    global _app_ready
+    app = XCAFApp_Application.GetApplication_s()
+    if not _app_ready:
+        BinXCAFDrivers.DefineFormat_s(app)
+        _app_ready = True
+    return app
+
+
+def _labels(sequence: Sequence_TDF_Label) -> list[TDF_Label]:
+    return [sequence.Value(i) for i in range(1, sequence.Length() + 1)]
+
+
+def _free_labels(doc: TDocStd_Document) -> list[TDF_Label]:
+    """The top shapes of the document: the shapes that are not a component of another."""
+    labels = Sequence_TDF_Label()
+    XCAFDoc_DocumentTool.ShapeTool_s(doc.Main()).GetFreeShapes(labels)
+    return _labels(labels)
+
+
+def _free_shapes(doc: TDocStd_Document) -> list:
+    return [XCAFDoc_ShapeTool.GetShape_s(label) for label in _free_labels(doc)]
+
+
+def _units(reader: STEPCAFControl_Reader) -> str:
+    lengths, angles, solid_angles = (Sequence_TCollection_AsciiString() for _ in range(3))
+    reader.Reader().FileUnits(lengths, angles, solid_angles)
+    names: list[str] = []
+    for i in range(1, lengths.Length() + 1):
+        raw = lengths.Value(i).ToCString()
+        name = _UNIT_NAMES.get(raw.upper(), raw.lower())
+        if name not in names:
+            names.append(name)
+    return ", ".join(names)
+
+
+def read_step(path: str) -> tuple[TDocStd_Document, str]:
+    """The file as an XCAF document (geometry in mm) and the length units it declares ("mm", "in", ...)."""
+    doc = TDocStd_Document(TCollection_ExtendedString(_FORMAT))
+    _app().InitDocument(doc)
+    reader = STEPCAFControl_Reader()
+    reader.SetNameMode(True)
+    reader.SetColorMode(True)
+    reader.SetLayerMode(False)
+    if reader.ReadFile(path) != IFSelect_RetDone or not reader.Transfer(doc):
+        raise ImportProblem("not_step", "This isn't a STEP file.")
+    if not any(TopExp_Explorer(shape, TopAbs_SOLID).More() for shape in _free_shapes(doc)):
+        raise ImportProblem("no_solids", "This STEP file has no solid parts.")
+    return doc, _units(reader)
+
+
+def save_copy(doc: TDocStd_Document, folder: str) -> None:
+    """Save the assembly copy into folder. Call before meshing, so that no triangles are saved."""
+    path = TCollection_ExtendedString(os.path.join(folder, COPY_FILES[0]), True)
+    if _app().SaveAs(doc, path) != PCDM_StoreStatus.PCDM_SS_OK:
+        raise ImportProblem("export", _SAVE_FAILED)
+
+
+def open_copy(folder: str) -> TDocStd_Document:
+    """The assembly saved by save_copy into folder."""
+    doc = TDocStd_Document(TCollection_ExtendedString(_FORMAT))
+    driver = BinXCAFDrivers_DocumentRetrievalDriver()
+    driver.Read(TCollection_ExtendedString(os.path.join(folder, COPY_FILES[0]), True), doc, _app())
+    if driver.GetStatus() != PCDM_ReaderStatus.PCDM_RS_OK:
+        raise RuntimeError(f"The assembly copy in {folder!r} did not open: {driver.GetStatus()}")
+    return doc
+
+
+def write_glb(doc: TDocStd_Document, path: str) -> None:
+    """The 3D model: metres, Y up (glTF's own), each repeated part one mesh used by several nodes."""
+    for shape in _free_shapes(doc):
+        BRepMesh_IncrementalMesh(shape, LINEAR_DEFLECTION, False, ANGULAR_DEFLECTION, True)
+    writer = RWGltf_CafWriter(TCollection_AsciiString(path), True)
+    # As build123d's export_gltf: the shapes are in mm with Z up, glTF wants metres with Y up.
+    converter = writer.ChangeCoordinateSystemConverter()
+    converter.SetInputLengthUnit(0.001)
+    converter.SetInputCoordinateSystem(RWMesh_CoordinateSystem.RWMesh_CoordinateSystem_Zup)
+    writer.SetParallel(True)
+    written = writer.Perform(
+        doc, IndexedDataMap_TCollection_AsciiString_TCollection_AsciiString(), Message_ProgressRange()
+    )
+    if not written:
+        raise ImportProblem("export", _SAVE_FAILED)
+    _share_repeated_meshes(path)
+
+
+def _share_repeated_meshes(path: str) -> None:
+    """Make every use of a repeated part point at one mesh.
+
+    The writer shares the triangles of a repeated part, but gives each use its own copy of the mesh
+    entry; the app reads each mesh entry once (app/src/view/glb.ts), so equal entries become one.
+    """
+    with open(path, "rb") as file:
+        data = memoryview(file.read())
+    json_length = struct.unpack_from("<I", data, 12)[0]
+    gltf = json.loads(bytes(data[20:20 + json_length]))
+    meshes, index_of, kept, new_index = gltf.get("meshes", []), {}, [], []
+    for mesh in meshes:
+        key = json.dumps(mesh, sort_keys=True)
+        if key not in index_of:
+            index_of[key] = len(kept)
+            kept.append(mesh)
+        new_index.append(index_of[key])
+    if len(kept) == len(meshes):
+        return
+    gltf["meshes"] = kept
+    for node in gltf.get("nodes", []):
+        if "mesh" in node:
+            node["mesh"] = new_index[node["mesh"]]
+    text = json.dumps(gltf, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    text += b" " * (-len(text) % 4)  # chunks keep a length that is a multiple of 4
+    rest = data[20 + json_length:]
+    with open(path, "wb") as file:
+        file.write(struct.pack("<4sII", b"glTF", 2, 20 + len(text) + len(rest)))
+        file.write(struct.pack("<I4s", len(text), b"JSON"))
+        file.write(text)
+        file.write(rest)
+
+
+def _add_exact(box: Bnd_Box, shape) -> None:
+    BRepBndLib.AddOptimal_s(shape, box, False, False)  # the geometry, not the mesh
+
+
+def _size(box: Bnd_Box) -> list[float]:
+    if box.IsVoid():
+        return [0.0, 0.0, 0.0]
+    low, high = box.CornerMin(), box.CornerMax()
+    return _vec(Vector(high.X() - low.X(), high.Y() - low.Y(), high.Z() - low.Z()))
+
+
+def _meshed_size(shape) -> list[float]:
+    """From the model's triangles, so call after write_glb: fast, and up to the deflection too large."""
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape, box, True)
+    return _size(box)
+
+
+def _label_name(label: TDF_Label | None) -> str:
+    """The label's name; "" when it has none, or only the "=>[0:1:1:2]" that XCAF makes up for an instance."""
+    name = TDataStd_Name()
+    if label is None or not label.FindAttribute(TDataStd_Name.GetID_s(), name):
+        return ""
+    text = name.Get().ToExtString()
+    return "" if text.startswith("=>[") else text
+
+
+def _is_generic(name: str) -> bool:
+    return name.strip().upper() in _GENERIC_NAMES or name.strip().isdecimal()
+
+
+def _part_name(shape: TDF_Label, instance_name: str) -> str:
+    """The shape's own name; if that is generic, instance_name without " <3>" or " (3)" (if it has one)."""
+    own = _label_name(shape)
+    if _is_generic(own):
+        from_instance = _OCCURRENCE.sub("", instance_name).strip()
+        if from_instance:
+            return from_instance
+    return own or "Unnamed part"
+
+
+def _count_parts(label: TDF_Label, counts: dict[str, list], instance: TDF_Label | None = None) -> None:
+    """Add each simple shape met in label's expanded tree to counts.
+
+    counts: entry -> [label, name of its first instance that has a real one ("" if none has), times used].
+    """
+    if XCAFDoc_ShapeTool.IsReference_s(label):
+        referred = TDF_Label()
+        XCAFDoc_ShapeTool.GetReferredShape_s(label, referred)
+        _count_parts(referred, counts, label)
+    elif XCAFDoc_ShapeTool.IsAssembly_s(label):
+        components = Sequence_TDF_Label()
+        XCAFDoc_ShapeTool.GetComponents_s(label, components, False)
+        for component in _labels(components):
+            _count_parts(component, counts)
+    else:
+        entry = TCollection_AsciiString()
+        TDF_Tool.Entry_s(label, entry)
+        found = counts.setdefault(entry.ToCString(), [label, "", 0])
+        if not found[1]:
+            # An instance written without a name reads back as "=>[0:1:1:2]" (dropped by _label_name) or as
+            # a number the reader makes up: neither is a name.
+            name = _label_name(instance)
+            found[1] = "" if _is_generic(name) else name
+        found[2] += 1
+
+
+def report(doc: TDocStd_Document, units: str) -> dict:
+    """Units, total size, number of solids (every repeat counted) and the parts list, sorted by name then size.
+
+    Call after write_glb: part sizes come from its triangles (within LINEAR_DEFLECTION; exact boxes of the
+    real robot's parts took 27 s). The total size stays exact (53 s on the real robot).
+    """
+    total, solids, counts = Bnd_Box(), 0, {}
+    for label in _free_labels(doc):
+        shape = XCAFDoc_ShapeTool.GetShape_s(label)
+        _add_exact(total, shape)
+        explorer = TopExp_Explorer(shape, TopAbs_SOLID)
+        while explorer.More():
+            solids += 1
+            explorer.Next()
+        _count_parts(label, counts)
+    parts = [
+        {
+            "name": _part_name(label, instance_name),
+            "size": _meshed_size(XCAFDoc_ShapeTool.GetShape_s(label)),
+            "count": count,
+        }
+        for label, instance_name, count in counts.values()
+    ]
+    return {
+        "units": units,
+        "total_size": _size(total),
+        "solids": solids,
+        "parts": sorted(parts, key=lambda part: (part["name"], part["size"])),
+    }
