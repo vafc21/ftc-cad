@@ -265,7 +265,6 @@ fn a_real_step_file_converts() {
 }
 
 #[test]
-#[ignore = "needs the engine's convert op (Task 1), and export_robot and run with_step (Task 2)"]
 fn the_whole_robot_exports_with_a_placed_subsystem() {
     let bench = Bench::new();
     let step = plate_step(&bench);

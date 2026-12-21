@@ -6,6 +6,13 @@ export const digits = (value: number) => millimetres.format(value);
 /** Such as "60 x 40 x 6". */
 export const sides = (size: readonly number[]) => size.map(digits).join(" x ");
 
+/** Without what Windows does not allow in the name of a file. */
+export function fileName(name: string): string {
+  const allowed = name.replace(/[\\/:*?"<>|\p{Cc}]+/gu, " ").trim();
+  const short = [...allowed].slice(0, 100).join("").replace(/[. ]+$/, "");
+  return !short || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(short) ? `Design ${short}`.trim() : short;
+}
+
 /** Such as "1 hole" or "2 holes". */
 export const count = (number: number, thing: string) => `${number} ${thing}${number === 1 ? "" : "s"}`;
 

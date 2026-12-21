@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import "./App.css";
 import { AssistantPanel } from "./components/AssistantPanel";
-import { Design, type ExportState, type View } from "./components/Design";
+import { Design, type View } from "./components/Design";
 import { Icon, Mark } from "./components/Icons";
 import { chooseStepFile } from "./components/ImportProgress";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { JoinDialog, shownAddress } from "./components/JoinDialog";
 import { CHANGE_READY, ProjectMenu } from "./components/ProjectMenu";
-import { RobotDesign } from "./components/RobotDesign";
+import { type RobotExport, RobotDesign } from "./components/RobotDesign";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { TeamScreen } from "./components/TeamScreen";
 import { UpdateLine } from "./components/UpdateLine";
 import { WelcomeDialog } from "./components/WelcomeDialog";
+import type { ExportState } from "./lib/engine";
 import plate from "./lib/plate.py?raw";
 import { EMPTY_ROBOT, writeRobot } from "./lib/robot";
 import * as robotFiles from "./lib/robotFiles";
@@ -54,6 +55,13 @@ export function App() {
   /** Who joined last, for the status line. */
   const [joined, setJoined] = useState<string | null>(null);
   const [exported, setExported] = useState<ExportState | null>(null);
+  /** Each robot project's export, by its id: it is still told after another project was open. */
+  const [robotExports, setRobotExports] = useState<Record<string, RobotExport | null>>({});
+  const robotExported = useCallback(
+    (id: string, change: (now: RobotExport | null) => RobotExport | null) =>
+      setRobotExports((all) => ({ ...all, [id]: change(all[id] ?? null) })),
+    [],
+  );
   const [view, setView] = useState<View | null>(null);
   /** One for each robot project, for the app's life: a change that isn't kept survives opening another project. */
   const [robots] = useState(() => new Map<string, RobotEditor>());
@@ -161,6 +169,8 @@ export function App() {
           hasViewHelp={state.url !== undefined && !state.knowsView}
           onViewTurned={workspace.viewTurned}
           onGotLatest={getLatest}
+          exported={robotExports[robotId!] ?? null}
+          onExported={robotExported}
         />
       ) : (
         <Design
