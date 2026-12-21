@@ -65,14 +65,16 @@ async function command<T>(name: string, args?: Record<string, unknown>): Promise
  * joins it, rather than running the engine twice; it hears the stages from then on.
  */
 function shared<T, S>(runs: Map<string, { result: Promise<T>; hear: Set<(said: S) => void> }>) {
-  return (key: string, onSaid: ((said: S) => void) | null, start: (tell: Channel<S>) => Promise<T>): Promise<T> => {
+  return (key: string, onSaid: ((said: S) => void) | null, start: (channel: () => Channel<S>) => Promise<T>): Promise<T> => {
     const running = runs.get(key);
     if (running) {
       if (onSaid) running.hear.add(onSaid);
       return running.result;
     }
     const hear = new Set(onSaid ? [onSaid] : []); // before the start: Rust may tell at once
-    const result = start(new Channel<S>((said) => hear.forEach((listener) => listener(said)))).finally(() => runs.delete(key));
+    // A channel only for a command that tells something: each one holds a callback until it is dropped.
+    const channel = () => new Channel<S>((said) => hear.forEach((listener) => listener(said)));
+    const result = start(channel).finally(() => runs.delete(key));
     runs.set(key, { result, hear });
     return result;
   };
@@ -87,7 +89,7 @@ export const robotFileState = (sha256: string): Promise<FileState> => command("r
 
 /** Reads the STEP once and keeps a fast copy, a 3D model and a report. Up to 15 minutes. */
 export const convertRobotFile = (projectId: string, sha256: string, onStage: (stage: Stage) => void): Promise<FileReport> =>
-  converting(sha256, onStage, (channel) => command("convert_robot_file", { projectId, sha256, onStage: channel }));
+  converting(sha256, onStage, (channel) => command("convert_robot_file", { projectId, sha256, onStage: channel() }));
 
 /** An answer that can't be split is the app's own problem. */
 function modelOf<T>(answer: ArrayBuffer): { report: T; glb: ArrayBuffer } {

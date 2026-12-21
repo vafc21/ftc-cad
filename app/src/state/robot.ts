@@ -40,6 +40,8 @@ export interface RobotState {
   importing: { name: string; stage: Stage | "copying"; since: number } | null;
   keeping: { step: "sending"; name: string; done: number; total: number } | { step: "keeping" } | null;
   notice: { text: string; isProblem: boolean; canGetLatest?: boolean } | null;
+  /** False while the kept version can't be read: Keep would put a list this app knows over one it doesn't. */
+  canKeep: boolean;
 }
 
 export interface RobotDeps {
@@ -81,6 +83,7 @@ export class RobotEditor {
     importing: null,
     keeping: null,
     notice: null,
+    canKeep: true,
   };
   #listeners = new Set<() => void>();
   #projectId: string;
@@ -90,8 +93,6 @@ export class RobotEditor {
   /** What each item's view is of (`keyOf`), shown or still being made. */
   #viewOf = new Map<string, string>();
   #import: ImportRun | null = null;
-  /** The kept version could not be read, so Keep would put a list over it that this app doesn't know. */
-  #isUnreadable = false;
 
   constructor(projectId: string, deps: RobotDeps) {
     this.#projectId = projectId;
@@ -108,24 +109,26 @@ export class RobotEditor {
   /**
    * Shows this kept version, dropping an unkept change, and makes each item's view one after the other. The
    * version that is open, or an older one, changes nothing, so a change survives the screen opening it again.
+   * Nor does any version during Keep: the screen hears of the kept version before Keep's answer comes back
+   * here, and the editor takes that version itself, without dropping changes made while the files were sent.
    */
   open(version: { n: number; source: string }): void {
-    const { keptVersion } = this.#state;
-    if (keptVersion === null || version.n > keptVersion) this.#open(version);
+    const { keptVersion, keeping } = this.#state;
+    if (keeping === null && (keptVersion === null || version.n > keptVersion)) this.#open(version);
   }
 
   #open({ n, source }: { n: number; source: string }): void {
     let doc: RobotDoc;
+    let canKeep = true;
     try {
       doc = parseRobot(source);
-      this.#isUnreadable = false;
     } catch {
       // A robot made before robot lists has the old starter design as its version 1.
       doc = EMPTY_ROBOT;
-      this.#isUnreadable = n !== 1;
+      canKeep = n === 1;
     }
-    const notice = this.#isUnreadable ? { text: UNREADABLE, isProblem: true } : null;
-    this.#set({ keptVersion: n, kept: doc, notice, ...this.#withDoc(doc) });
+    const notice = canKeep ? null : { text: UNREADABLE, isProblem: true };
+    this.#set({ keptVersion: n, kept: doc, notice, canKeep, ...this.#withDoc(doc) });
   }
 
   /** Copies a STEP file into this laptop's store, converts it and adds it at the origin, unkept. */
@@ -224,8 +227,8 @@ export class RobotEditor {
    * Nothing is kept unless every file arrived.
    */
   async keep(): Promise<void> {
-    const { keptVersion: base, kept, doc, keeping } = this.#state;
-    if (keeping || base === null || this.#isUnreadable || !this.isChanged()) return;
+    const { keptVersion: base, kept, doc, keeping, canKeep } = this.#state;
+    if (keeping || base === null || !canKeep || !this.isChanged()) return;
     const { files } = this.#deps;
     this.#set({ keeping: { step: "keeping" }, notice: null });
     // A file in the kept version is on the server: the server checked that when it was kept.
@@ -272,11 +275,13 @@ export class RobotEditor {
   }
 
   /**
-   * The doc, with each item whose view is missing or of something else put in line. The picked item stays
-   * picked while it is there.
+   * The doc, with views only of its items, and each item whose view is missing or of something else put in
+   * line. The picked item stays picked while it is there.
    */
   #withDoc(doc: RobotDoc): Pick<RobotState, "doc" | "views" | "picked"> {
-    const views = { ...this.#state.views };
+    const ids = new Set(doc.items.map(({ id }) => id));
+    const views = Object.fromEntries(Object.entries(this.#state.views).filter(([id]) => ids.has(id)));
+    for (const id of [...this.#viewOf.keys()]) if (!ids.has(id)) this.#viewOf.delete(id);
     for (const item of doc.items) {
       const key = keyOf(item);
       if (this.#viewOf.get(item.id) === key) continue;
@@ -288,12 +293,9 @@ export class RobotEditor {
     return { doc, views, picked: doc.items.some(({ id }) => id === picked) ? picked : null };
   }
 
-  /** Whether this item still wants a view of `key`. If it left the list, it is made again if it comes back. */
+  /** Whether this item still wants a view of `key`: it is in the list, as the same thing. */
   #wants(id: string, key: string): boolean {
-    if (this.#viewOf.get(id) !== key) return false;
-    if (this.#state.doc.items.some((item) => item.id === id)) return true;
-    this.#viewOf.delete(id);
-    return false;
+    return this.#viewOf.get(id) === key;
   }
 
   async #make(id: string, key: string, item: RobotItem): Promise<void> {

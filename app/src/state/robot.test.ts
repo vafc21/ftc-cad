@@ -213,12 +213,12 @@ test("the same version opened again keeps the change, and an older one is not op
 
 test("an older robot's Python first version opens as an empty robot", () => {
   editor.open({ n: 1, source: "def build(s):\n    return None\n" });
-  expect(state()).toMatchObject({ keptVersion: 1, kept: robot(), doc: robot(), notice: null });
+  expect(state()).toMatchObject({ keptVersion: 1, kept: robot(), doc: robot(), notice: null, canKeep: true });
 });
 
 test("a later version that can't be read says so and can't be kept over", async () => {
   editor.open({ n: 3, source: '{"robot": 2, "items": []}' });
-  expect(state()).toMatchObject({ keptVersion: 3, doc: robot(), notice: { text: UNREADABLE, isProblem: true } });
+  expect(state()).toMatchObject({ keptVersion: 3, doc: robot(), notice: { text: UNREADABLE, isProblem: true }, canKeep: false });
   editor.addSubsystem({ id: INTAKE, name: "Intake", latest: 7, kind: "subsystem" });
   await editor.keep();
   expect(deps.keep).not.toHaveBeenCalled();
@@ -326,6 +326,7 @@ test("move, remove, useNewer and undo change only the doc", async () => {
   expect(state().views[ID_2]).toMatchObject({ step: "shown" });
   editor.remove(ID_2);
   expect(state().doc.items.map(({ id }) => id)).toEqual([ID_1]);
+  expect(Object.keys(state().views)).toEqual([ID_1]); // views only of the list's items
   expect(state().picked).toBeNull();
   expect(state()).toMatchObject({ keptVersion: 4, kept });
   expect(editor.isChanged()).toBe(true);
@@ -377,6 +378,32 @@ test("keep sends the file first and keeps only after it arrived", async () => {
   expect(deps.keep).toHaveBeenCalledWith(PROJECT, 1, writeRobot(doc));
   expect(state()).toMatchObject({ keptVersion: 2, kept: doc, doc, keeping: null, notice: null });
   expect(editor.isChanged()).toBe(false);
+});
+
+test("a version the screen opens during Keep does not drop the changes made meanwhile", async () => {
+  await imported();
+  const [item] = state().doc.items;
+  const sent = state().doc;
+  files.serverHasFile.mockResolvedValue(false);
+  const uploaded = deferred();
+  files.uploadFile.mockImplementation(() => uploaded.promise);
+  // As React does: the workspace's session moves to version 2 before Keep's answer gets back here.
+  deps.keep = vi.fn(async () => (editor.open(version(2, sent)), { n: 2 }));
+  const keeping = editor.keep();
+  await settle();
+  // Changed while the file is sent, which can take minutes.
+  editor.move(item.id, [5, 6, 7], [0, 0, 0]);
+  editor.addSubsystem({ id: INTAKE, name: "Intake", latest: 7, kind: "subsystem" });
+  uploaded.resolve();
+  await keeping;
+  expect(deps.keep).toHaveBeenCalledWith(PROJECT, 1, writeRobot(sent));
+  expect(state().keptVersion).toBe(2);
+  expect(state().kept).toEqual(sent);
+  expect(state().doc.items).toHaveLength(2);
+  expect(state().doc.items[0]).toMatchObject({ id: item.id, at: [5, 6, 7] });
+  expect(editor.isChanged()).toBe(true);
+  editor.open(version(2, sent)); // once Keep is over, the kept version still changes nothing
+  expect(state().doc.items).toHaveLength(2);
 });
 
 test("an upload that fails leaves the change, says why and keeps nothing", async () => {
