@@ -1,5 +1,7 @@
 import json
 import re
+import shutil
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -14,7 +16,8 @@ from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_DocumentToo
 
 from assemblies import quiet_occt, write_three_part_step
 from designs import PLATE
-from ftccad_engine.assembly import ImportProblem, placement, read_step
+from ftccad_engine import assembly
+from ftccad_engine.assembly import ImportProblem, merge_repeated_values, placement, read_step
 from ftccad_engine.convert import convert
 from ftccad_engine.design import build_design, to_compound
 from ftccad_engine.export_robot import export_robot
@@ -93,6 +96,33 @@ def _box(path: Path) -> list[float]:
     return [box.min.X, box.min.Y, box.min.Z, box.max.X, box.max.Y, box.max.Z]
 
 
+def _step_problems(path: Path) -> list[str]:
+    """What is wrong with the file's structure: its sections, and references to entities it lacks."""
+    text = path.read_text()
+    problems = []
+    if not text.startswith("ISO-10303-21;\nHEADER;") or "\nDATA;\n" not in text:
+        problems.append("no header or DATA")
+    if not text.endswith("ENDSEC;\nEND-ISO-10303-21;\n"):
+        problems.append("no ENDSEC and END-ISO-10303-21 at the end")
+    data = text[text.index("\nDATA;\n"):text.rindex("ENDSEC;")]
+    numbers = re.findall(r"^#(\d+)\s*=", data, re.M)
+    if len(numbers) != len(set(numbers)):
+        problems.append("an entity number used twice")
+    references = {n for n in re.findall(r"'(?:[^']|'')*'|#(\d+)", data) if n}
+    if references - set(numbers):
+        problems.append(f"{len(references - set(numbers))} references to missing entities")
+    return problems
+
+
+def _repeated_values(path: Path) -> int:
+    """How many points and directions have the value of an earlier one."""
+    values = Counter(
+        re.sub(r"\s", "", match)
+        for match in re.findall(r"=\s*((?:CARTESIAN_POINT|DIRECTION)\(''[^;]*);", path.read_text())
+    )
+    return sum(count - 1 for count in values.values())
+
+
 @pytest.mark.parametrize("case", TURNS["cases"])
 def test_placement_matches_the_shared_turn_cases(case):
     p = gp_Pnt(*case["point"]).Transformed(placement(case["at"], case["turn"]).Transformation())
@@ -136,6 +166,92 @@ def test_whole_robot_has_no_curves_on_faces_and_reads_back_valid(whole):
 
 def test_whole_robot_is_at_most_one_and_a_half_times_the_original(whole, three_part, plate):
     assert whole[0].stat().st_size <= 1.5 * (three_part[0].stat().st_size + plate.stat().st_size)
+
+
+def test_whole_robot_writes_each_point_and_direction_once(whole):
+    assert _repeated_values(whole[0]) == 0 and _step_problems(whole[0]) == []
+
+
+def test_merging_keeps_the_shapes_names_and_repeats(tmp_path, three_part, plate, monkeypatch):
+    unmerged, merged = tmp_path / "unmerged.step", tmp_path / "merged.step"
+    with monkeypatch.context() as patch:
+        patch.setattr(assembly, "merge_repeated_values", lambda _path: None)
+        export_robot("Test robot", [_file_item(three_part[1]), _intake(plate)], str(unmerged), lambda _stage: None)
+    assert _repeated_values(unmerged) > 0  # else this test shows nothing
+    shutil.copyfile(unmerged, merged)
+    merge_repeated_values(str(merged))
+
+    assert _repeated_values(merged) == 0 and _step_problems(merged) == [] and _step_problems(unmerged) == []
+    assert merged.stat().st_size < unmerged.stat().st_size
+    assert _box(merged) == pytest.approx(_box(unmerged), abs=1e-6)
+    assert len(import_step(str(merged)).solids()) == len(import_step(str(unmerged)).solids()) == 3 + 1
+    assert names_in(merged) == names_in(unmerged)
+    assert merged.read_text().count("MANIFOLD_SOLID_BREP") == unmerged.read_text().count("MANIFOLD_SOLID_BREP") == 3
+
+
+MERGE_BEFORE = """ISO-10303-21;
+HEADER;
+FILE_NAME('Bolt #2;','',('#4'),(''),'','','');
+ENDSEC;
+DATA;
+#1 = CARTESIAN_POINT('',(0.,0.,0.));
+#2 = CARTESIAN_POINT('',(0.,0.,
+  0.));
+#3 = DIRECTION('',(0.,0.,1.));
+#4 = DIRECTION('',(0.,0.,1.));
+#5 = AXIS2_PLACEMENT_3D('',#2,#4,
+  #3);
+#6 = PRODUCT('Bolt #2; M3','it''s #4
+ and #2;','',(#7,#2));
+#7 = CARTESIAN_POINT('Named',(0.,0.,0.));
+#8 = CARTESIAN_POINT('',(0.,0.,1.));
+#9 = AXIS2_PLACEMENT_3D('',#8,#4,#3);
+ENDSEC;
+END-ISO-10303-21;
+"""
+
+MERGE_AFTER = """ISO-10303-21;
+HEADER;
+FILE_NAME('Bolt #2;','',('#4'),(''),'','','');
+ENDSEC;
+DATA;
+#1 = CARTESIAN_POINT('',(0.,0.,0.));
+#3 = DIRECTION('',(0.,0.,1.));
+#5 = AXIS2_PLACEMENT_3D('',#1,#3,
+  #3);
+#6 = PRODUCT('Bolt #2; M3','it''s #4
+ and #2;','',(#7,#1));
+#7 = CARTESIAN_POINT('Named',(0.,0.,0.));
+#8 = CARTESIAN_POINT('',(0.,0.,1.));
+#9 = AXIS2_PLACEMENT_3D('',#8,#3,#3);
+ENDSEC;
+END-ISO-10303-21;
+"""
+
+
+def test_merging_rewrites_references_over_several_lines_and_leaves_text_alone(tmp_path):
+    # #2 is #1 written over two lines; a point with a name, and a point that only looks alike, stay.
+    path = tmp_path / "small.step"
+    path.write_text(MERGE_BEFORE)
+    merge_repeated_values(str(path))
+    assert path.read_text() == MERGE_AFTER
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["small.step"]
+
+
+def test_a_file_with_nothing_to_merge_is_left_as_it_is(tmp_path):
+    path = tmp_path / "small.step"
+    path.write_text(MERGE_AFTER)
+    before = path.stat().st_mtime_ns
+    merge_repeated_values(str(path))
+    assert path.read_text() == MERGE_AFTER and path.stat().st_mtime_ns == before
+
+
+def test_a_file_that_ends_inside_its_data_is_refused_and_kept(tmp_path):
+    path = tmp_path / "small.step"
+    path.write_text(MERGE_BEFORE[:MERGE_BEFORE.index("#9")])
+    with pytest.raises(RuntimeError):
+        merge_repeated_values(str(path))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["small.step"]
 
 
 def test_a_moved_file_item_moves_its_whole_tree(tmp_path, three_part):
