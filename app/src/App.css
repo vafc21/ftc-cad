@@ -326,7 +326,8 @@ details[open] > summary .i-next { rotate: 90deg; }
 }
 .menu label { min-width: 0; flex: 1; }
 .menu form button { min-height: 33px; }
-.menu #projects-offline:not(:first-child), #new-project-why { margin-top: 8px; }
+.menu #projects-offline:not(:first-child), #new-project-why, #new-robot-why, #new-robot-making { margin-top: 8px; }
+.menu .new-robot { width: 100%; margin-top: 8px; }
 @supports (left: anchor(--project left)) {
   .top .menu#projects { left: anchor(--project left); }
 }
@@ -481,6 +482,11 @@ details[open] > summary .i-next { rotate: 90deg; }
 .message summary { width: fit-content; list-style: revert; text-decoration: underline; text-underline-offset: 2px; }
 .message details p { max-height: 3lh; font: 12px/1.4 var(--mono); }
 .message .line { display: inline; font-weight: 600; }
+/* A STEP file being imported: under the 3D view, as messages are, so it covers neither the items nor At. */
+.message.importing { flex-wrap: wrap; gap: 4px 12px; }
+.importing p:first-child { font-weight: 600; font-variant-numeric: tabular-nums; }
+.message.importing .quiet { flex: 1 1 200px; font-size: 12px; }
+.message.importing button { margin-left: auto; }
 
 /* Assistant. The log gives up space to the decisions first. Neither moves Send. */
 .assistant {

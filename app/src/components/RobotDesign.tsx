@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, useSyncExternalStore } from "react";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { count, sides } from "../lib/format";
 import { UNREADABLE } from "../lib/robot";
 import type { ProjectInfo } from "../lib/serverClient";
@@ -8,6 +8,7 @@ import type { Shown, ViewItem } from "../view/Viewer";
 import { AddSubsystem } from "./AddSubsystem";
 import { FailedIcon } from "./FailedIcon";
 import { Icon } from "./Icons";
+import { IMPORT_STAGE_ID, ImportProgress, chooseStepFile } from "./ImportProgress";
 import { AT_FIRST_FIELD, AtPanel, CloseButton, RobotItems, WHY_ID, greyed, itemButtonId, percent } from "./RobotItems";
 
 interface Props {
@@ -44,7 +45,7 @@ export const RobotDesign = memo(function RobotDesign({
   onGotLatest,
 }: Props) {
   const state = useSyncExternalStore(editor.subscribe, editor.getState);
-  const { doc, views, picked, keeping, notice, canKeep } = state;
+  const { doc, views, picked, keeping, notice, canKeep, importing } = state;
   const [shown, setShown] = useState<Shown | null>(null);
   /** The notice that was closed; a new one shows again. */
   const [closed, setClosed] = useState<RobotState["notice"]>(null);
@@ -60,6 +61,9 @@ export const RobotDesign = memo(function RobotDesign({
   );
 
   const mayChange = why === null;
+  const isImporting = importing !== null;
+  const cannotImport = !mayChange || isImporting;
+  const importButton = useRef<HTMLButtonElement>(null);
   const isChanged = editor.isChanged();
   const isKeeping = keeping !== null;
   const keepingWords =
@@ -72,11 +76,28 @@ export const RobotDesign = memo(function RobotDesign({
   const whyNotKeep = !mayChange ? WHY_ID : !canKeep ? UNREADABLE_ID : isKeeping ? KEEPING_ID : null;
   // A big model is read by the 3D view after its item is ready, which takes seconds.
   const isPlacing = items.some(({ key }) => !shown || !(key in shown.boxes || key in shown.refused));
-  const isWorking = isKeeping || isPlacing || Object.values(views).some(({ step }) => step !== "shown" && step !== "failed");
+  const isWorking = isKeeping || isPlacing || isImporting || Object.values(views).some(({ step }) => step !== "shown" && step !== "failed");
   /** Said in the toolbar, as it greys out Keep, for as long as it does: the notice can be closed. */
   const tellsUnreadable = !canKeep && mayChange;
   const pickedItem = doc.items.find(({ id }) => id === picked);
   const shownNotice = notice !== closed && !(tellsUnreadable && notice?.text === UNREADABLE) ? notice : null;
+
+  // When the import ends or is cancelled, its Cancel goes away: the focus goes back to Import.
+  const wasImporting = useRef(isImporting);
+  useEffect(() => {
+    if (wasImporting.current && !isImporting && document.activeElement === document.body) importButton.current?.focus();
+    wasImporting.current = isImporting;
+  }, [isImporting]);
+
+  /** While the file dialog is open, Import opens no second one. */
+  const isChoosing = useRef(false);
+  async function importStep() {
+    if (cannotImport || isChoosing.current) return;
+    isChoosing.current = true;
+    const path = await chooseStepFile().catch(report);
+    isChoosing.current = false;
+    if (path) await editor.importFile(path).catch(report);
+  }
 
   async function getLatest() {
     await editor.getLatest().catch(report);
@@ -111,7 +132,8 @@ export const RobotDesign = memo(function RobotDesign({
       <main className="middle robot">
         {isWorking && <div className="progress" />}
         <div className="robot-bar">
-          <button type="button" {...greyed(!mayChange, WHY_ID)}>
+          <button type="button" ref={importButton} {...greyed(cannotImport, mayChange ? IMPORT_STAGE_ID : WHY_ID)}
+            onClick={() => void importStep()}>
             <Icon name="import" />Import
           </button>
           <AddSubsystem projects={projects} why={why} onAdd={(project) => void editor.addSubsystem(project).catch(report)} />
@@ -168,6 +190,7 @@ export const RobotDesign = memo(function RobotDesign({
           )}
         </div>
 
+        <ImportProgress importing={importing} onCancel={() => editor.cancelImport()} />
         {shownNotice && (
           <div className="message" role={shownNotice.isProblem ? "alert" : "status"}>
             {shownNotice.isProblem ? <FailedIcon /> : <Icon name="check" />}

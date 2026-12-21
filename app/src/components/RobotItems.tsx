@@ -34,7 +34,7 @@ const labelOf = (item: RobotItem, projects: ProjectInfo[]) =>
   item.kind === "subsystem" ? `${itemName(item, projects)} v${item.version}` : item.name;
 
 /** This computer's time, again each second while `isTicking`. */
-function useNow(isTicking: boolean): number {
+export function useNow(isTicking: boolean): number {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!isTicking) return;
