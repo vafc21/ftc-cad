@@ -167,3 +167,57 @@ new part goes, and a subsystem that is placed on the robot when kept. That needs
   1.5 times the original file's size.
 - Keep uploads the STEP once; a second laptop opens the project, downloads and converts it, and shows the same.
 - A file over 500 MB, a file that isn't STEP, and a STEP with no solids are refused with one sentence each.
+
+## 11. Results on Vlad's Mac (2026-12-20)
+
+`Robot 12-20-26.step` (184,422,052 bytes) on Vlad's Mac (Apple M4, 10 cores, 16 GB). The app's own Rust code (file
+store, convert, model, export) drove the real engine with `FTCCAD_DEV_UNSAFE=1`, so the Mac had no lock-down and no
+memory limit; peak memory was measured instead. The 3D view is the app's `Viewer` in headless Chrome, once on the
+Mac's graphics card (Metal) and once in SwiftShader, which the app's tests use and which draws in software.
+
+| Check | Measured | Needed | Result |
+|---|---|---|---|
+| Import (copy into the file store, with SHA-256) | 0.3 s | | pass |
+| Convert | 235 s: worker start 4 s, read 163 s, fast copy 1 s, 3D model and report 68 s | progress shown, 15 min | pass |
+| Convert memory | worker peak 2.5 GB | 6 GB | pass |
+| Report | 801 solids, mm, 570.18 x 446.05 x 375.67 mm, 110 parts (none cut) | 801, mm, 570 x 446 x 376 ± 0.5 | pass |
+| Converted files | `model.glb` 88.5 MB, `assembly.xbf` 193.6 MB, `report.json` 8.6 kB | | |
+| Reopen: model and report from the store | 0.01-0.02 s | | |
+| Reopen: model read into the 3D view | 6.5 s, all on the page's main thread; with the first frame 7.6 s | | |
+| Reopen in all | about 8 s, plus sending the 88.5 MB from Rust to the page, which only the app can time | under 10 s | pass here, close to the limit; the app check below confirms it |
+| Turning the view (1100 x 700 at pixel ratio 1) | 50 frames/s (Metal); SwiftShader 0.1 frames/s | about 20 | pass (Metal only) |
+| Memory of the page after the robot is shown | 1.8 GB of JavaScript memory (1.3 GB after the read alone) | | noted |
+| View box of the robot | 570.17 x 446.05 x 375.23 mm (from its triangles); the plate placed at X 100, turned 90° about Z: [80, -30, -3] to [120, 30, 3] | | pass |
+| Robot turned by a turn that isn't a quarter (Z 30°) | its box in 0.07-0.13 s | | pass |
+| Engine reopens the fast copy (`open_copy`) | 2.7 s, 0.8 GB | | |
+| Export "Only my new parts" (the plate as "Intake", at X 100, turned 90° about Z) | 1.3 s, 12 kB, 1 solid, box [80, -30, -3] to [120, 30, 3] | box as placed ± 0.1 mm | pass (0.0 mm off) |
+| Export "The whole robot with my new parts" | 25 s (open 3 s, place 0.1 s, write 21 s) | a few minutes | pass |
+| Whole export memory | worker peak 2.4 GB | 6 GB | pass |
+| Whole export size | 197.3 MB, 1.07 x the original | at most 1.5 x | pass |
+| Whole export read back in the engine | 802 solids (801 + the plate), mm, names kept ("LimelightV3A <1>", "Intake", "Robot 12-20-26"); read in 190 s | 801 + the plate | pass |
+| Repeats kept | 158 `MANIFOLD_SOLID_BREP` (157 + the plate); 111 different bodies read back (the report's 110 + the plate) | 157 different bodies | pass |
+| No display triangles | 0 `TRIANGULATED`, 0 `TESSELLATED`, 0 `PCURVE` | none | pass |
+| A text file named `.step` | "This isn't a STEP file." at once; nothing kept | one sentence | pass |
+| A file over 500 MB (501 MiB) | "This file is over 500 MB, the largest the app takes." before copying | one sentence | pass |
+| A file with a STEP header but no STEP inside | taken in; the convert says "This isn't a STEP file." after 4.5 s; no converted folder | one sentence | pass |
+| A STEP with only a face | "This STEP file has no solid parts." | one sentence | pass |
+| Cancel 30 s into reading the real file | "Stopped." 0.1 s after Cancel; no half folder, an empty job folder, no worker left. The STEP stays until the app forgets a new file (Task 8) | keeps nothing | pass |
+
+**What this means.** Every check that the Mac can do passes. Two numbers are close to their limits and are why
+the Windows laptop matters: reopening takes about 8 s here, almost all of it the 6.5 s read of the 3D model in the
+page (merging the faces and finding the edges), so a slower laptop may take more than 10 s; and the page holds about
+1.8 GB while the robot is shown, which an 8 GB laptop must have free beside the engine. No lighter view model is
+needed on this Mac (50 frames/s), so section 8 is unchanged.
+
+**Not yet checked; needs Vlad:**
+
+- **The dev app, end to end.** Start the dev app with a test server, sign in as a Mechanical lead, "New robot from
+  a STEP file", pick `Robot 12-20-26.step`: watch the stages and the report (801 solids, mm, 570 x 446 x 376). Quit,
+  start again, open the robot: time from the click to the model shown (under 10 s), and turn it.
+- **Keep on the Jetson.** Update the Jetson's server with Tasks 5 and 6, then Keep the robot project: note the upload
+  time, and that the server's files folder holds one `<sha256>.gz` for this file.
+- **A second laptop, and Windows.** On a Windows laptop (8 GB if there is one): open the robot project; the STEP
+  downloads with progress, converts and shows the same report; time the convert, the reopen (under 10 s) and the
+  turning (about 20 frames/s or more); export both ways; and run `cargo test --test lockdown` in `app/src-tauri`.
+- **Onshape.** Export both ways from the app, insert each STEP into an Onshape assembly at the origin: the plate sits
+  at X 100 turned 90° about Z on the robot, and the whole robot keeps its part names.
