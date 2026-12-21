@@ -8,7 +8,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use indexmap::IndexMap;
@@ -382,8 +382,10 @@ pub struct Engine {
     /// For converts and whole-robot exports.
     long_limits: Limits,
     waiting: Mutex<Option<WaitingWorker>>,
-    /// Set to stop the convert or export that runs or waits.
-    cancel: AtomicBool,
+    /// How many cancels there were. A convert or export that began before the last one is
+    /// stopped. A count rather than a flag, so that a new request never clears a cancel that is
+    /// meant for the one before it.
+    cancels: AtomicU64,
 }
 
 struct WaitingWorker {
@@ -406,7 +408,7 @@ impl Engine {
             limits,
             long_limits,
             waiting: Mutex::new(None),
-            cancel: AtomicBool::new(false),
+            cancels: AtomicU64::new(0),
         }
     }
 
@@ -566,9 +568,10 @@ impl Engine {
         })
     }
 
-    /// Stops the convert or export that runs or waits now. Does nothing to designs.
+    /// Stops the converts and exports that run or wait now. Does nothing to designs, nor to
+    /// requests that come later.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.cancels.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Writes the design to `dest`, a full path that ends in .step or .stp.
@@ -619,14 +622,12 @@ impl Engine {
             project_id: project_id.into(),
             job_dir: self.files.jobs_dir.join(project_id),
         };
-        let can_cancel = how.stages.is_some();
-        if can_cancel {
-            // A cancel from before this request is not for it; one from while it waits is.
-            self.cancel.store(false, Ordering::SeqCst);
-        }
+        // A cancel from before this request is not for it; one from while it waits or runs is.
+        let (can_cancel, cancels) = (how.stages.is_some(), self.cancels.load(Ordering::SeqCst));
+        let is_cancelled = || can_cancel && self.cancels.load(Ordering::SeqCst) != cancels;
         // Everything below happens while this lock is held, so requests go one at a time.
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        if can_cancel && self.cancel.load(Ordering::SeqCst) {
+        if is_cancelled() {
             return Err(SandboxError::Cancelled.into());
         }
         // The waiting worker was started with the limits for designs.
@@ -636,7 +637,7 @@ impl Engine {
             .map(|waiting| waiting.worker);
         let mut log = WorkerLog::default();
         let result = self
-            .ask(&command, worker, &mut log, &mut how, request)
+            .ask(&command, worker, &mut log, &mut how, &is_cancelled, request)
             .and_then(|(reply, out_dir)| read(reply, &out_dir));
         // The results are read. The next worker must not load among the files that the design left:
         // the engine reads some settings from its folder. If this fails, the next request tries
@@ -662,6 +663,7 @@ impl Engine {
         worker: Option<LockedWorker>,
         log: &mut WorkerLog,
         how: &mut How<'_>,
+        is_cancelled: &dyn Fn() -> bool,
         request: impl FnOnce(&Path) -> Result<Value, Failure>,
     ) -> Result<(Reply<R>, PathBuf), Failure> {
         let not_prepared =
@@ -686,7 +688,7 @@ impl Engine {
         let request = request(&out_dir)?.to_string();
         let reply = match &mut how.stages {
             None => worker.request(&request),
-            Some(on_stage) => worker.request_with_stages(&request, &self.cancel, &mut |name| {
+            Some(on_stage) => worker.request_with_stages(&request, is_cancelled, &mut |name| {
                 if let Some(stage) = Stage::named(name) {
                     on_stage(stage);
                 }

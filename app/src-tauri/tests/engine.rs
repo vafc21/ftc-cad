@@ -1080,6 +1080,49 @@ mod fakes {
     }
 
     #[test]
+    fn a_new_request_does_not_undo_a_cancel_of_the_running_one() {
+        // The first convert waits to be cancelled; the next one finishes at once.
+        let bench = Arc::new(python_bench(&convert_or_design(
+            "started = os.path.join(ROOT, 'started')\n\
+             if not os.path.exists(started):\n    \
+                 write(started, b'')\n    \
+                 stage('read')\n    \
+                 time.sleep(60)\n\
+             converted(request['out_dir'])",
+        )));
+        let step = bench.step();
+        let convert = |into: &str, mut on_stage: Box<dyn FnMut(Stage) + Send>| {
+            let (bench, step, into) = (bench.clone(), step.clone(), bench.new_folder(into));
+            thread::spawn(move || (bench.engine).convert("robot", &step, &into, &mut on_stage))
+        };
+        let (stage_seen, stage) = std::sync::mpsc::channel();
+        let first = convert(
+            "first",
+            Box::new(move |stage| stage_seen.send(stage).unwrap()),
+        );
+        assert_eq!(stage.recv().unwrap(), Stage::Read);
+        let cancelled = Instant::now();
+        bench.engine.cancel();
+        // Sent right after the cancel, before the first convert looks for it.
+        let second = convert("second", Box::new(|_| {}));
+        let error = first.join().unwrap().unwrap_err();
+        assert_eq!(
+            (error.kind.as_str(), error.message.as_str()),
+            ("cancelled", "Stopped.")
+        );
+        assert!(cancelled.elapsed() < Duration::from_secs(5));
+        second
+            .join()
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+        assert_eq!(names_in(&bench.path("first")), Vec::<String>::new());
+        assert_eq!(
+            names_in(&bench.path("second")),
+            ["assembly.xbf", "model.glb", "report.json"]
+        );
+    }
+
+    #[test]
     fn a_link_in_place_of_a_convert_output_is_refused() {
         for (name, trick) in [
             (
