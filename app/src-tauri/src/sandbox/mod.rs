@@ -13,7 +13,6 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -204,17 +203,18 @@ impl LockedWorker {
 
     /// Like `request`, for a request that says how far it got before it replies: each line
     /// `{"stage": "<text>"}` goes to `on_stage`, and the first other line is the reply. The time
-    /// limit is for the whole request. Once `cancel` is set, the worker is stopped within 100 ms.
+    /// limit is for the whole request. Once `is_cancelled` says so, the worker is stopped within
+    /// 100 ms.
     pub fn request_with_stages(
         mut self,
         json: &str,
-        cancel: &AtomicBool,
+        is_cancelled: &dyn Fn() -> bool,
         on_stage: &mut dyn FnMut(&str),
     ) -> Result<String, SandboxError> {
         self.send(json)?;
         let deadline = Instant::now() + self.wall_time;
         loop {
-            if cancel.load(Ordering::SeqCst) {
+            if is_cancelled() {
                 self.stop();
                 return Err(SandboxError::Cancelled);
             }
