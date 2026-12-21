@@ -178,6 +178,18 @@ def test_export_step_reopens_with_same_size(worker, tmp_path):
     assert (round(size.X, 3), round(size.Y, 3), round(size.Z, 3)) == (60, 40, 6)
 
 
+def test_run_with_step_writes_model_step_too(worker, tmp_path):
+    reply = worker().request({**run_request(PLATE, tmp_path), "with_step": True})
+    assert reply["ok"] is True and (tmp_path / "model.glb").exists()
+    size = import_step(str(tmp_path / "model.step")).bounding_box().size
+    assert (round(size.X, 3), round(size.Y, 3), round(size.Z, 3)) == (60, 40, 6)
+
+
+def test_run_without_with_step_writes_no_step(worker, tmp_path):
+    assert worker().request(run_request(PLATE, tmp_path))["ok"] is True
+    assert not (tmp_path / "model.step").exists()
+
+
 def test_print_in_design_does_not_break_reply(worker, tmp_path):
     source = PLATE + '\nprint("hi")\nimport os\nos.write(1, b"x")\nimport sys\nsys.stdout.write("y")\n'
     reply = worker().request(run_request(source, tmp_path))
@@ -290,6 +302,18 @@ def test_design_error_passes_kind_message_and_line(worker, tmp_path):
     b'{"op": "export_step", "source": "x", "sizes": null}\n',
     b'{"op": "convert", "step": "x"}\n',
     b'{"op": "convert", "step": 5, "out_dir": "x"}\n',
+    b'{"op": "run", "source": "x", "sizes": null, "out_dir": "x", "with_step": "yes"}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x"}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x", "items": {}}\n',
+    b'{"op": "export_robot", "name": 5, "path": "x", "items": []}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x", "items": [5]}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x", "items": [{"kind": "part", "name": "A", "copy": "c", "at": [0, 0, 0], "turn": [0, 0, 0]}]}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x", "items": [{"kind": "file", "name": "A", "step": "c", "at": [0, 0, 0], "turn": [0, 0, 0]}]}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x", "items": [{"kind": "subsystem", "name": "A", "step": "c", "at": [0, 0], "turn": [0, 0, 0]}]}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x", "items": [{"kind": "subsystem", "name": "A", "step": "c", "at": [0, 0, 0], "turn": [0, true, 0]}]}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x", "items": [{"kind": "subsystem", "name": "A", "step": "c", "at": [0, 0, NaN], "turn": [0, 0, 0]}]}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x", "items": [{"kind": "subsystem", "name": "A", "step": "c", "at": [0, 0, 1' + b"0" * 400 + b'], "turn": [0, 0, 0]}]}\n',
+    b'{"op": "export_robot", "name": "R", "path": "x", "items": [{"kind": "subsystem", "name": null, "step": "c", "at": [0, 0, 0], "turn": [0, 0, 0]}]}\n',
     b"\xff\xfe\n",
     b'{"op": ["run"], "source": "x", "sizes": null, "out_dir": "x"}\n',
     b'{"op": {}, "source": "x", "sizes": null, "out_dir": "x"}\n',
@@ -310,7 +334,9 @@ def test_an_unknown_op_names_the_ops_there_are(worker):
     w = worker()
     assert json.loads(w.read_line()) == {"ready": True}
     w.send_raw(b'{"op": "dance"}\n')
-    assert w.finish()["error"]["message"] == "Unknown request: op must be 'run', 'export_step' or 'convert'."
+    assert w.finish()["error"]["message"] == (
+        "Unknown request: op must be 'run', 'export_step', 'convert' or 'export_robot'."
+    )
 
 
 def test_end_of_input_before_request_exits_quietly(worker):

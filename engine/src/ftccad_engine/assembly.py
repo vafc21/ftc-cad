@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import struct
@@ -16,18 +17,22 @@ from OCP.collections import (
     Sequence_TCollection_AsciiString,
     Sequence_TDF_Label,
 )
+from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.IFSelect import IFSelect_RetDone
+from OCP.Interface import Interface_Static
 from OCP.Message import Message_ProgressRange
 from OCP.PCDM import PCDM_ReaderStatus, PCDM_StoreStatus
 from OCP.RWGltf import RWGltf_CafWriter
 from OCP.RWMesh import RWMesh_CoordinateSystem
-from OCP.STEPCAFControl import STEPCAFControl_Reader
+from OCP.STEPCAFControl import STEPCAFControl_Controller, STEPCAFControl_Reader, STEPCAFControl_Writer
+from OCP.STEPControl import STEPControl_AsIs
 from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDF import TDF_Label, TDF_Tool
 from OCP.TDocStd import TDocStd_Document
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
+from OCP.TopLoc import TopLoc_Location
 from OCP.XCAFApp import XCAFApp_Application
 from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
@@ -103,10 +108,16 @@ def _units(reader: STEPCAFControl_Reader) -> str:
     return ", ".join(names)
 
 
-def read_step(path: str) -> tuple[TDocStd_Document, str]:
-    """The file as an XCAF document (geometry in mm) and the length units it declares ("mm", "in", ...)."""
+def new_document() -> TDocStd_Document:
+    """An empty XCAF document of the copy's format."""
     doc = TDocStd_Document(TCollection_ExtendedString(_FORMAT))
     _app().InitDocument(doc)
+    return doc
+
+
+def read_step(path: str) -> tuple[TDocStd_Document, str]:
+    """The file as an XCAF document (geometry in mm) and the length units it declares ("mm", "in", ...)."""
+    doc = new_document()
     reader = STEPCAFControl_Reader()
     reader.SetNameMode(True)
     reader.SetColorMode(True)
@@ -133,6 +144,39 @@ def open_copy(folder: str) -> TDocStd_Document:
     if driver.GetStatus() != PCDM_ReaderStatus.PCDM_RS_OK:
         raise RuntimeError(f"The assembly copy in {folder!r} did not open: {driver.GetStatus()}")
     return doc
+
+
+def placement(at, turn) -> TopLoc_Location:
+    """Turn about the fixed X axis by turn[0] degrees, then Y by turn[1], then Z by turn[2], then move by at (mm).
+
+    So a point p goes to at + Rz * Ry * Rx * p (protocol/fixtures/robot/turns.json).
+    """
+    trsf = gp_Trsf()
+    trsf.SetTranslation(gp_Vec(*at))
+    for axis, degrees in zip(((0, 0, 1), (0, 1, 0), (1, 0, 0)), reversed(turn)):
+        rotation = gp_Trsf()
+        rotation.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(*axis)), math.radians(degrees))
+        trsf.Multiply(rotation)  # trsf = trsf * rotation: the rotation applies first
+    return TopLoc_Location(trsf)
+
+
+def write_step(doc: TDocStd_Document, path: str) -> None:
+    """The document as a STEP file in mm with its names and colours, and no display triangles."""
+    STEPCAFControl_Controller.Init_s()  # defines the settings below; "write.step.tessellated" only exists after it
+    writer = STEPCAFControl_Writer()
+    tessellated = Interface_Static.IVal_s("write.step.tessellated")
+    unit = Interface_Static.CVal_s("write.step.unit")
+    # Triangles made the real robot's STEP 767 MB, 4 times the original.
+    Interface_Static.SetIVal_s("write.step.tessellated", 0)
+    Interface_Static.SetCVal_s("write.step.unit", "MM")
+    try:
+        writer.SetNameMode(True)
+        writer.SetColorMode(True)
+        if not writer.Transfer(doc, STEPControl_AsIs) or writer.Write(path) != IFSelect_RetDone:
+            raise ImportProblem("export", _SAVE_FAILED)
+    finally:
+        Interface_Static.SetIVal_s("write.step.tessellated", tessellated)
+        Interface_Static.SetCVal_s("write.step.unit", unit)
 
 
 def write_glb(doc: TDocStd_Document, path: str) -> None:

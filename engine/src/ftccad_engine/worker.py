@@ -1,6 +1,6 @@
 """One-shot engine process: say ready, handle one JSON request line, reply, exit.
 
-Some requests (convert) send {"stage": name} lines before the reply, as each stage starts.
+Some requests (convert, export_robot) send {"stage": name} lines before the reply, as each stage starts.
 
 The design source is untrusted and may print, write to descriptor 1, replace
 sys.stdout or exit. So before anything else is imported, descriptor 1 is
@@ -9,6 +9,7 @@ can reach the reply stream.
 """
 import io
 import json
+import math
 import os
 import sys
 import traceback
@@ -55,7 +56,33 @@ _FIELDS = {  # the fields each op needs
     "run": ("source", "sizes", "out_dir"),
     "export_step": ("source", "sizes", "path"),
     "convert": ("step", "out_dir"),
+    "export_robot": ("name", "path", "items"),
 }
+_ITEM_SOURCE = {"file": "copy", "subsystem": "step"}  # the field that names each kind of item's source
+
+
+def _is_item(item) -> bool:
+    """An export_robot item: {"kind", "name", "copy" or "step", "at": [x, y, z], "turn": [a, b, c]}."""
+    if not isinstance(item, dict) or item.get("kind") not in _ITEM_SOURCE:
+        return False
+    return (
+        all(isinstance(item.get(name), str) for name in ("name", _ITEM_SOURCE[item["kind"]]))
+        and all(_is_three_numbers(item.get(name)) for name in ("at", "turn"))
+    )
+
+
+def _is_three_numbers(value) -> bool:
+    return isinstance(value, list) and len(value) == 3 and all(map(_is_number, value))
+
+
+def _is_number(value) -> bool:
+    """A finite number that fits a float (JSON allows NaN, Infinity and any length of integer)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _parse(line: str) -> dict:
@@ -69,13 +96,18 @@ def _parse(line: str) -> dict:
     op = request.get("op")
     fields = _FIELDS.get(op) if isinstance(op, str) else None
     if fields is None:
-        raise _Format("Unknown request: op must be 'run', 'export_step' or 'convert'.")
+        raise _Format("Unknown request: op must be 'run', 'export_step', 'convert' or 'export_robot'.")
     for name in fields:
         if name == "sizes":
             if name not in request or not (request[name] is None or isinstance(request[name], dict)):
                 raise _Format("The request field 'sizes' must be an object or null.")
+        elif name == "items":
+            if not isinstance(request.get(name), list) or not all(map(_is_item, request[name])):
+                raise _Format("The request field 'items' must be a list of items.")
         elif not isinstance(request.get(name), str):
             raise _Format(f"The request field {name!r} must be text.")
+    if op == "run" and not isinstance(request.get("with_step", False), bool):
+        raise _Format("The request field 'with_step' must be true or false.")
     return request
 
 
@@ -89,21 +121,29 @@ class _Export(Exception):
 
 def _handle(request: dict, stage=lambda _name: None) -> dict:
     """The reply to a parsed request. stage(name) tells the app which stage a long request is in."""
-    from . import convert as convert_mod, design as design_mod, measure as measure_mod
+    from . import convert as convert_mod, design as design_mod, export_robot as export_robot_mod
+    from . import measure as measure_mod
     from build123d import export_gltf, export_step
 
     if request["op"] == "convert":
         return {"ok": True, "report": convert_mod.convert(request["step"], request["out_dir"], stage)}
+    if request["op"] == "export_robot":
+        export_robot_mod.export_robot(request["name"], request["items"], request["path"], stage)
+        return {"ok": True}
     design = design_mod.build_design(request["source"], request["sizes"])
+    compound = design_mod.to_compound(design)
     if request["op"] == "export_step":
         path = request["path"]
-        _write(export_step, design_mod.to_compound(design), path)
+        _write(export_step, compound, path)
         return {"ok": True, "path": path}
+    if request.get("with_step"):
+        # Before anything meshes the shapes, so that the file is the one export_step writes.
+        _write(export_step, compound, os.path.join(request["out_dir"], "model.step"))
     report = measure_mod.measure(design)
     glb = os.path.join(request["out_dir"], "model.glb")
     _write(
         lambda shape, path: export_gltf(shape, path, binary=True, linear_deflection=0.1, angular_deflection=0.3),
-        design_mod.to_compound(design),
+        compound,
         glb,
     )
     return {"ok": True, "report": report, "glb": glb}
@@ -131,7 +171,7 @@ def main() -> int:
 
     from build123d import Box  # noqa: F401  (pay the slow import before saying ready)
     from . import design as design_mod, measure as measure_mod  # noqa: F401
-    from . import assembly as assembly_mod, convert as convert_mod  # noqa: F401
+    from . import assembly as assembly_mod, convert as convert_mod, export_robot as export_robot_mod  # noqa: F401
 
     _send(reply, {"ready": True})
     try:
