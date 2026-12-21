@@ -1,5 +1,5 @@
 [Unit]
-Description=FTC CAD: a checked copy of the database (the last 14 are kept)
+Description=FTC CAD: a checked copy of the database (the last 14 are kept) and the new STEP files
 
 [Service]
 Type=oneshot

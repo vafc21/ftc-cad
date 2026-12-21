@@ -615,6 +615,8 @@ async def test_a_builder_cannot_keep_a_robot(server):
     '{"robot": 2, "items": []}',
     '{"robot": 1, "items": [], "name": "Robot"}',
     '{"robot": 1, "items": [{"id": "x"}]}',
+    '{"robot": 1, "items": [{"kind": []}]}',   # not an error in the server: the same 400
+    '{"robot": 1, "items": [{"kind": {}}]}',
     "",
 ])
 async def test_a_robot_version_must_be_a_valid_list(server, source):

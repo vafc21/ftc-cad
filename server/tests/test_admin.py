@@ -200,6 +200,19 @@ def test_backup_without_files_makes_no_files_folder(env, tmp_path, capsys):
     assert not (tmp_path / "copies" / "files").exists()
 
 
+def test_backup_says_when_the_step_files_could_not_be_copied(env, tmp_path, capsys, monkeypatch):
+    import ftccad_server.admin as admin
+
+    def full(root, folder):
+        raise OSError(28, "No space left on device")
+
+    run(["invite", "Sam", "--role", "builder"], env, capsys)
+    monkeypatch.setattr(admin, "backup_files", full)
+    code, out, err = run(["backup"], {**env, "FTCCAD_BACKUP_DIR": str(tmp_path / "copies")}, capsys)
+    assert code == 1 and out.startswith("Saved ")
+    assert err == "The database was saved, but the STEP files could not be copied: [Errno 28] No space left on device\n"
+
+
 def test_backup_without_a_database_makes_nothing(env, tmp_path, capsys):
     code, out, err = run(["backup"], env, capsys)
     assert code == 0 and "nothing" in out.lower()

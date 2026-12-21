@@ -48,7 +48,8 @@ def check_robot(source: str) -> dict:
     _need(isinstance(items, list) and len(items) <= MAX_ITEMS)
     ids = set()
     for item in items:
-        _need(isinstance(item, dict) and item.get("kind") in _KEYS and item.keys() == _KEYS[item["kind"]])
+        kind = item.get("kind") if isinstance(item, dict) else None
+        _need(isinstance(kind, str) and kind in _KEYS and item.keys() == _KEYS[kind])   # str first: a list can't be looked up
         _need(_is_uuid(item["id"]) and item["id"] not in ids)
         ids.add(item["id"])
         if item["kind"] == "file":

@@ -467,7 +467,12 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
                 return 0
             folder = backup_dir_from_env(env)
             print(f"Saved {backup_database(db_path, folder, datetime.now(UTC))}.")
-            if copied := backup_files(files_dir_of(db_path.parent), folder / "files"):
+            try:
+                copied = backup_files(files_dir_of(db_path.parent), folder / "files")
+            except OSError as error:
+                print(f"The database was saved, but the STEP files could not be copied: {error}", file=sys.stderr)
+                return 1
+            if copied:
                 print(f"Copied {copied} new file{'' if copied == 1 else 's'} to {folder / 'files'}.")
             return 0
         if args.command == "limit":
