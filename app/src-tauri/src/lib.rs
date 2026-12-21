@@ -84,7 +84,7 @@ pub fn run() {
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_websocket::init())
         .setup(|app| {
-            let engine = Engine::new(engine_files(app)?, Limits::default());
+            let engine = Engine::new(engine_files(app)?, Limits::default(), Limits::CONVERT);
             app.manage(Arc::new(engine));
             let file = app.path().app_config_dir()?.join("settings.json");
             let mut settings = Settings::new(file, KeyStore::new("FTC CAD"));

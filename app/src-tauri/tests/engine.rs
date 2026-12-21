@@ -2,84 +2,18 @@
 //! in `fakes` replace Python with a shell script, to control exactly what a worker sends and
 //! leaves behind.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Once;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
 
-use ftccad_app::engine::{Engine, EngineError, EngineFiles};
+use common::*;
+use ftccad_app::engine::{EngineError, ExportItem, Stage, Work};
 use ftccad_app::sandbox::{Limits, SandboxError};
 use serde_json::{Value, json};
-use tempfile::TempDir;
-
-/// An engine with its own folder for jobs and log. Dropped from top to bottom, so that the
-/// worker is gone before its lock-down profile and its folder.
-struct Bench {
-    engine: Engine,
-    _profiles: Profiles,
-    folder: TempDir,
-}
-
-impl Bench {
-    fn new() -> Bench {
-        Bench::with(|_| python(), Limits::default())
-    }
-
-    /// `python` gets the folder of the test and returns the program to start.
-    fn with(python: impl FnOnce(&Path) -> PathBuf, limits: Limits) -> Bench {
-        // SAFETY: each test that starts an engine comes here first. Nothing else in this test
-        // program changes the environment or reads it without std.
-        static SWITCH: Once = Once::new();
-        SWITCH.call_once(|| unsafe { std::env::set_var("FTCCAD_DEV_UNSAFE", "1") });
-        let folder = TempDir::new().unwrap();
-        let python = python(folder.path());
-        let files = EngineFiles {
-            engine_dir: python.parent().unwrap().into(),
-            python,
-            jobs_dir: folder.path().join("jobs"),
-            log_file: folder.path().join("logs").join("engine.log"),
-        };
-        Bench {
-            _profiles: Profiles(files.jobs_dir.clone()),
-            engine: Engine::new(files, limits),
-            folder,
-        }
-    }
-
-    fn log(&self) -> String {
-        fs::read_to_string(self.folder.path().join("logs").join("engine.log")).unwrap_or_default()
-    }
-}
-
-/// The lock-down profiles of the projects that have a job folder here. Only Windows has them.
-struct Profiles(#[cfg_attr(not(windows), allow(dead_code))] PathBuf);
-
-#[cfg(windows)]
-impl Drop for Profiles {
-    fn drop(&mut self) {
-        use windows::Win32::Security::Isolation::DeleteAppContainerProfile;
-        for project in fs::read_dir(&self.0).into_iter().flatten().flatten() {
-            let name = format!("FtcCad.{}", project.file_name().display());
-            // SAFETY: plain call with a valid string.
-            let _ = unsafe { DeleteAppContainerProfile(&windows::core::HSTRING::from(name)) };
-        }
-    }
-}
-
-fn python() -> PathBuf {
-    let python = Path::new(env!("CARGO_MANIFEST_DIR")).join(if cfg!(windows) {
-        r"resources\engine\python.exe"
-    } else {
-        "../../engine/.venv/bin/python"
-    });
-    assert!(
-        python.exists(),
-        "There is no engine. Run app/scripts/bundle-engine.ps1 (Windows) or make engine/.venv."
-    );
-    python
-}
 
 /// The plate of engine/tests/designs.py, with `setup` run before it is built.
 fn plate(setup: &str) -> String {
@@ -206,7 +140,7 @@ fn a_design_that_never_ends_is_stopped_and_the_next_one_runs() {
         wall_time: Duration::from_secs(10),
         ..Limits::default()
     };
-    let bench = Bench::with(|_| python(), limits);
+    let bench = Bench::with(|_| python(), limits, Limits::CONVERT);
     let source = plate("print('before the loop')\nwhile True: pass");
     let error = bench.engine.run_design("loop", &source, None).unwrap_err();
     assert_eq!(error, EngineError::from(SandboxError::TimedOut));
@@ -244,8 +178,181 @@ fn worker_errors_become_engine_errors() {
 }
 
 #[test]
+fn memory_and_timeout_words_for_convert_and_export() {
+    let close = "Close other programs and try again.";
+    for (error, work, kind, message) in [
+        (
+            SandboxError::TimedOut,
+            Work::Convert,
+            "timeout",
+            "Opening this file took longer than 15 minutes and was stopped.".to_string(),
+        ),
+        (
+            SandboxError::OutOfMemory,
+            Work::Convert,
+            "memory",
+            format!("Opening this file needs more memory than this laptop could give. {close}"),
+        ),
+        (
+            SandboxError::TimedOut,
+            Work::Export,
+            "timeout",
+            "The export took longer than 15 minutes and was stopped.".to_string(),
+        ),
+        (
+            SandboxError::OutOfMemory,
+            Work::Export,
+            "memory",
+            format!("The export needs more memory than this laptop could give. {close}"),
+        ),
+        (
+            SandboxError::Cancelled,
+            Work::Convert,
+            "cancelled",
+            "Stopped.".to_string(),
+        ),
+    ] {
+        assert_eq!(
+            serde_json::to_value(EngineError::stopped(error, work)).unwrap(),
+            json!({"kind": kind, "message": message, "line": null})
+        );
+    }
+    assert_eq!(
+        EngineError::stopped(SandboxError::TimedOut, Work::Design),
+        EngineError::from(SandboxError::TimedOut)
+    );
+}
+
+/// A STEP file of the plate, made by the real engine.
+fn plate_step(bench: &Bench) -> PathBuf {
+    let step = bench.path("plate.step");
+    bench
+        .engine
+        .export_step("plate", &plate(""), &step)
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+    step
+}
+
+#[test]
+#[ignore = "needs the engine's convert op (Task 1)"]
+fn a_real_step_file_converts() {
+    let bench = Bench::new();
+    let step = plate_step(&bench);
+    let into = bench.new_folder("converted");
+    let mut stages = Vec::new();
+    let report = bench
+        .engine
+        .convert("robot", &step, &into, &mut |stage| stages.push(stage))
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+    assert_eq!(stages, [Stage::Read, Stage::Save, Stage::Model]);
+    assert_eq!((report.units.as_str(), report.solids), ("mm", 1));
+    assert_eq!(report.total_size, [60.0, 40.0, 6.0]);
+    assert_eq!(
+        names_in(&into),
+        ["assembly.xbf", "model.glb", "report.json"]
+    );
+}
+
+#[test]
+#[ignore = "needs the engine's convert op (Task 1), and export_robot and run with_step (Task 2)"]
+fn the_whole_robot_exports_with_a_placed_subsystem() {
+    let bench = Bench::new();
+    let step = plate_step(&bench);
+    let converted = bench.new_folder("converted");
+    let placed = bench.new_folder("placed");
+    let fail = |error: EngineError| -> ! { panic!("{error:?}\n{}", bench.log()) };
+    bench
+        .engine
+        .convert("robot", &step, &converted, &mut |_| {})
+        .unwrap_or_else(|error| fail(error));
+    let report = bench
+        .engine
+        .run_placed("intake", &plate(""), &placed)
+        .unwrap_or_else(|error| fail(error));
+    assert_eq!(report.total_size, [60.0, 40.0, 6.0]);
+    assert_eq!(
+        names_in(&placed),
+        ["model.glb", "model.step", "report.json"]
+    );
+    let items = [
+        ExportItem::File {
+            name: "Robot".into(),
+            copy: converted,
+            at: [0.0; 3],
+            turn: [0.0; 3],
+        },
+        ExportItem::Subsystem {
+            name: "Intake".into(),
+            step: placed.join("model.step"),
+            at: [100.0, 0.0, 0.0],
+            turn: [0.0, 0.0, 90.0],
+        },
+    ];
+    let dest = bench.path("robot.step");
+    let mut stages = Vec::new();
+    bench
+        .engine
+        .export_robot("robot", "Robot", &items, true, &dest, &mut |stage| {
+            stages.push(stage)
+        })
+        .unwrap_or_else(|error| fail(error));
+    assert_eq!(stages, [Stage::Open, Stage::Place, Stage::Write]);
+    assert!(fs::read(&dest).unwrap().starts_with(b"ISO-10303-21;"));
+}
+
+/// A robot file item, and a subsystem item, with files that need not exist.
+fn two_items(folder: &Path) -> [ExportItem; 2] {
+    [
+        ExportItem::File {
+            name: "Robot".into(),
+            copy: folder.join("converted"),
+            at: [0.0; 3],
+            turn: [0.0; 3],
+        },
+        ExportItem::Subsystem {
+            name: "Intake".into(),
+            step: folder.join("intake.step"),
+            at: [100.0, 0.0, 0.0],
+            turn: [0.0, 0.0, 90.0],
+        },
+    ]
+}
+
+#[test]
+fn an_export_with_nothing_in_it_or_a_bad_name_starts_no_worker() {
+    let bench = Bench::with(|_| "/no/python".into(), Limits::default(), Limits::CONVERT);
+    let folder = bench.folder.path();
+    let items = two_items(folder);
+    let export = |items: &[ExportItem], whole: bool, dest: &Path| {
+        let mut stages = Vec::new();
+        let result =
+            (bench.engine).export_robot("robot", "Robot", items, whole, dest, &mut |stage| {
+                stages.push(stage)
+            });
+        assert_eq!(stages, []);
+        result.unwrap_err()
+    };
+    let nothing = EngineError {
+        kind: "export".into(),
+        message: "There is nothing to export.".into(),
+        line: None,
+    };
+    let dest = folder.join("robot.step");
+    assert_eq!(export(&[], true, &dest), nothing);
+    assert_eq!(export(&items[..1], false, &dest), nothing);
+    for dest in [folder.join("robot.txt"), "robot.step".into()] {
+        let error = export(&items, true, &dest);
+        assert_eq!(
+            error.message,
+            "Choose a file name that ends in .step or .stp."
+        );
+    }
+    assert!(!folder.join("jobs").exists(), "a worker was prepared");
+}
+
+#[test]
 fn bad_project_ids_and_file_names_are_refused() {
-    let bench = Bench::with(|_| "/no/python".into(), Limits::default());
+    let bench = Bench::with(|_| "/no/python".into(), Limits::default(), Limits::CONVERT);
     for id in ["", "..", "a/b", r"a\b", "a b", "a.b", "é", &"a".repeat(41)] {
         let error = bench.engine.run_design(id, "", None).unwrap_err();
         assert_eq!(error.message, "This project can't be opened.", "{id:?}");
@@ -286,54 +393,10 @@ mod fakes {
         "holes": [{"part": "plate", "diameter": 5, "center": [0, 0, 0], "axis": [0, 0, 1], "depth": 6}],
         "poses": ["start"], "connections": 0}"#;
 
-    /// Each start of the fake adds its process id to the file `starts`. The script runs in the
-    /// job folder; `$ROOT` is the folder of the test.
-    fn bench(script: &str) -> Bench {
-        let make = |root: &Path| {
-            let program = root.join("fake-python");
-            let script = format!(
-                "#!/bin/sh\nROOT='{}'\necho $$ >> \"$ROOT/starts\"\n{script}\n",
-                root.display()
-            );
-            fs::write(&program, script).unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-            program
-        };
-        Bench::with(make, Limits::default())
-    }
-
     impl Bench {
-        fn path(&self, name: &str) -> PathBuf {
-            self.folder.path().join(name)
-        }
-
         fn run(&self) -> Result<ftccad_app::engine::Model, EngineError> {
             self.engine.run_design("fake", "source", None)
         }
-
-        /// The process ids of the workers so far, once there are at least `count`.
-        fn starts(&self, count: usize) -> Vec<String> {
-            let read = || fs::read_to_string(self.path("starts")).unwrap_or_default();
-            wait_until("workers to start", || read().lines().count() >= count);
-            read().lines().map(str::to_string).collect()
-        }
-    }
-
-    /// Waits for at most 20 s.
-    fn wait_until(what: &str, is_true: impl Fn() -> bool) {
-        let begin = Instant::now();
-        while !is_true() {
-            assert!(
-                begin.elapsed() < Duration::from_secs(20),
-                "waited too long for {what}"
-            );
-            sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn is_running(pid: &str) -> bool {
-        let output = Command::new("kill").args(["-0", pid]).output().unwrap();
-        output.status.success()
     }
 
     /// One line that answers with this JSON.
@@ -752,5 +815,477 @@ mod fakes {
             "{log:?}"
         );
         assert!(!log.contains(['\r', '\u{1b}']), "{log:?}");
+    }
+
+    /// A fake in Python with the usual limits.
+    fn python_bench(code: &str) -> Bench {
+        python_fake(code, Limits::default(), Limits::CONVERT)
+    }
+
+    /// Answers a design run as the engine does; `convert` is the rest of a convert.
+    fn convert_or_design(convert: &str) -> String {
+        format!(
+            "if request['op'] == 'run':\n    designed(request['out_dir'])\nelse:\n{}",
+            convert
+                .lines()
+                .map(|line| format!("    {line}\n"))
+                .collect::<String>()
+        )
+    }
+
+    impl Bench {
+        /// A STEP file of the test, the input of a convert.
+        fn step(&self) -> PathBuf {
+            let step = self.path("robot.step");
+            fs::write(&step, "ISO-10303-21;\nthe robot\n").unwrap();
+            step
+        }
+
+        fn convert(
+            &self,
+            into: &Path,
+            stages: &mut Vec<Stage>,
+        ) -> Result<ftccad_app::engine::FileReport, EngineError> {
+            let step = self.step();
+            (self.engine).convert("robot", &step, into, &mut |stage| stages.push(stage))
+        }
+    }
+
+    const PLATE_GLB: &[u8] = include_bytes!("../../src/view/fixtures/plate.glb");
+
+    #[test]
+    fn convert_passes_known_stages_on_in_order() {
+        let bench = python_bench(
+            "stage('read'); stage('bogus'); stage('model'); converted(request['out_dir'])",
+        );
+        let into = bench.new_folder("into");
+        let mut stages = Vec::new();
+        let report = bench
+            .convert(&into, &mut stages)
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+        assert_eq!(stages, [Stage::Read, Stage::Model]);
+        assert_eq!(
+            names_in(&into),
+            ["assembly.xbf", "model.glb", "report.json"]
+        );
+        assert_eq!(fs::read(into.join("model.glb")).unwrap(), PLATE_GLB);
+        assert_eq!(
+            fs::read(into.join("assembly.xbf")).unwrap(),
+            b"the fast copy"
+        );
+        let written: Value =
+            serde_json::from_slice(&fs::read(into.join("report.json")).unwrap()).unwrap();
+        assert_eq!(written, serde_json::to_value(&report).unwrap());
+        assert_eq!(
+            written,
+            json!({"units": "mm", "total_size": [120.0, 60.0, 22.5], "solids": 3,
+                   "parts": [{"name": "Base plate", "size": [100.0, 60.0, 5.0], "count": 1}],
+                   "parts_cut": 0})
+        );
+    }
+
+    #[test]
+    fn the_input_step_is_in_the_run_folder() {
+        let bench = python_bench(
+            "step, out_dir = request['step'], request['out_dir']\n\
+             source = os.path.join(ROOT, 'robot.step')\n\
+             inside = os.path.commonpath([step, out_dir]) == out_dir and step != out_dir\n\
+             same = os.path.getsize(step) == os.path.getsize(source) and \
+             open(step, 'rb').read() == open(source, 'rb').read()\n\
+             if inside and same: converted(out_dir)\n\
+             else: say({'ok': False, 'error': {'kind': 'test', 'message': step}})",
+        );
+        let into = bench.new_folder("into");
+        bench.convert(&into, &mut Vec::new()).unwrap();
+        assert_eq!(
+            names_in(&into),
+            ["assembly.xbf", "model.glb", "report.json"]
+        );
+    }
+
+    #[test]
+    fn convert_gets_its_own_limits_and_designs_keep_theirs() {
+        let seconds = |count| Limits {
+            wall_time: Duration::from_secs(count),
+            ..Limits::default()
+        };
+        let bench = python_fake(
+            &("time.sleep(2)\n".to_string() + &convert_or_design("converted(request['out_dir'])")),
+            seconds(1),
+            seconds(4),
+        );
+        let error = bench.run().unwrap_err();
+        assert_eq!(error.kind, "timeout");
+        // Not the waiting worker of the design limits.
+        let into = bench.new_folder("into");
+        bench
+            .convert(&into, &mut Vec::new())
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+        assert_eq!(bench.run().unwrap_err().kind, "timeout");
+    }
+
+    #[test]
+    fn stage_lines_do_not_stretch_the_time_limit() {
+        let long = Limits {
+            wall_time: Duration::from_secs(1),
+            ..Limits::CONVERT
+        };
+        let bench = python_fake(
+            "while True:\n    stage('read')\n    time.sleep(0.2)",
+            Limits::default(),
+            long,
+        );
+        let begin = Instant::now();
+        let mut stages = Vec::new();
+        let error = bench
+            .convert(&bench.new_folder("into"), &mut stages)
+            .unwrap_err();
+        assert!(
+            begin.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            begin.elapsed()
+        );
+        assert!(stages.len() >= 3, "{stages:?}");
+        assert_eq!(
+            (error.kind.as_str(), error.message.as_str()),
+            (
+                "timeout",
+                "Opening this file took longer than 15 minutes and was stopped."
+            )
+        );
+    }
+
+    #[test]
+    fn a_cancelled_convert_stops_the_worker_and_leaves_no_files() {
+        let bench = Arc::new(python_bench(&convert_or_design(
+            "write(os.path.join(request['out_dir'], 'model.glb'), open(PLATE_GLB, 'rb').read())\n\
+             stage('read')\n\
+             time.sleep(60)\n\
+             converted(request['out_dir'])",
+        )));
+        let into = bench.new_folder("into");
+        let (stage_seen, stage) = std::sync::mpsc::channel();
+        let convert = thread::spawn({
+            let (bench, into) = (bench.clone(), into.clone());
+            move || {
+                let step = bench.step();
+                (bench.engine).convert("robot", &step, &into, &mut |stage| {
+                    stage_seen.send(stage).unwrap()
+                })
+            }
+        });
+        assert_eq!(stage.recv().unwrap(), Stage::Read);
+        let pid = bench.starts(1)[0].clone();
+        assert!(is_running(&pid));
+        let cancelled = Instant::now();
+        bench.engine.cancel();
+        let error = convert.join().unwrap().unwrap_err();
+        assert_eq!(
+            (error.kind.as_str(), error.message.as_str()),
+            ("cancelled", "Stopped.")
+        );
+        wait_until("the worker to end", || !is_running(&pid));
+        assert!(cancelled.elapsed() < Duration::from_secs(5));
+        assert_eq!(names_in(&into), Vec::<String>::new());
+        bench
+            .run()
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+    }
+
+    #[test]
+    fn a_cancel_before_the_convert_starts_is_honoured() {
+        let bench = Arc::new(python_bench(&convert_or_design(
+            "converted(request['out_dir'])",
+        )));
+        // The design waits until the test lets it go.
+        fs::write(
+            bench.path("fake.py"),
+            fs::read_to_string(bench.path("fake.py")).unwrap().replace(
+                "if request['op'] == 'run':\n",
+                "if request['op'] == 'run':\n    write(os.path.join(ROOT, 'busy'), b'')\n    \
+                 while not os.path.exists(os.path.join(ROOT, 'go')): time.sleep(0.01)\n",
+            ),
+        )
+        .unwrap();
+        let design = thread::spawn({
+            let bench = bench.clone();
+            move || bench.run().map(drop)
+        });
+        wait_until("the design to run", || bench.path("busy").exists());
+        let into = bench.new_folder("into");
+        let convert = thread::spawn({
+            let (bench, into) = (bench.clone(), into.clone());
+            move || bench.convert(&into, &mut Vec::new()).map(drop)
+        });
+        sleep(Duration::from_millis(500)); // the convert waits for the design now
+        bench.engine.cancel();
+        fs::write(bench.path("go"), "").unwrap();
+        design.join().unwrap().unwrap();
+        let error = convert.join().unwrap().unwrap_err();
+        assert_eq!(
+            (error.kind.as_str(), error.message.as_str()),
+            ("cancelled", "Stopped.")
+        );
+        bench.starts(2); // the design's, and the next waiting one
+        sleep(Duration::from_millis(200));
+        assert_eq!(bench.starts(2).len(), 2, "a worker started for the convert");
+        assert_eq!(names_in(&into), Vec::<String>::new());
+        // A later convert is not cancelled by it.
+        bench.convert(&into, &mut Vec::new()).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_place_of_a_convert_output_is_refused() {
+        for (name, trick) in [
+            (
+                "model",
+                "os.symlink(os.path.join(elsewhere, 'model.glb'), os.path.join(out_dir, 'model.glb'))\n\
+                 write(os.path.join(out_dir, 'assembly.xbf'), b'copy')",
+            ),
+            (
+                "copy",
+                "shutil.copyfile(PLATE_GLB, os.path.join(out_dir, 'model.glb'))\n\
+                 os.symlink(os.path.join(elsewhere, 'assembly.xbf'), os.path.join(out_dir, 'assembly.xbf'))",
+            ),
+            (
+                "folder",
+                "shutil.rmtree(out_dir)\nos.symlink(elsewhere, out_dir)",
+            ),
+            (
+                "pipe",
+                "shutil.copyfile(PLATE_GLB, os.path.join(out_dir, 'model.glb'))\n\
+                 os.mkfifo(os.path.join(out_dir, 'assembly.xbf'))",
+            ),
+        ] {
+            let bench = python_bench(&format!(
+                "out_dir = request['out_dir']\n\
+                 elsewhere = os.path.join(ROOT, 'elsewhere')\n\
+                 os.mkdir(elsewhere)\n\
+                 shutil.copyfile(PLATE_GLB, os.path.join(elsewhere, 'model.glb'))\n\
+                 write(os.path.join(elsewhere, 'assembly.xbf'), b'precious')\n\
+                 {trick}\n\
+                 say({{'ok': True, 'report': {{'units': 'mm', 'total_size': [1, 1, 1], \
+                 'solids': 1, 'parts': []}}}})"
+            ));
+            let into = bench.new_folder("into");
+            let error = bench.convert(&into, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.kind, "crashed", "{name}");
+            assert_eq!(
+                names_in(&bench.path("elsewhere")),
+                ["assembly.xbf", "model.glb"]
+            );
+            assert_eq!(names_in(&into), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_convert_model_that_is_not_glb_is_refused() {
+        for model in [
+            "b'hello, I am not a model file'",
+            "open(PLATE_GLB, 'rb').read() + b'more'",
+            "b''",
+        ] {
+            let bench = python_bench(&format!(
+                "bad = os.path.join(ROOT, 'bad.glb')\n\
+                 write(bad, {model})\n\
+                 PLATE_GLB = bad\n\
+                 converted(request['out_dir'])"
+            ));
+            let into = bench.new_folder("into");
+            let error = bench.convert(&into, &mut Vec::new()).unwrap_err();
+            assert_eq!(error.message, BROKEN, "{model}");
+            assert!(bench.log().contains("not a GLB file"), "{}", bench.log());
+            assert_eq!(names_in(&into), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn convert_reports_over_the_limits_are_cut() {
+        let bench = python_bench(
+            "parts = [{'name': 'é' * 150, 'size': [1, 2, 3], 'count': 2}]\n\
+             parts += [{'name': f'part {i}', 'size': [1, 2, 3], 'count': 1} for i in range(5000)]\n\
+             converted(request['out_dir'], parts)",
+        );
+        let into = bench.new_folder("into");
+        let report = bench.convert(&into, &mut Vec::new()).unwrap();
+        assert_eq!((report.parts.len(), report.parts_cut), (5000, 1));
+        let name = &report.parts[0].name;
+        assert_eq!(name.chars().count(), 100);
+        assert!(name.ends_with("é…"), "{name}");
+        assert_eq!(report.parts[4999].name, "part 4998");
+        let written: Value =
+            serde_json::from_slice(&fs::read(into.join("report.json")).unwrap()).unwrap();
+        assert_eq!(written, serde_json::to_value(&report).unwrap());
+    }
+
+    #[test]
+    fn run_placed_keeps_the_model_the_step_and_the_report() {
+        let bench = python_bench(
+            "assert request['with_step'] is True, request\n\
+             write(os.path.join(request['out_dir'], 'model.step'), b'ISO-10303-21;\\nplaced')\n\
+             designed(request['out_dir'])",
+        );
+        let into = bench.new_folder("into");
+        let report = bench
+            .engine
+            .run_placed("intake", "source", &into)
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+        assert_eq!(report.total_size, [60.0, 40.0, 6.0]);
+        assert_eq!(names_in(&into), ["model.glb", "model.step", "report.json"]);
+        assert_eq!(
+            fs::read(into.join("model.step")).unwrap(),
+            b"ISO-10303-21;\nplaced"
+        );
+        let written: Value =
+            serde_json::from_slice(&fs::read(into.join("report.json")).unwrap()).unwrap();
+        assert_eq!(written, serde_json::to_value(&report).unwrap());
+
+        let bench = python_bench(
+            "write(os.path.join(request['out_dir'], 'model.step'), b'MZ, a program')\n\
+             designed(request['out_dir'])",
+        );
+        let error = bench
+            .engine
+            .run_placed("intake", "source", &into)
+            .unwrap_err();
+        assert_eq!(error.message, BROKEN);
+    }
+
+    /// Checks that each item's files were copied into the run folder, keeps the request, and
+    /// writes `step` as the exported file.
+    fn exporter(step: &str) -> Bench {
+        python_bench(&format!(
+            "out_dir = os.path.dirname(request['path'])\n\
+             write(os.path.join(ROOT, 'request.json'), json.dumps(request).encode())\n\
+             def inside(path): return os.path.commonpath([path, out_dir]) == out_dir\n\
+             stage('open'); stage('place')\n\
+             for item in request['items']:\n    \
+                 if item['kind'] == 'file':\n        \
+                     copy = os.path.join(item['copy'], 'assembly.xbf')\n        \
+                     assert inside(copy) and open(copy, 'rb').read() == b'fast copy', item\n    \
+                 else:\n        \
+                     assert inside(item['step']) and open(item['step'], 'rb').read() == b'ISO-10303-21;sub', item\n\
+             stage('write')\n\
+             write(request['path'], {step})\n\
+             say({{'ok': True}})"
+        ))
+    }
+
+    #[test]
+    fn export_robot_copies_its_inputs_and_saves_the_step() {
+        let bench = exporter("b'ISO-10303-21;\\nthe robot'");
+        let items = two_items(bench.folder.path());
+        fs::create_dir(bench.path("converted")).unwrap();
+        fs::write(bench.path("converted/assembly.xbf"), "fast copy").unwrap();
+        fs::write(bench.path("intake.step"), "ISO-10303-21;sub").unwrap();
+        let dest = bench.new_folder("saved").join("robot.step");
+        let export = |whole: bool| {
+            let mut stages = Vec::new();
+            let result = (bench.engine).export_robot(
+                "robot",
+                "My robot",
+                &items,
+                whole,
+                &dest,
+                &mut |stage| stages.push(stage),
+            );
+            result.unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+            assert_eq!(stages, [Stage::Open, Stage::Place, Stage::Write]);
+            let request: Value =
+                serde_json::from_slice(&fs::read(bench.path("request.json")).unwrap()).unwrap();
+            (request["name"].clone(), request["items"].clone())
+        };
+
+        let (name, items_sent) = export(true);
+        assert_eq!(name, "My robot");
+        let sent: Vec<_> = (items_sent.as_array().unwrap().iter())
+            .map(|item| {
+                (
+                    item["kind"].clone(),
+                    item["name"].clone(),
+                    item["at"].clone(),
+                    item["turn"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (
+                    json!("file"),
+                    json!("Robot"),
+                    json!([0.0, 0.0, 0.0]),
+                    json!([0.0, 0.0, 0.0])
+                ),
+                (
+                    json!("subsystem"),
+                    json!("Intake"),
+                    json!([100.0, 0.0, 0.0]),
+                    json!([0.0, 0.0, 90.0])
+                ),
+            ]
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"ISO-10303-21;\nthe robot");
+        assert_eq!(names_in(&bench.path("saved")), ["robot.step"]);
+
+        // Only the new parts: the subsystems.
+        let (_, items_sent) = export(false);
+        let kinds: Vec<_> = (items_sent.as_array().unwrap().iter())
+            .map(|item| item["kind"].clone())
+            .collect();
+        assert_eq!(kinds, [json!("subsystem")]);
+
+        // What is not a STEP file is refused, and the older file stays.
+        let bench = exporter("b'MZ, a program'");
+        let items = two_items(bench.folder.path());
+        fs::create_dir(bench.path("converted")).unwrap();
+        fs::write(bench.path("converted/assembly.xbf"), "fast copy").unwrap();
+        fs::write(bench.path("intake.step"), "ISO-10303-21;sub").unwrap();
+        let dest = bench.path("robot.step");
+        fs::write(&dest, "an older file").unwrap();
+        let error = (bench.engine)
+            .export_robot("robot", "My robot", &items, true, &dest, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(error.message, BROKEN);
+        assert_eq!(fs::read(&dest).unwrap(), b"an older file");
+    }
+
+    #[test]
+    fn a_whole_export_gets_the_long_limits_and_its_own_words() {
+        let seconds = |count| Limits {
+            wall_time: Duration::from_secs(count),
+            ..Limits::default()
+        };
+        let bench = python_fake(
+            "time.sleep(2)\nwrite(request['path'], b'ISO-10303-21;')\nsay({'ok': True})",
+            seconds(1),
+            seconds(4),
+        );
+        let items = two_items(bench.folder.path());
+        fs::create_dir(bench.path("converted")).unwrap();
+        fs::write(bench.path("converted/assembly.xbf"), "fast copy").unwrap();
+        fs::write(bench.path("intake.step"), "ISO-10303-21;sub").unwrap();
+        let dest = bench.path("robot.step");
+        let export = |whole| {
+            (bench.engine).export_robot("robot", "My robot", &items, whole, &dest, &mut |_| {})
+        };
+        export(true).unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+        assert_eq!(
+            export(false).unwrap_err(),
+            EngineError::from(SandboxError::TimedOut)
+        );
+
+        let bench = python_fake("time.sleep(60)", Limits::default(), seconds(1));
+        let items = two_items(bench.folder.path());
+        fs::create_dir(bench.path("converted")).unwrap();
+        fs::write(bench.path("converted/assembly.xbf"), "fast copy").unwrap();
+        fs::write(bench.path("intake.step"), "ISO-10303-21;sub").unwrap();
+        let error = (bench.engine)
+            .export_robot("robot", "My robot", &items, true, &dest, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "The export took longer than 15 minutes and was stopped."
+        );
     }
 }

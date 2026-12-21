@@ -84,17 +84,20 @@ impl Project {
         }
     }
 
-    fn run(&self, source: &str, limits: Limits) -> Result<Value, SandboxError> {
-        let cmd = WorkerCommand {
+    fn command(&self) -> WorkerCommand {
+        WorkerCommand {
             python: self.engine_dir.join("python.exe"),
             engine_dir: self.engine_dir.clone(),
             project_id: self.id.clone(),
             job_dir: self.job_dir.clone(),
-        };
+        }
+    }
+
+    fn run(&self, source: &str, limits: Limits) -> Result<Value, SandboxError> {
         let request =
             json!({"op": "run", "source": source, "sizes": null, "out_dir": self.job_dir});
         let started = Instant::now();
-        let mut worker = spawn(&cmd, limits)?;
+        let mut worker = spawn(&self.command(), limits)?;
         let log = worker.log();
         let spawned = started.elapsed();
         let result = worker.wait_ready().and_then(|()| {
@@ -257,6 +260,37 @@ fn user_files_are_unreadable() {
     }
     assert!(fs::read_dir(home()).unwrap().count() > 0);
     assert_denied(&project.blocked("import os", &format!("os.listdir({})", py(home()))));
+}
+
+/// A convert or an export gets its inputs in its run folder, which the app makes after the
+/// worker started, as `engine.rs` does. The store that they come from stays closed.
+#[test]
+fn a_file_put_in_the_run_folder_by_the_app_is_readable_by_the_design() {
+    let project = Project::new("input");
+    // As the app's `files` folder is next to its `jobs` folder.
+    let store = project.job_dir.parent().unwrap().join("files");
+    fs::create_dir(&store).unwrap();
+    let stored = store.join("robot.step");
+    fs::write(&stored, "ISO-10303-21;").unwrap();
+
+    let mut worker = spawn(&project.command(), Limits::default()).unwrap();
+    let log = worker.log();
+    worker.wait_ready().unwrap();
+    let run = project.job_dir.join("run-1");
+    fs::create_dir(&run).unwrap();
+    let input = run.join("input.step");
+    let mut copy = fs::File::create_new(&input).unwrap();
+    std::io::copy(&mut fs::File::open(&stored).unwrap(), &mut copy).unwrap();
+    drop(copy);
+    let read = format!("assert open({}).read() == 'ISO-10303-21;'", py(&input));
+    let request =
+        json!({"op": "run", "source": design("pass", &read), "sizes": null, "out_dir": run});
+    let reply = worker.request(&request.to_string());
+    println!("{reply:?}\n{}", log.text());
+    let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+
+    assert_denied(&project.blocked("pass", &format!("open({}).read()", py(&stored))));
 }
 
 #[test]

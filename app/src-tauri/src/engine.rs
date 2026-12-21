@@ -6,11 +6,13 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use indexmap::IndexMap;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -22,6 +24,9 @@ use crate::sandbox::{
 
 /// The largest model or STEP file that is taken from a design.
 const MAX_RESULT_BYTES: u64 = 200 * 1024 * 1024;
+/// The largest file that is taken from a convert or a robot export. The fast copy of a
+/// 184 MB robot file has 194 MB.
+const MAX_LONG_RESULT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// An error has a short text. A design can forge a longer one.
 const MAX_KIND_CHARS: usize = 40;
 const MAX_MESSAGE_CHARS: usize = 1000;
@@ -111,14 +116,103 @@ impl fmt::Debug for Model {
 }
 
 impl Model {
-    /// One block of bytes for the web side, because JSON would make the model file several
-    /// times as large: the length of the report in 4 bytes (little endian), the report as JSON,
-    /// and the model file. `app/src/lib/engine.ts` takes it apart.
+    /// The bytes of `model_bytes`.
     pub fn into_bytes(self) -> Vec<u8> {
-        let report = serde_json::to_vec(&self.report).expect("a report is always valid JSON");
-        let length = u32::try_from(report.len()).expect("a reply has at most 16 MiB");
-        [&length.to_le_bytes(), &report[..], &self.glb].concat()
+        model_bytes(&self.report, &self.glb)
     }
+}
+
+/// One block of bytes for the web side, because JSON would make the model file several times as
+/// large: the length of the report in 4 bytes (little endian), the report as JSON, and the model
+/// file. `app/src/lib/engine.ts` takes it apart.
+pub fn model_bytes(report: &impl Serialize, glb: &[u8]) -> Vec<u8> {
+    let report = serde_json::to_vec(report).expect("a report is always valid JSON");
+    let length = u32::try_from(report.len()).expect("a reply has at most 16 MiB");
+    [&length.to_le_bytes(), &report[..], glb].concat()
+}
+
+/// How far a convert or a robot export got. The engine names it in its stage lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    Read,
+    Save,
+    Model,
+    Open,
+    Place,
+    Write,
+}
+
+impl Stage {
+    /// `None` for a name that the app doesn't know.
+    fn named(name: &str) -> Option<Stage> {
+        serde_json::from_value(Value::from(name)).ok()
+    }
+}
+
+/// What `engine/src/ftccad_engine/assembly.py` says about a converted STEP file. Other fields
+/// are dropped. The app cuts it to its limits rather than refusing a big robot.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FileReport {
+    pub units: String,
+    pub total_size: [f64; 3],
+    pub solids: u64,
+    pub parts: Vec<FilePart>,
+    /// How many parts were left out of `parts`.
+    #[serde(default)]
+    pub parts_cut: u64,
+}
+
+impl FileReport {
+    fn cut_to_limits(&mut self) {
+        let cut = self.parts.len().saturating_sub(MAX_LIST);
+        self.parts.truncate(MAX_LIST);
+        self.parts_cut = cut as u64;
+        shorten(&mut self.units, MAX_NAME_CHARS);
+        for part in &mut self.parts {
+            shorten(&mut part.name, MAX_NAME_CHARS);
+        }
+    }
+}
+
+/// One kind of part, with how many times it is in the file.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FilePart {
+    pub name: String,
+    pub size: [f64; 3],
+    pub count: u64,
+}
+
+/// The files of a convert that the engine needs again to export the robot: its fast copy.
+pub const COPY_FILES: &[&str] = &["assembly.xbf"];
+
+/// One thing to put in an exported robot, at its place: millimetres, and degrees about the
+/// fixed X, then Y, then Z axes.
+pub enum ExportItem {
+    /// The robot's own STEP file. `copy` is its converted folder, with the `COPY_FILES`.
+    File {
+        name: String,
+        copy: PathBuf,
+        at: [f64; 3],
+        turn: [f64; 3],
+    },
+    /// A placed subsystem. `step` is its STEP file.
+    Subsystem {
+        name: String,
+        step: PathBuf,
+        at: [f64; 3],
+        turn: [f64; 3],
+    },
+}
+
+/// What the engine was doing when its worker was stopped. It picks the words for the user.
+#[derive(Clone, Copy, Debug)]
+pub enum Work {
+    /// Within the limits for designs.
+    Design,
+    Convert,
+    /// The whole robot, within the convert limits.
+    Export,
 }
 
 /// A problem in words for the user.
@@ -142,25 +236,49 @@ impl EngineError {
     pub fn internal() -> EngineError {
         EngineError::new("internal", "Something went wrong in the app. Try again.")
     }
-}
 
-impl From<SandboxError> for EngineError {
-    fn from(error: SandboxError) -> EngineError {
-        let (kind, message) = match error {
-            SandboxError::TimedOut => ("timeout", "This design took too long and was stopped."),
-            SandboxError::OutOfMemory => (
+    /// Why the worker stopped, in the words for what it was doing.
+    pub fn stopped(error: SandboxError, work: Work) -> EngineError {
+        let (kind, message) = match (error, work) {
+            (SandboxError::TimedOut, Work::Design) => {
+                ("timeout", "This design took too long and was stopped.")
+            }
+            (SandboxError::TimedOut, Work::Convert) => (
+                "timeout",
+                "Opening this file took longer than 15 minutes and was stopped.",
+            ),
+            (SandboxError::TimedOut, Work::Export) => (
+                "timeout",
+                "The export took longer than 15 minutes and was stopped.",
+            ),
+            (SandboxError::OutOfMemory, Work::Design) => (
                 "memory",
                 "This design needed too much memory and was stopped.",
             ),
-            SandboxError::Crashed(_) => {
+            (SandboxError::OutOfMemory, Work::Convert) => (
+                "memory",
+                "Opening this file needs more memory than this laptop could give. Close other programs and try again.",
+            ),
+            (SandboxError::OutOfMemory, Work::Export) => (
+                "memory",
+                "The export needs more memory than this laptop could give. Close other programs and try again.",
+            ),
+            (SandboxError::Cancelled, _) => ("cancelled", "Stopped."),
+            (SandboxError::Crashed(_), _) => {
                 ("crashed", "The CAD engine stopped unexpectedly. Try again.")
             }
-            SandboxError::Unavailable(_) | SandboxError::Start(_) => (
+            (SandboxError::Unavailable(_) | SandboxError::Start(_), _) => (
                 "start",
                 "The CAD engine couldn't start. Restart the app, or install it again.",
             ),
         };
         EngineError::new(kind, message)
+    }
+}
+
+impl From<SandboxError> for EngineError {
+    fn from(error: SandboxError) -> EngineError {
+        EngineError::stopped(error, Work::Design)
     }
 }
 
@@ -193,23 +311,53 @@ impl Failure {
             details: details.to_string(),
         }
     }
-}
 
-impl From<SandboxError> for Failure {
-    fn from(error: SandboxError) -> Failure {
+    fn stopped(error: SandboxError, work: Work) -> Failure {
         Failure {
             details: format!("{error:?}"),
-            shown: error.into(),
+            shown: EngineError::stopped(error, work),
+        }
+    }
+
+    /// The app couldn't copy, move or write a file of its own.
+    fn files(error: io::Error, path: &Path) -> Failure {
+        let shown = match error.kind() {
+            io::ErrorKind::StorageFull => EngineError::new(
+                "space",
+                "There isn't enough space on this laptop for this file.",
+            ),
+            _ => EngineError::internal(),
+        };
+        Failure {
+            shown,
+            details: format!("{}: {error}", path.display()),
         }
     }
 }
 
-/// The engine's reply. Serde ignores every field that is not listed, such as file paths.
+impl From<SandboxError> for Failure {
+    fn from(error: SandboxError) -> Failure {
+        Failure::stopped(error, Work::Design)
+    }
+}
+
+/// The engine's reply, with the report of the request's kind. Serde ignores every field that
+/// is not listed, such as file paths.
 #[derive(Deserialize)]
-struct Reply {
+struct Reply<R> {
     ok: bool,
-    report: Option<Report>,
+    report: Option<R>,
     error: Option<EngineError>,
+}
+
+impl Reply<Report> {
+    fn checked_report(self) -> Result<Report, Failure> {
+        let report = self
+            .report
+            .ok_or_else(|| Failure::broken("the reply has no report"))?;
+        report.check_limits().map_err(Failure::plain)?;
+        Ok(report)
+    }
 }
 
 pub struct EngineFiles {
@@ -225,8 +373,13 @@ pub struct EngineFiles {
 /// because loading the engine takes seconds.
 pub struct Engine {
     files: EngineFiles,
+    /// For designs. The waiting worker has these.
     limits: Limits,
+    /// For converts and whole-robot exports.
+    long_limits: Limits,
     waiting: Mutex<Option<WaitingWorker>>,
+    /// Set to stop the convert or export that runs or waits.
+    cancel: AtomicBool,
 }
 
 struct WaitingWorker {
@@ -234,12 +387,30 @@ struct WaitingWorker {
     worker: LockedWorker,
 }
 
+/// How a request runs, besides what it asks.
+struct How<'a> {
+    limits: Limits,
+    work: Work,
+    /// Only for converts and robot exports, which can be cancelled: where their stages go.
+    stages: Option<&'a mut dyn FnMut(Stage)>,
+}
+
 impl Engine {
-    pub fn new(files: EngineFiles, limits: Limits) -> Engine {
+    pub fn new(files: EngineFiles, limits: Limits, long_limits: Limits) -> Engine {
         Engine {
             files,
             limits,
+            long_limits,
             waiting: Mutex::new(None),
+            cancel: AtomicBool::new(false),
+        }
+    }
+
+    fn design(&self) -> How<'static> {
+        How {
+            limits: self.limits,
+            work: Work::Design,
+            stages: None,
         }
     }
 
@@ -250,18 +421,146 @@ impl Engine {
         source: &str,
         sizes: Option<&Sizes>,
     ) -> Result<Model, EngineError> {
-        let request = |out_dir: &Path| json!({"op": "run", "source": source, "sizes": sizes, "out_dir": out_dir});
-        self.handle(project_id, request, |reply, out_dir| {
-            let report = reply
-                .report
-                .ok_or_else(|| Failure::broken("the reply has no report"))?;
-            report.check_limits().map_err(Failure::plain)?;
+        let request = |out_dir: &Path| {
+            Ok(json!({"op": "run", "source": source, "sizes": sizes, "out_dir": out_dir}))
+        };
+        self.handle(project_id, self.design(), request, |reply, out_dir| {
+            let report = reply.checked_report()?;
             let glb = read_result(&out_dir.join("model.glb"))?;
             if !is_glb(&glb) {
                 return Err(Failure::broken("model.glb is not a GLB file"));
             }
             Ok(Model { report, glb })
         })
+    }
+
+    /// `run` with `with_step`; moves model.glb and model.step into `into`, writes report.json
+    /// there.
+    pub fn run_placed(
+        &self,
+        project_id: &str,
+        source: &str,
+        into: &Path,
+    ) -> Result<Report, EngineError> {
+        const NAMES: [&str; 2] = ["model.glb", "model.step"];
+        let request = |out_dir: &Path| {
+            Ok(json!({
+                "op": "run", "source": source, "sizes": null, "out_dir": out_dir, "with_step": true
+            }))
+        };
+        self.handle(project_id, self.design(), request, |reply, out_dir| {
+            let report = reply.checked_report()?;
+            check_glb_file(&out_dir.join(NAMES[0]), MAX_RESULT_BYTES)?;
+            check_step_file(&out_dir.join(NAMES[1]), MAX_RESULT_BYTES)?;
+            move_results(out_dir, &NAMES, into, &report)?;
+            Ok(report)
+        })
+    }
+
+    /// Copies `step` into the run folder, converts, checks and moves model.glb, the copy and
+    /// report.json into `into` (an existing empty folder).
+    pub fn convert(
+        &self,
+        project_id: &str,
+        step: &Path,
+        into: &Path,
+        on_stage: &mut dyn FnMut(Stage),
+    ) -> Result<FileReport, EngineError> {
+        let how = How {
+            limits: self.long_limits,
+            work: Work::Convert,
+            stages: Some(on_stage),
+        };
+        let request = |out_dir: &Path| {
+            let input = out_dir.join("input.step");
+            copy_in(step, &input)?;
+            Ok(json!({"op": "convert", "step": input, "out_dir": out_dir}))
+        };
+        self.handle(project_id, how, request, |reply, out_dir| {
+            let mut report: FileReport = reply
+                .report
+                .ok_or_else(|| Failure::broken("the reply has no report"))?;
+            report.cut_to_limits();
+            check_glb_file(&out_dir.join("model.glb"), MAX_LONG_RESULT_BYTES)?;
+            for name in COPY_FILES {
+                check_result(&out_dir.join(name), MAX_LONG_RESULT_BYTES)?;
+            }
+            let names: Vec<_> = ["model.glb"].iter().chain(COPY_FILES).copied().collect();
+            move_results(out_dir, &names, into, &report)?;
+            Ok(report)
+        })
+    }
+
+    /// Copies each item's files into the run folder, exports, saves to `dest` (.step/.stp).
+    /// `whole` picks the long limits; without it, only the subsystems are exported.
+    pub fn export_robot(
+        &self,
+        project_id: &str,
+        name: &str,
+        items: &[ExportItem],
+        whole: bool,
+        dest: &Path,
+        on_stage: &mut dyn FnMut(Stage),
+    ) -> Result<(), EngineError> {
+        if !is_step_path(dest) {
+            return Err(not_a_step_name());
+        }
+        let items: Vec<_> = (items.iter())
+            .filter(|item| whole || matches!(item, ExportItem::Subsystem { .. }))
+            .collect();
+        if items.is_empty() {
+            return Err(EngineError::new("export", "There is nothing to export."));
+        }
+        let how = How {
+            limits: if whole { self.long_limits } else { self.limits },
+            work: if whole { Work::Export } else { Work::Design },
+            stages: Some(on_stage),
+        };
+        const NAME: &str = "robot.step";
+        let request = |out_dir: &Path| {
+            let mut sent = Vec::new();
+            for (number, item) in (1..).zip(&items) {
+                sent.push(match item {
+                    ExportItem::File {
+                        name,
+                        copy,
+                        at,
+                        turn,
+                    } => {
+                        let folder = out_dir.join(format!("file-{number}"));
+                        fs::create_dir(&folder).map_err(|error| Failure::files(error, &folder))?;
+                        for file in COPY_FILES {
+                            copy_in(&copy.join(file), &folder.join(file))?;
+                        }
+                        json!({"kind": "file", "name": name, "copy": folder, "at": at, "turn": turn})
+                    }
+                    ExportItem::Subsystem {
+                        name,
+                        step,
+                        at,
+                        turn,
+                    } => {
+                        let copy = out_dir.join(format!("sub-{number}.step"));
+                        copy_in(step, &copy)?;
+                        json!({"kind": "subsystem", "name": name, "step": copy, "at": at, "turn": turn})
+                    }
+                });
+            }
+            let path = out_dir.join(NAME);
+            Ok(json!({"op": "export_robot", "name": name, "path": path, "items": sent}))
+        };
+        self.handle(project_id, how, request, |_: Reply<IgnoredAny>, out_dir| {
+            let step = out_dir.join(NAME);
+            check_step_file(&step, MAX_LONG_RESULT_BYTES)?;
+            let mut file = File::open(&step)
+                .map_err(|error| Failure::broken(format!("{}: {error}", step.display())))?;
+            save(&mut file, dest)
+        })
+    }
+
+    /// Stops the convert or export that runs or waits now. Does nothing to designs.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
     }
 
     /// Writes the design to `dest`, a full path that ends in .step or .stp.
@@ -272,26 +571,36 @@ impl Engine {
         dest: &Path,
     ) -> Result<(), EngineError> {
         if !is_step_path(dest) {
-            let message = "Choose a file name that ends in .step or .stp.";
-            return Err(EngineError::new("export", message));
+            return Err(not_a_step_name());
         }
         const NAME: &str = "model.step";
-        let request = |out_dir: &Path| json!({"op": "export_step", "source": source, "sizes": null, "path": out_dir.join(NAME)});
-        self.handle(project_id, request, |_, out_dir| {
-            let step = read_result(&out_dir.join(NAME))?;
-            if !step.starts_with(b"ISO-10303-21;") {
-                return Err(Failure::broken("model.step is not a STEP file"));
-            }
-            save(&step, dest)
-        })
+        let request = |out_dir: &Path| {
+            Ok(
+                json!({"op": "export_step", "source": source, "sizes": null, "path": out_dir.join(NAME)}),
+            )
+        };
+        self.handle(
+            project_id,
+            self.design(),
+            request,
+            |_: Reply<IgnoredAny>, out_dir| {
+                let step = read_result(&out_dir.join(NAME))?;
+                if !step.starts_with(STEP_START) {
+                    return Err(Failure::broken("model.step is not a STEP file"));
+                }
+                save(&mut step.as_slice(), dest)
+            },
+        )
     }
 
     /// Sends one request to a worker and lets `read` check and use its reply and its files.
-    fn handle<T>(
+    /// `request` makes the request for a run folder, and may first copy files into it.
+    fn handle<R: DeserializeOwned, T>(
         &self,
         project_id: &str,
-        request: impl FnOnce(&Path) -> Value,
-        read: impl FnOnce(Reply, &Path) -> Result<T, Failure>,
+        mut how: How<'_>,
+        request: impl FnOnce(&Path) -> Result<Value, Failure>,
+        read: impl FnOnce(Reply<R>, &Path) -> Result<T, Failure>,
     ) -> Result<T, EngineError> {
         if !is_project_id(project_id) {
             return Err(EngineError::new("project", "This project can't be opened."));
@@ -302,15 +611,24 @@ impl Engine {
             project_id: project_id.into(),
             job_dir: self.files.jobs_dir.join(project_id),
         };
+        let can_cancel = how.stages.is_some();
+        if can_cancel {
+            // A cancel from before this request is not for it; one from while it waits is.
+            self.cancel.store(false, Ordering::SeqCst);
+        }
         // Everything below happens while this lock is held, so requests go one at a time.
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if can_cancel && self.cancel.load(Ordering::SeqCst) {
+            return Err(SandboxError::Cancelled.into());
+        }
+        // The waiting worker was started with the limits for designs.
         let worker = waiting
             .take()
-            .filter(|waiting| waiting.project_id == project_id)
+            .filter(|waiting| waiting.project_id == project_id && how.limits == self.limits)
             .map(|waiting| waiting.worker);
         let mut log = WorkerLog::default();
         let result = self
-            .ask(&command, worker, &mut log, request)
+            .ask(&command, worker, &mut log, &mut how, request)
             .and_then(|(reply, out_dir)| read(reply, &out_dir));
         // The results are read. The next worker must not load among the files that the design left:
         // the engine reads some settings from its folder. If this fails, the next request tries
@@ -330,13 +648,14 @@ impl Engine {
 
     /// Returns the engine's reply, if it is not an error, and the folder with its files. The
     /// worker is gone by then, so nothing changes the files any more.
-    fn ask(
+    fn ask<R: DeserializeOwned>(
         &self,
         command: &WorkerCommand,
         worker: Option<LockedWorker>,
         log: &mut WorkerLog,
-        request: impl FnOnce(&Path) -> Value,
-    ) -> Result<(Reply, PathBuf), Failure> {
+        how: &mut How<'_>,
+        request: impl FnOnce(&Path) -> Result<Value, Failure>,
+    ) -> Result<(Reply<R>, PathBuf), Failure> {
         let not_prepared =
             |error: io::Error| Failure::from(SandboxError::Start(format!("job folder: {error}")));
         let is_new = prepare_job_dir(&command.job_dir).map_err(not_prepared)?;
@@ -347,7 +666,7 @@ impl Engine {
             .and_then(|mut worker| worker.is_waiting().then_some(worker));
         let mut worker = match usable {
             Some(worker) => worker,
-            None => spawn(command, self.limits)?,
+            None => spawn(command, how.limits)?,
         };
         *log = worker.log();
         // No design has run yet, so it is not the design's fault if this fails.
@@ -356,8 +675,17 @@ impl Engine {
             .map_err(|error| SandboxError::Start(format!("not ready: {error:?}")))?;
         // Only now, because what is older than a project's first worker stays closed to it.
         let out_dir = new_folder(&command.job_dir).map_err(not_prepared)?;
-        let reply = worker.request(&request(&out_dir).to_string())?;
-        let reply: Reply = serde_json::from_str(&reply)
+        let request = request(&out_dir)?.to_string();
+        let reply = match &mut how.stages {
+            None => worker.request(&request),
+            Some(on_stage) => worker.request_with_stages(&request, &self.cancel, &mut |name| {
+                if let Some(stage) = Stage::named(name) {
+                    on_stage(stage);
+                }
+            }),
+        };
+        let reply = reply.map_err(|error| Failure::stopped(error, how.work))?;
+        let reply: Reply<R> = serde_json::from_str(&reply)
             .map_err(|error| Failure::broken(format!("unusable reply: {error}")))?;
         if reply.ok {
             return Ok((reply, out_dir));
@@ -453,9 +781,10 @@ fn new_folder(job_dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Reads a file that a design made. A design can put a link in place of the file, or of a
-/// folder above it, to have the app read something that the design can't.
-fn read_result(file: &Path) -> Result<Vec<u8>, Failure> {
+/// Checks a file that a design made before the app opens or moves it, and returns its size. A
+/// design can put a link in place of the file, or of a folder above it, to have the app read
+/// something that the design can't.
+fn check_result(file: &Path, most: u64) -> Result<u64, Failure> {
     let broken =
         |path: &Path, reason: &str| Err(Failure::broken(format!("{}: {reason}", path.display())));
     for folder in file.ancestors().skip(1).take(2) {
@@ -468,21 +797,111 @@ fn read_result(file: &Path) -> Result<Vec<u8>, Failure> {
         Ok(_) => return broken(file, "not a real file"),
         Err(error) => return broken(file, &error.to_string()),
     };
-    if data.len() > MAX_RESULT_BYTES {
+    if data.len() > most {
         return Err(Failure {
             shown: EngineError::new("too_big", "This model is too big to show."),
             details: format!("{}: {} bytes", file.display(), data.len()),
         });
     }
-    fs::read(file).or_else(|error| broken(file, &error.to_string()))
+    Ok(data.len())
 }
 
+/// Reads a file that a design made, after `check_result`.
+fn read_result(file: &Path) -> Result<Vec<u8>, Failure> {
+    check_result(file, MAX_RESULT_BYTES)?;
+    fs::read(file).map_err(|error| Failure::broken(format!("{}: {error}", file.display())))
+}
+
+/// The first `count` bytes of a file that a design made, or fewer if it is shorter. Only after
+/// `check_result`.
+fn start_of(file: &Path, count: u64) -> Result<Vec<u8>, Failure> {
+    let mut start = Vec::new();
+    File::open(file)
+        .and_then(|opened| opened.take(count).read_to_end(&mut start))
+        .map_err(|error| Failure::broken(format!("{}: {error}", file.display())))?;
+    Ok(start)
+}
+
+/// `check_result` for a model file, which may be too big to read just to check it.
+fn check_glb_file(file: &Path, most: u64) -> Result<(), Failure> {
+    let size = check_result(file, most)?;
+    if !is_glb_start(&start_of(file, 12)?, size) {
+        return Err(Failure::broken(format!(
+            "{}: not a GLB file",
+            file.display()
+        )));
+    }
+    Ok(())
+}
+
+/// `check_result` for a STEP file, which may be too big to read just to check it.
+fn check_step_file(file: &Path, most: u64) -> Result<(), Failure> {
+    check_result(file, most)?;
+    if start_of(file, STEP_START.len() as u64)? != STEP_START {
+        return Err(Failure::broken(format!(
+            "{}: not a STEP file",
+            file.display()
+        )));
+    }
+    Ok(())
+}
+
+/// What every STEP file begins with.
+const STEP_START: &[u8] = b"ISO-10303-21;";
+
 /// Whether the file begins with "glTF", version 2 and its own length.
-fn is_glb(bytes: &[u8]) -> bool {
-    let number = |at: usize| bytes.get(at..at + 4).map(|b| b.try_into().unwrap());
-    bytes.starts_with(b"glTF")
+pub(crate) fn is_glb(bytes: &[u8]) -> bool {
+    is_glb_start(bytes, bytes.len() as u64)
+}
+
+/// `is_glb` for a file of `size` bytes that begins with `start`.
+fn is_glb_start(start: &[u8], size: u64) -> bool {
+    let number = |at: usize| start.get(at..at + 4).map(|b| b.try_into().unwrap());
+    start.starts_with(b"glTF")
         && number(4).map(u32::from_le_bytes) == Some(2)
-        && number(8).map(u32::from_le_bytes) == u32::try_from(bytes.len()).ok()
+        && number(8).map(u32::from_le_bytes).map(u64::from) == Some(size)
+}
+
+/// Copies a file of the app into a run folder. Into a new file rather than with `fs::copy`, so
+/// that on Windows it gets the rights of the run folder, which the worker has.
+fn copy_in(from: &Path, to: &Path) -> Result<(), Failure> {
+    let copy = || io::copy(&mut File::open(from)?, &mut File::create_new(to)?);
+    copy()
+        .map(drop)
+        .map_err(|error| Failure::files(error, from))
+}
+
+/// Moves checked results from the run folder into `into`, an empty folder of the app, and
+/// writes `report` there as report.json. If that fails, `into` is left empty.
+fn move_results(
+    out_dir: &Path,
+    names: &[&str],
+    into: &Path,
+    report: &impl Serialize,
+) -> Result<(), Failure> {
+    let report = serde_json::to_vec(report).expect("a report is always valid JSON");
+    let mut moved = Vec::new();
+    let mut move_all = || {
+        for name in names {
+            let to = into.join(name);
+            fs::rename(out_dir.join(name), &to).map_err(|error| Failure::files(error, &to))?;
+            moved.push(to);
+        }
+        let to = into.join("report.json");
+        moved.push(to.clone());
+        fs::write(&to, &report).map_err(|error| Failure::files(error, &to))
+    };
+    let result = move_all();
+    if result.is_err() {
+        for file in moved {
+            let _ = fs::remove_file(file);
+        }
+    }
+    result
+}
+
+fn not_a_step_name() -> EngineError {
+    EngineError::new("export", "Choose a file name that ends in .step or .stp.")
 }
 
 fn is_step_path(path: &Path) -> bool {
@@ -494,7 +913,7 @@ fn is_step_path(path: &Path) -> bool {
 
 /// Writes under another name in the same folder first, so that a failure never leaves half a
 /// file and never harms an older one.
-fn save(bytes: &[u8], dest: &Path) -> Result<(), Failure> {
+fn save(from: &mut dyn Read, dest: &Path) -> Result<(), Failure> {
     let folder = dest.parent().unwrap_or(dest);
     let mut file = tempfile::Builder::new()
         .prefix(".ftccad-")
@@ -506,8 +925,8 @@ fn save(bytes: &[u8], dest: &Path) -> Result<(), Failure> {
             };
             Failure::export(message, error)
         })?;
-    file.write_all(bytes)
-        .and_then(|()| file.as_file().sync_all())
+    io::copy(from, &mut file)
+        .and_then(|_| file.as_file().sync_all())
         .map_err(|error| {
             let message = match error.kind() {
                 io::ErrorKind::StorageFull => "There isn't enough space to save the file.",
