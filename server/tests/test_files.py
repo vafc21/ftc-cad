@@ -243,6 +243,20 @@ async def test_bad_hash_strings_are_400(api, bad):
     assert all(name.startswith("ftccad.db") for name in others), others   # the database and its journal only
 
 
+def test_a_new_store_deletes_parts_left_from_before(tmp_path):
+    """Parts of uploads cut off by a power cut or a crash: when the store starts, no upload can be running."""
+    root = tmp_path / "files"
+    root.mkdir()
+    whole = f"{SHA}.gz"
+    (root / whole).write_bytes(gzip.compress(STEP))
+    for name in (f".{SHA}.4f0e9a1c-0b6e-4c55-9d1e-7c8a2f3b5e61.part", f".{'b' * 64}.x.part"):
+        (root / name).write_bytes(b"half a file")
+    (root / ".somebody.part").mkdir()   # not a file: not the store's
+    store = files_module.FileStore(root)
+    assert sorted(path.name for path in root.iterdir()) == [".somebody.part", whole]
+    assert store.has(SHA)
+
+
 async def test_other_routes_keep_the_2_mb_limit(api):
     async with api.http("desk") as http:
         answer = await http.post("/projects", content=b"x" * (MAX_BODY + 1))

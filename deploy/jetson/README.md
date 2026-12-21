@@ -170,11 +170,13 @@ learn it within 30 seconds.
 Every night at 03:30 `ftccad-backup.timer` saves a checked copy of the database (`VACUUM INTO`) as
 `/var/lib/ftccad/backups/ftccad-YYYYMMDD-HHMMSS.db` (UTC); the last 14 are kept. A night when the
 Jetson was off is made up at the next start. `ftccad-server doctor` says when the last one was made.
-By hand: `ftccad-server backup`.
+The same run copies each imported STEP file of `data/files/` that isn't in `backups/files/` yet (they
+are named by their SHA-256 and never change, so each is copied once and kept). By hand: `ftccad-server backup`.
 
 To restore: `sudo systemctl stop ftccad-server`, copy the backup over
 `/var/lib/ftccad/data/ftccad.db` (as `ftccad`, mode 0600; remove `ftccad.db-wal` and `ftccad.db-shm`),
-start the server. Copying the backups off the Jetson waits for Vlad to choose the computer.
+copy `backups/files/*.gz` into `/var/lib/ftccad/data/files/` (as `ftccad`, mode 0600), then start the
+server. Copying the backups off the Jetson waits for Vlad to choose the computer.
 
 The database says which layout it has (`PRAGMA user_version`). An older one is upgraded when the server
 starts: first a copy is kept beside it (`data/ftccad-before-layout-N-YYYYMMDD-HHMMSS.db`), then each

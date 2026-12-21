@@ -155,6 +155,51 @@ def test_backup_makes_a_copy_in_the_backup_folder(env, tmp_path, capsys):
     assert Store(copies[0]).laptop_for_key("nothing") is None
 
 
+def test_backup_copies_the_new_step_files_too(env, tmp_path, capsys):
+    """Saving design section 11: the database and the new files. A stored file never changes (its name is its
+    hash), so one copied before is not copied again."""
+    import gzip
+    import hashlib
+    import stat
+    run(["invite", "Sam", "--role", "builder"], env, capsys)
+    store = Path(env["FTCCAD_DATA_DIR"]) / "files"
+    store.mkdir()
+
+    def stored(data: bytes) -> str:
+        name = f"{hashlib.sha256(data).hexdigest()}.gz"
+        (store / name).write_bytes(gzip.compress(data, mtime=0))
+        return name
+
+    first = stored(b"ISO-10303-21; first robot")
+    (store / f".{'a' * 64}.0d3c.part").write_bytes(b"half a file")   # being received: not a file yet
+    env = {**env, "FTCCAD_BACKUP_DIR": str(tmp_path / "copies")}
+    copies = tmp_path / "copies" / "files"
+    code, out, err = run(["backup"], env, capsys)
+    assert code == 0 and err == ""
+    assert out.splitlines()[1:] == [f"Copied 1 new file to {copies}."]
+    assert sorted(p.name for p in copies.iterdir()) == [first]
+    assert (copies / first).read_bytes() == (store / first).read_bytes()
+    assert stat.S_IMODE((copies / first).stat().st_mode) == 0o600
+    assert stat.S_IMODE(copies.stat().st_mode) == 0o700
+
+    (copies / first).write_bytes(b"left as it is")   # shows that it is not copied again
+    second = stored(b"ISO-10303-21; second robot")
+    code, out, err = run(["backup"], env, capsys)
+    assert code == 0 and out.splitlines()[1:] == [f"Copied 1 new file to {copies}."]
+    assert sorted(p.name for p in copies.iterdir()) == sorted([first, second])
+    assert (copies / first).read_bytes() == b"left as it is"
+    code, out, err = run(["backup"], env, capsys)
+    assert code == 0 and len(out.splitlines()) == 1   # nothing new: only the database's line
+    assert len(list((tmp_path / "copies").glob("ftccad-*.db"))) == 3
+
+
+def test_backup_without_files_makes_no_files_folder(env, tmp_path, capsys):
+    run(["invite", "Sam", "--role", "builder"], env, capsys)
+    code, out, err = run(["backup"], {**env, "FTCCAD_BACKUP_DIR": str(tmp_path / "copies")}, capsys)
+    assert code == 0 and len(out.splitlines()) == 1
+    assert not (tmp_path / "copies" / "files").exists()
+
+
 def test_backup_without_a_database_makes_nothing(env, tmp_path, capsys):
     code, out, err = run(["backup"], env, capsys)
     assert code == 0 and "nothing" in out.lower()
