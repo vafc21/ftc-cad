@@ -531,3 +531,42 @@ test("three-parts.glb, an imported assembly, shows 120 x 60 x 22.5", async () =>
   const { box } = await viewer.show([item("robot", assembly, { isFile: true })]);
   [120, 60, 22.5].forEach((mm, i) => expect(sizeOf(box!)[i]).toBeCloseTo(mm, 1));
 });
+
+test("a new model waits for a frame, so the page can say so before the long read", async () => {
+  let drawnFirst = false;
+  requestAnimationFrame(() => (drawnFirst = true));
+  const read = vi.spyOn(ArrayBuffer.prototype, "slice").mockImplementation(function (this: ArrayBuffer, ...args) {
+    expect(drawnFirst).toBe(true);
+    read.mockRestore();
+    return this.slice(...args);
+  });
+  await viewer.show([item("plate", plate)]);
+  expect(drawnFirst).toBe(true);
+});
+
+test("of two shows at once, only the last one changes the view, and both tell what it shows", async () => {
+  const other = changed(plate, (gltf) => (gltf.nodes[0].scale = [2, 2, 2]));
+  const [first, last] = await Promise.all([
+    viewer.show([item("big", other)]),
+    viewer.show([item("plate", plate, { at: [0, 0, 100] })]),
+  ]);
+  expect(Object.keys(first.boxes)).toEqual(["plate"]);
+  expect(first).toEqual(last);
+  near(last.box!, [-30, -20, 97], [30, 20, 103]);
+  // A show that waits while load comes changes nothing: the loaded model stays.
+  const late = viewer.show([item("bigger", changed(plate, (gltf) => (gltf.nodes[0].scale = [3, 3, 3])))]);
+  await viewer.load(plate);
+  const { box, boxes } = await late;
+  expect(boxes).toEqual({});
+  near(box!, [-30, -20, -3], [30, 20, 3]);
+});
+
+test("a model the view refused is not read again", async () => {
+  const details = vi.spyOn(console, "error").mockReturnValue();
+  const broken = new TextEncoder().encode("not a model").buffer;
+  for (const at of [0, 10, 20]) {
+    const { refused } = await viewer.show([item("bad", broken, { at: [at, 0, 0] }), item("good", plate)]);
+    expect(refused).toEqual({ bad: BROKEN });
+  }
+  expect(details).toHaveBeenCalledTimes(1);
+});

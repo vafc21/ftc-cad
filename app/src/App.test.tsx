@@ -16,6 +16,8 @@ let settings: Settings;
 const runDesign = vi.fn();
 const save = vi.fn();
 const exportStep = vi.fn();
+/** The Rust command that runs a subsystem's kept version for a robot. */
+const placedModel = vi.fn();
 /** Stand-ins for the Rust commands check_for_updates and open_release_page. */
 const checkUpdates = vi.fn<() => Promise<UpdateCheck>>();
 const openReleasePage = vi.fn();
@@ -44,6 +46,7 @@ beforeEach(async () => {
   const glb = await plateGlb();
   save.mockReset().mockResolvedValue(null);
   exportStep.mockReset().mockResolvedValue(null);
+  placedModel.mockReset().mockImplementation(() => answer(JSON.stringify(REPORT), glb));
   checkUpdates.mockReset().mockResolvedValue({ kind: "newest", version: "0.1.0" });
   openReleasePage.mockReset().mockResolvedValue(null);
   runDesign.mockReset().mockImplementation(({ source }) => {
@@ -56,6 +59,7 @@ beforeEach(async () => {
     if (command === "run_design") return runDesign(args);
     if (command === "plugin:dialog|save") return save(args);
     if (command === "export_step") return exportStep(args);
+    if (command === "placed_model") return placedModel(args);
     if (command === "plugin:window|set_title") return void titles.push(args.value);
     if (command === "check_for_updates") return checkUpdates();
     if (command === "open_release_page") return openReleasePage(args);
@@ -844,4 +848,78 @@ test.for([
   expect(view().height).toBeGreaterThan(height * 0.4);
   expect([root.scrollWidth, root.scrollHeight]).toEqual([width, height]);
   expect(isInside(page.getByText("0 holes").element())).toBe(true);
+});
+
+// ---- robot projects ----
+
+const ROBOT = "44444444-4444-4444-8444-444444444444";
+/** A robot version as the server writes it, with the claw at X `x`. */
+const robotVersion = (x: number) =>
+  `{"robot": 1, "items": [{"id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "kind": "subsystem", "project": "${CLAW}", ` +
+  `"version": 1, "name": "Claw", "at": [${x}, 0, 0], "turn": [0, 0, 0]}]}`;
+const robotProject = () => server.projects.find(({ id }) => id === ROBOT)!;
+const robotMain = page.getByRole("main");
+const claw = robotMain.getByRole("button", { name: /^Claw v1/ });
+const atX = page.getByRole("textbox", { name: "X", exact: true });
+
+/** The robot project open, with the claw shown and picked. */
+async function robotOpened() {
+  server.projects.push({ id: ROBOT, name: "Robot", kind: "robot", versions: [robotVersion(0)] });
+  settings = { ...settings, lastProject: ROBOT };
+  await render(<App />);
+  await expect.element(page.getByText(/^Size: .* mm$/)).toBeVisible();
+  await claw.click();
+}
+
+async function openProject(name: RegExp) {
+  await projectButton.click();
+  await menu.getByRole("button", { name }).click();
+}
+
+test("a robot project shows its items, keeps a moved one, and keeps its change while another project is open", async () => {
+  await robotOpened();
+  await expect.element(page.getByText("1 item", { exact: true })).toBeVisible();
+  expect(runDesign).not.toHaveBeenCalledWith(expect.objectContaining({ projectId: ROBOT }));
+  expect(placedModel).toHaveBeenCalledExactlyOnceWith({ projectId: CLAW, version: 1, source: "claw 1" });
+  await atX.fill("25");
+  await userEvent.keyboard("{Enter}");
+  await openProject(/Claw/);
+  await expect.element(size("claw 1")).toBeVisible();
+  await openProject(/Robot/);
+  await expect.element(atX).toHaveValue("25"); // the same editor, with its change
+  await robotMain.getByRole("button", { name: "Keep", exact: true }).click();
+  await vi.waitFor(() => expect(robotProject().versions).toEqual([robotVersion(0), robotVersion(25)]));
+  await expect.element(robotMain.getByRole("button", { name: "Keep", exact: true })).not.toBeInTheDocument();
+  await expect.element(projectButton).toHaveTextContent("Robot version 2");
+  expect(placedModel).toHaveBeenCalledTimes(1);
+});
+
+test("a newer robot version doesn't replace a change that isn't kept; Undo opens it", async () => {
+  await robotOpened();
+  await atX.fill("25");
+  await userEvent.keyboard("{Enter}");
+  await openProject(/Claw/);
+  robotProject().versions.push(robotVersion(50)); // kept on another laptop
+  await openProject(/Robot/);
+  await expect.element(projectButton).toHaveTextContent("Robot version 2");
+  await expect.element(atX).toHaveValue("25");
+  await robotMain.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect.element(atX).toHaveValue("50");
+  await expect.element(robotMain.getByRole("button", { name: "Keep", exact: true })).not.toBeInTheDocument();
+});
+
+test("after a robot Keep conflict, Get latest opens the newest version and the project no longer offers it", async () => {
+  await robotOpened();
+  await atX.fill("25");
+  await userEvent.keyboard("{Enter}");
+  robotProject().versions.push(robotVersion(50)); // kept on another laptop
+  await robotMain.getByRole("button", { name: "Keep", exact: true }).click();
+  await expect.element(robotMain.getByRole("alert")).toHaveTextContent(
+    "This project changed on another laptop. Your change was not saved over it.",
+  );
+  await expect.element(projectButton).toHaveTextContent("Robot version 1"); // version 2 is offered
+  await robotMain.getByRole("button", { name: "Get latest" }).click();
+  await expect.element(atX).toHaveValue("50");
+  await expect.element(projectButton).toHaveTextContent("Robot version 2");
+  expect(robotProject().versions).toHaveLength(2);
 });

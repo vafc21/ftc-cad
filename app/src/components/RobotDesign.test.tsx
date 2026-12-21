@@ -147,6 +147,7 @@ test("picking an item opens At with its numbers", async () => {
   await expect.element(field("Y")).toHaveValue("0");
   await expect.element(field("Turn Z")).toHaveValue("90");
   await expect.element(button("Intake v7 · 60 x 40 x 6 mm")).toHaveAttribute("aria-pressed", "true");
+  await expect.element(field("X")).toHaveFocus(); // At is one key away
 
   await field("X").fill("abc");
   await userEvent.keyboard("{Enter}");
@@ -184,13 +185,34 @@ test("a moved item shows its new numbers", async () => {
   await expect.element(field("Y")).toHaveValue("-3");
 });
 
-test("Escape in At gives the numbers back and closes it", async () => {
+test("Escape in At closes it without taking what was typed, and the focus goes back to the item", async () => {
   const editor = fakeEditor({ picked: intake.id });
   await render(editor);
-  await field("X").fill("abc");
-  await userEvent.keyboard("{Escape}");
-  expect(editor.pick).toHaveBeenLastCalledWith(null);
+  for (const typed of ["abc", "25"]) {
+    editor.pick(intake.id);
+    await field("X").fill(typed);
+    await userEvent.keyboard("{Escape}");
+    expect(editor.pick).toHaveBeenLastCalledWith(null);
+    await expect.element(at).not.toBeInTheDocument();
+    await expect.element(button("Intake v7 · 60 x 40 x 6 mm")).toHaveFocus();
+  }
   expect(editor.move).not.toHaveBeenCalled();
+});
+
+test("Close in At gives the focus back to the item", async () => {
+  const editor = fakeEditor();
+  await render(editor);
+  await button("Robot 12-20-26 · 570 x 446 x 376 mm").click();
+  await at.getByRole("button", { name: "Close" }).click();
+  await expect.element(at).not.toBeInTheDocument();
+  await expect.element(button("Robot 12-20-26 · 570 x 446 x 376 mm")).toHaveFocus();
+});
+
+test("the progress bar shows until the 3D view has placed every item", async () => {
+  await render(fakeEditor());
+  expect(document.querySelector(".progress")).not.toBeNull(); // the models are read after a frame
+  await expect.element(page.getByText("Size: 150 x 60 x 6 mm")).toBeVisible();
+  expect(document.querySelector(".progress")).toBeNull();
 });
 
 test("a builder sees every change control greyed with the reason", async () => {
@@ -212,7 +234,7 @@ test("a builder sees every change control greyed with the reason", async () => {
 
   // Greyed controls can be pressed, and do nothing.
   for (const name of ["Add a subsystem", "Keep", "Undo", "Remove from the robot", "Import"]) press(name);
-  expect(page.getByRole("dialog", { name: "Add a subsystem" }).query()).toBeNull();
+  expect(page.getByRole("menu", { name: "Add a subsystem" }).query()).toBeNull();
   field("X").element().focus();
   await userEvent.keyboard("5{Enter}");
   await expect.element(field("X")).toHaveValue("100");
@@ -235,12 +257,39 @@ test("Add a subsystem lists subsystem projects only", async () => {
   const editor = fakeEditor();
   await render(editor);
   await button("Add a subsystem").click();
-  const dialog = page.getByRole("dialog", { name: "Add a subsystem" });
-  await expect.element(dialog).toBeVisible();
-  expect(dialog.getByRole("button").all().map((choice) => choice.element().textContent)).toEqual(["Intake", "Claw"]);
-  await dialog.getByRole("button", { name: "Claw" }).click();
+  const menu = page.getByRole("menu", { name: "Add a subsystem" });
+  await expect.element(menu).toBeVisible();
+  expect(menu.getByRole("menuitem").all().map((choice) => choice.element().textContent)).toEqual(["Intake", "Claw"]);
+  await menu.getByRole("menuitem", { name: "Claw" }).click();
   expect(editor.addSubsystem).toHaveBeenCalledWith(projects[2]);
-  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(menu).not.toBeInTheDocument();
+  await expect.element(button("Add a subsystem")).toHaveFocus();
+});
+
+test("the Add a subsystem menu works by keyboard and keeps the focus until it closes", async () => {
+  const editor = fakeEditor();
+  await render(editor);
+  button("Add a subsystem").element().focus();
+  await userEvent.keyboard("{Enter}");
+  const menu = page.getByRole("menu", { name: "Add a subsystem" });
+  const choice = (name: string) => menu.getByRole("menuitem", { name });
+  await expect.element(choice("Intake")).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.element(choice("Claw")).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}");
+  await expect.element(choice("Intake")).toHaveFocus(); // round again
+  await userEvent.keyboard("{End}");
+  await expect.element(choice("Claw")).toHaveFocus();
+  await userEvent.keyboard("{ArrowUp}{Home}");
+  await expect.element(choice("Intake")).toHaveFocus();
+  await userEvent.keyboard("{Tab}"); // Tab doesn't leave the menu open behind the focus
+  await expect.element(menu).not.toBeInTheDocument();
+  await expect.element(button("Add a subsystem")).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(choice("Intake")).toHaveFocus();
+  await userEvent.keyboard("{ArrowDown}{Enter}");
+  expect(editor.addSubsystem).toHaveBeenCalledWith(projects[2]);
+  await expect.element(button("Add a subsystem")).toHaveFocus();
 });
 
 test("Add a subsystem without subsystem projects says so", async () => {
@@ -248,7 +297,11 @@ test("Add a subsystem without subsystem projects says so", async () => {
   await button("Add a subsystem").click();
   const dialog = page.getByRole("dialog", { name: "Add a subsystem" });
   await expect.element(dialog.getByText("There are no subsystem projects yet.")).toBeVisible();
+  await expect.element(dialog).toHaveFocus();
   expect(dialog.getByRole("button").query()).toBeNull();
+  await userEvent.keyboard("{Tab}");
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(button("Add a subsystem")).toHaveFocus();
 });
 
 test("a newer kept version is offered", async () => {
@@ -324,7 +377,13 @@ test("a notice is shown, and a conflict offers Get latest", async () => {
   await expect.element(page.getByRole("alert")).toHaveTextContent(conflict);
   await button("Get latest").click();
   expect(editor.getLatest).toHaveBeenCalled();
-  await vi.waitFor(() => expect(onGotLatest).toHaveBeenCalled());
+  await vi.waitFor(() => expect(onGotLatest).toHaveBeenCalledTimes(1));
+  // A fault of the app is told on the console, and the project still stops offering the newer version.
+  const details = vi.spyOn(console, "error").mockReturnValue();
+  editor.getLatest.mockRejectedValueOnce(new Error("broken"));
+  await button("Get latest").click();
+  await vi.waitFor(() => expect(onGotLatest).toHaveBeenCalledTimes(2));
+  expect(details).toHaveBeenCalledWith(new Error("broken"));
 
   const inches = "This file was in inches, so the app turned it into millimetres.";
   editor.set({ notice: { text: inches, isProblem: false } });
@@ -338,6 +397,13 @@ test("Keep is greyed while the kept version can't be read", async () => {
   const editor = fakeEditor({ doc: { robot: 1, items: [robot] }, canKeep: false, notice: { text: unreadable, isProblem: true } });
   await render(editor);
   await expect.element(button("Keep")).toHaveAttribute("aria-disabled", "true");
+  await expect.element(button("Keep")).toHaveAccessibleDescription(unreadable);
+  // Said once, in the toolbar, where it stays as long as Keep is greyed: it can't be closed.
+  await expect.element(page.getByRole("alert")).toHaveTextContent(unreadable);
+  expect(page.getByText(unreadable).all()).toHaveLength(1);
+  expect(page.getByRole("button", { name: "Close" }).query()).toBeNull();
+  editor.set({ notice: null }); // as Undo does
+  await expect.element(page.getByText(unreadable)).toBeVisible();
   await expect.element(button("Keep")).toHaveAccessibleDescription(unreadable);
 });
 
@@ -371,23 +437,24 @@ test.for(["light", "dark"] as const)("fits 911 x 480 in %s, and works by keyboar
   // Add a subsystem opens from the keyboard and Escape closes it.
   button("Add a subsystem").element().focus();
   await userEvent.keyboard("{Enter}");
-  const dialog = page.getByRole("dialog", { name: "Add a subsystem" });
-  await expect.element(dialog).toBeVisible();
-  await expect.element(dialog.getByRole("button", { name: "Intake" })).toHaveFocus();
+  const menu = page.getByRole("menu", { name: "Add a subsystem" });
+  await expect.element(menu).toBeVisible();
+  await expect.element(menu.getByRole("menuitem", { name: "Intake" })).toHaveFocus();
   await userEvent.keyboard("{Escape}");
-  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(menu).not.toBeInTheDocument();
   await expect.element(button("Add a subsystem")).toHaveFocus();
 
-  // Pick the last item with the keyboard, then Tab reaches At.
+  // Pick the last item with the keyboard: the focus goes to At, and Escape brings it back.
   const last = page.getByRole("button", { name: /^Intake v7/ }).last();
   last.element().focus();
   await userEvent.keyboard("{Enter}");
   await expect.element(at).toBeVisible();
   expect(isInside(at.element(), 911, 480)).toBe(true);
   expect(isInside(at.getByRole("button", { name: "Remove from the robot" }).element(), 911, 480)).toBe(true);
-  for (let i = 0; i < 80 && document.activeElement !== field("X").element(); i++) await userEvent.keyboard("{Tab}");
   await expect.element(field("X")).toHaveFocus();
-  await userEvent.keyboard("7{Enter}"); // Tab selects what the field holds
+  await userEvent.keyboard("7{Enter}"); // the number is selected, so it is replaced
   expect(editor.move).toHaveBeenCalledWith(many[29].id, [7, 0, 0], [0, 0, 90]);
+  await userEvent.keyboard("{Tab}{Tab}{Escape}");
+  await expect.element(last).toHaveFocus();
   expect([root.scrollWidth, root.scrollHeight]).toEqual([911, 480]);
 });

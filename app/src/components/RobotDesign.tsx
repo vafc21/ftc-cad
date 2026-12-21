@@ -8,7 +8,7 @@ import type { Shown, ViewItem } from "../view/Viewer";
 import { AddSubsystem } from "./AddSubsystem";
 import { FailedIcon } from "./FailedIcon";
 import { Icon } from "./Icons";
-import { AtPanel, CloseButton, RobotItems, WHY_ID, greyed, percent } from "./RobotItems";
+import { AT_FIRST_FIELD, AtPanel, CloseButton, RobotItems, WHY_ID, greyed, itemButtonId, percent } from "./RobotItems";
 
 interface Props {
   /** Of the robot project. Another one needs another React `key` too. */
@@ -29,6 +29,9 @@ interface Props {
 
 const KEEPING_ID = "robot-keeping";
 const UNREADABLE_ID = "robot-unreadable";
+
+/** The editor tells its own failures; anything else is a fault of the app. */
+const report = (error: unknown) => console.error(error);
 
 /** Every item of a robot project at its place in one 3D view, the list of items, and their place in numbers. */
 export const RobotDesign = memo(function RobotDesign({
@@ -66,14 +69,35 @@ export const RobotDesign = memo(function RobotDesign({
         ? "Keeping"
         : null;
   const cannotKeep = !mayChange || isKeeping || !canKeep;
-  const whyNotKeep = !mayChange ? WHY_ID : isKeeping ? KEEPING_ID : !canKeep ? UNREADABLE_ID : null;
-  const isWorking = isKeeping || Object.values(views).some(({ step }) => step !== "shown" && step !== "failed");
+  const whyNotKeep = !mayChange ? WHY_ID : !canKeep ? UNREADABLE_ID : isKeeping ? KEEPING_ID : null;
+  // A big model is read by the 3D view after its item is ready, which takes seconds.
+  const isPlacing = items.some(({ key }) => !shown || !(key in shown.boxes || key in shown.refused));
+  const isWorking = isKeeping || isPlacing || Object.values(views).some(({ step }) => step !== "shown" && step !== "failed");
+  /** Said in the toolbar, as it greys out Keep, for as long as it does: the notice can be closed. */
+  const tellsUnreadable = !canKeep && mayChange;
   const pickedItem = doc.items.find(({ id }) => id === picked);
-  const shownNotice = notice !== closed ? notice : null;
+  const shownNotice = notice !== closed && !(tellsUnreadable && notice?.text === UNREADABLE) ? notice : null;
 
   async function getLatest() {
-    await editor.getLatest();
+    await editor.getLatest().catch(report);
     onGotLatest?.();
+  }
+
+  /** At gets the focus when an item is picked, so its numbers are one key away. */
+  function pick(id: string | null) {
+    editor.pick(id);
+    if (id === null) return;
+    requestAnimationFrame(() => {
+      const first = document.getElementById(AT_FIRST_FIELD) as HTMLInputElement | null;
+      first?.focus();
+      first?.select(); // as Tab would: a number typed now replaces it
+    });
+  }
+
+  /** The focus goes back to the item in the list. */
+  function closeAt(id: string) {
+    document.getElementById(itemButtonId(id))?.focus();
+    editor.pick(null);
   }
 
   return (
@@ -90,10 +114,15 @@ export const RobotDesign = memo(function RobotDesign({
           <button type="button" {...greyed(!mayChange, WHY_ID)}>
             <Icon name="import" />Import
           </button>
-          <AddSubsystem projects={projects} why={why} onAdd={(project) => void editor.addSubsystem(project)} />
+          <AddSubsystem projects={projects} why={why} onAdd={(project) => void editor.addSubsystem(project).catch(report)} />
           {why !== null && (
             <p className="why" id={WHY_ID}>
               {why}
+            </p>
+          )}
+          {tellsUnreadable && (
+            <p className="why problem" id={UNREADABLE_ID} role="alert">
+              {UNREADABLE}
             </p>
           )}
           {(isChanged || !mayChange || isKeeping) && (
@@ -103,15 +132,10 @@ export const RobotDesign = memo(function RobotDesign({
                 <Icon name="undo" />Undo
               </button>
               <button type="button" className="primary" {...greyed(cannotKeep, whyNotKeep)}
-                onClick={() => !cannotKeep && void editor.keep()}>
+                onClick={() => !cannotKeep && void editor.keep().catch(report)}>
                 <Icon name="check" />Keep
               </button>
             </span>
-          )}
-          {!canKeep && (
-            <p hidden id={UNREADABLE_ID}>
-              {UNREADABLE}
-            </p>
           )}
         </div>
 
@@ -126,7 +150,7 @@ export const RobotDesign = memo(function RobotDesign({
               projects={projects}
               picked={picked}
               why={why}
-              onPick={(id) => editor.pick(id)}
+              onPick={pick}
               onRetry={(id) => editor.retry(id)}
               onUseNewer={(id, latest) => editor.useNewer(id, latest)}
             />
@@ -139,7 +163,7 @@ export const RobotDesign = memo(function RobotDesign({
               why={why}
               onMove={(at, turn) => editor.move(pickedItem.id, at, turn)}
               onRemove={() => editor.remove(pickedItem.id)}
-              onClose={() => editor.pick(null)}
+              onClose={() => closeAt(pickedItem.id)}
             />
           )}
         </div>

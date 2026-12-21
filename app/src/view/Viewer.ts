@@ -77,6 +77,12 @@ export class Viewer {
   #models = new Map<ArrayBuffer, Model>();
   /** The items of `show`, by key. */
   #placed = new Map<string, Placed>();
+  /** Why a file can't be shown with a design's or a file's limits, so it is neither read nor told about again. */
+  #refused = { design: new WeakMap<ArrayBuffer, EngineError>(), file: new WeakMap<ArrayBuffer, EngineError>() };
+  /** Counts `load`, `show` and `dispose`: a `show` that waited for a frame gives way to any that came after it. */
+  #changes = 0;
+  /** The newest `show`, which a `show` that gave way to it answers with. */
+  #lastShow: Promise<Shown> | null = null;
   #grid: THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial> | null = null;
   #frame = 0;
   #listeners = new AbortController();
@@ -126,6 +132,8 @@ export class Viewer {
    * this rejects with an `EngineError`.
    */
   async load(glb: ArrayBuffer): Promise<THREE.Box3> {
+    this.#changes++;
+    this.#lastShow = null;
     const model = readModel(glb);
     this.#removeItems();
     this.#removeModel();
@@ -140,44 +148,62 @@ export class Viewer {
    * so moving an item only moves it. The view is fitted as by `load`: the first time, and when the whole
    * box becomes quite another size. An item whose model is broken or too big is left out and named in
    * `refused`; an imported file may be larger than a design.
+   *
+   * Reading a big model takes seconds in which the page can't draw, so a frame is drawn first: the screen
+   * can say that something is on its way. If another `show` or `load` comes meanwhile, this one changes
+   * nothing and answers as the newest `show` does.
    */
-  async show(items: ViewItem[]): Promise<Shown> {
+  show(items: ViewItem[]): Promise<Shown> {
+    const change = ++this.#changes;
+    const shown = this.#show(items, change);
+    this.#lastShow = shown;
+    return shown;
+  }
+
+  async #show(items: ViewItem[], change: number): Promise<Shown> {
+    const refusals = ({ isFile }: ViewItem) => this.#refused[isFile ? "file" : "design"];
+    const isNew = (item: ViewItem) => !this.#models.has(item.glb) && !refusals(item).has(item.glb);
+    if (items.some(isNew)) {
+      await new Promise((drawn) => requestAnimationFrame(() => setTimeout(drawn)));
+      if (change !== this.#changes) return this.#lastShow ?? { box: this.#box?.clone() ?? null, boxes: {}, refused: {} };
+    }
     const refused: Record<string, EngineError> = {};
     const models = new Map<ArrayBuffer, Model>();
-    const failed = new Map<ArrayBuffer, EngineError>();
-    for (const { glb, isFile } of items) {
-      if (models.has(glb) || failed.has(glb)) continue;
+    for (const item of items) {
+      const { glb, isFile } = item;
+      if (models.has(glb) || refusals(item).has(glb)) continue;
       try {
         models.set(glb, this.#models.get(glb) ?? readModel(glb, isFile ? FILE_LIMITS : DESIGN_LIMITS));
       } catch (error) {
-        failed.set(glb, error as EngineError);
+        refusals(item).set(glb, error as EngineError);
       }
     }
     this.#removeModel();
     const placed = new Map<string, Placed>();
     const boxes: Record<string, THREE.Box3> = {};
-    for (const { key, glb, at, turn } of items) {
+    for (const item of items) {
+      const { key, glb, at, turn } = item;
       const model = models.get(glb);
-      if (!model) refused[key] = failed.get(glb)!;
+      if (!model) refused[key] = refusals(item).get(glb)!;
       if (!model || placed.has(key)) continue;
-      let item = this.#placed.get(key);
-      if (item?.glb !== glb) {
+      let shown = this.#placed.get(key);
+      if (shown?.glb !== glb) {
         const object = model.object.clone(); // shares the geometry
         object.matrixAutoUpdate = false;
         this.#content.add(object);
-        item = { glb, object, place: "", box: new THREE.Box3() };
+        shown = { glb, object, place: "", box: new THREE.Box3() };
       }
       const place = JSON.stringify([at, turn]);
-      if (item.place !== place) {
-        item.object.matrix.copy(placement(at, turn));
-        item.object.matrixWorldNeedsUpdate = true;
-        item.box = placedBox(model, item.object.matrix, turn);
-        item.place = place;
+      if (shown.place !== place) {
+        shown.object.matrix.copy(placement(at, turn));
+        shown.object.matrixWorldNeedsUpdate = true;
+        shown.box = placedBox(model, shown.object.matrix, turn);
+        shown.place = place;
       }
-      placed.set(key, item);
-      boxes[key] = item.box.clone();
+      placed.set(key, shown);
+      boxes[key] = shown.box.clone();
     }
-    for (const [key, item] of this.#placed) if (placed.get(key) !== item) this.#content.remove(item.object);
+    for (const [key, shown] of this.#placed) if (placed.get(key) !== shown) this.#content.remove(shown.object);
     for (const [glb, model] of this.#models) if (!models.has(glb)) model.dispose();
     this.#models = models;
     this.#placed = placed;
@@ -237,6 +263,8 @@ export class Viewer {
 
   /** Frees everything. The canvas can't be used again. */
   dispose(): void {
+    this.#changes++;
+    this.#lastShow = null;
     cancelAnimationFrame(this.#frame);
     this.#listeners.abort();
     this.#size.disconnect();

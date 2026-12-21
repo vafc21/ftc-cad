@@ -10,6 +10,12 @@ import { Icon } from "./Icons";
 /** The reason that greys out every control that changes the robot, said once in the robot's toolbar. */
 export const WHY_ID = "robot-why";
 
+/** The id of an item's button in the list, where the focus goes back to when At closes. */
+export const itemButtonId = (id: string) => `item-${id}`;
+
+/** At's first field, where the focus goes when an item is picked. */
+export const AT_FIRST_FIELD = "at-0";
+
 /** Greyed out, but focusable, with the reason. */
 export const greyed = (isGreyed: boolean, reason: string | null) =>
   isGreyed ? { "aria-disabled": true as const, "aria-describedby": reason ?? undefined } : {};
@@ -75,6 +81,7 @@ export function RobotItems({ name, items, views, refused, projects, picked, why,
             <li key={item.id}>
               <button
                 type="button"
+                id={itemButtonId(item.id)}
                 className="item"
                 aria-pressed={item.id === picked}
                 title={size ? `${label} · ${sides(size)} mm` : label}
@@ -164,6 +171,8 @@ export function AtPanel({ item, projects, why, onMove, onRemove, onClose }: AtPr
   const [problems, setProblems] = useState<(string | null)[]>(() => values.map(() => null));
   /** The values the fields were last given, so that only a field whose value changed is given it again. */
   const given = useRef(values);
+  /** Escape closes without taking what was typed, also as the field loses the focus. */
+  const isClosing = useRef(false);
   const key = values.join(" ");
   useEffect(() => {
     const before = given.current;
@@ -195,6 +204,7 @@ export function AtPanel({ item, projects, why, onMove, onRemove, onClose }: AtPr
       onKeyDown={(event) => {
         if (event.key !== "Escape") return;
         event.preventDefault();
+        isClosing.current = true;
         onClose();
       }}
     >
@@ -224,7 +234,7 @@ export function AtPanel({ item, projects, why, onMove, onRemove, onClose }: AtPr
                   aria-describedby={problems[i] !== null ? `${id}-problem` : why !== null ? WHY_ID : undefined}
                   onChange={(event) => setTexts((now) => now.map((text, j) => (j === i ? event.target.value : text)))}
                   onKeyDown={(event) => event.key === "Enter" && take(i)}
-                  onBlur={() => texts[i] !== digits(values[i]) && take(i)}
+                  onBlur={() => !isClosing.current && texts[i] !== digits(values[i]) && take(i)}
                 />
                 <span className="unit">{unit}</span>
               </span>
