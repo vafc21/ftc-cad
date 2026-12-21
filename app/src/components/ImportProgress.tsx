@@ -18,29 +18,34 @@ export async function chooseStepFile(): Promise<string | null> {
 }
 
 interface Props {
-  importing: NonNullable<RobotState["importing"]>;
+  /** `null` while nothing is imported: the status is there already, so its first stage is said too. */
+  importing: RobotState["importing"];
   onCancel: () => void;
 }
 
 /**
- * Over the 3D view while a STEP file is copied and opened: the stage, the time so far, and that it takes
- * minutes. Only the stage is a status, so a screen reader says each new stage but not each second.
+ * Under the 3D view while a STEP file is copied and opened, where the item list and At can't be: the stage,
+ * the time so far, and that it takes minutes. Only the stage is a status, so a screen reader says each new
+ * stage but not each second.
  */
-export function ImportProgress({ importing: { stage, since }, onCancel }: Props) {
-  const now = useNow(true);
+export function ImportProgress({ importing, onCancel }: Props) {
+  const now = useNow(importing !== null);
   return (
-    <div className="starting importing">
+    <div className={importing ? "message importing" : "importing"}>
       <p>
         <span role="status" id={IMPORT_STAGE_ID}>
-          {STAGE_WORDS[stage]}
+          {importing && STAGE_WORDS[importing.stage]}
         </span>
-        {" · "}
-        {clock(now - since)}
+        {importing && ` · ${clock(now - importing.since)}`}
       </p>
-      <p className="quiet">The first open of a big file takes a few minutes.</p>
-      <button type="button" onClick={onCancel}>
-        Cancel
-      </button>
+      {importing && (
+        <>
+          <p className="quiet">The first open of a big file takes a few minutes.</p>
+          <button type="button" onClick={onCancel}>
+            Cancel
+          </button>
+        </>
+      )}
     </div>
   );
 }

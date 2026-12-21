@@ -163,7 +163,6 @@ export const RobotDesign = memo(function RobotDesign({
 
         <div className="robot-view">
           <ModelView items={items} onPlaced={setShown} hasHelp={hasViewHelp} onTurned={onViewTurned} />
-          {importing && <ImportProgress importing={importing} onCancel={() => editor.cancelImport()} />}
           {doc.items.length > 0 && (
             <RobotItems
               name={name}
@@ -191,6 +190,7 @@ export const RobotDesign = memo(function RobotDesign({
           )}
         </div>
 
+        <ImportProgress importing={importing} onCancel={() => editor.cancelImport()} />
         {shownNotice && (
           <div className="message" role={shownNotice.isProblem ? "alert" : "status"}>
             {shownNotice.isProblem ? <FailedIcon /> : <Icon name="check" />}

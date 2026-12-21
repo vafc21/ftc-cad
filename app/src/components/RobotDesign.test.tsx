@@ -240,6 +240,9 @@ test("Import opens the file dialog and imports the chosen file", async () => {
   const editor = fakeEditor({ doc: EMPTY, kept: EMPTY, views: {} });
   editor.importFile.mockImplementation(async () => editor.set({ importing: importing("copying", 3) }));
   await render(editor);
+  // The status is there, empty, before the import: its first stage is said too.
+  const status = page.getByRole("status").element();
+  expect(status.textContent).toBe("");
   await button("Import").click();
   await vi.waitFor(() => expect(editor.importFile).toHaveBeenCalledExactlyOnceWith(STEP_PATH));
   expect(openDialog).toHaveBeenCalledExactlyOnceWith({
@@ -254,6 +257,8 @@ test("Import opens the file dialog and imports the chosen file", async () => {
   // Over the 3D view: the stage, the time and the note, with the progress bar.
   await expect.element(page.getByText("Copying the file · 0:03")).toBeVisible();
   await expect.element(importBlock()).toBeVisible();
+  expect(page.getByRole("status").all().map((found) => found.element())).toEqual([status]); // one live region
+  expect(status.textContent).toBe("Copying the file");
   expect(document.querySelector(".progress")).not.toBeNull();
   editor.set({ importing: importing("read", 75) });
   await expect.element(page.getByText("Reading the STEP file · 1:15")).toBeVisible();
@@ -332,25 +337,45 @@ test.for([
   await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
 });
 
-test.for(["light", "dark"] as const)("import progress fits 911 x 480 in %s, and Cancel is reached by keyboard", async (theme) => {
+test.for(["light", "dark"] as const)("import progress fits 911 x 480 in %s, covers neither the items nor At, and Cancel is reached by keyboard", async (theme) => {
   await commands.setTheme(theme);
   await page.viewport(911, 480);
-  const editor = fakeEditor({ importing: importing("save", 61) });
+  const long: SubsystemItem[] = Array.from({ length: 6 }, (_, i) => ({
+    ...intake,
+    id: `dddddddd-dddd-4ddd-8ddd-${String(i).padStart(12, "0")}`,
+    project: `eeeeeeee-eeee-4eee-8eee-${String(i).padStart(12, "0")}`,
+    name: `Intake with a very long name for the left side, number ${i}`,
+    at: [i * 70, 0, 0],
+  }));
+  const views = Object.fromEntries(long.map(({ id }) => [id, shown[intake.id]]));
+  const editor = fakeEditor({ doc: { robot: 1, items: [robot, ...long] }, views: { ...shown, ...views }, picked: long[5].id, importing: importing("save", 61) });
   await render(editor);
   await expect.element(page.getByText("Saving a fast copy · 1:01")).toBeVisible();
+  await expect.element(at).toBeVisible();
   const cancel = page.getByRole("button", { name: "Cancel" });
-  for (const element of [importBlock().element(), cancel.element(), button("Import").element()]) {
+  const card = document.querySelector(".importing")!;
+  for (const element of [card, cancel.element(), button("Import").element()]) {
     expect(isInside(element, 911, 480)).toBe(true);
   }
+  const list = document.querySelector(".parts.items")!;
+  expect(list.getBoundingClientRect().width).toBeGreaterThan(200); // the long names make it wide
+  for (const other of [list, at.element()]) expect(meets(card, other), other.className).toBe(false);
   const root = document.documentElement;
   expect([root.scrollWidth, root.scrollHeight]).toEqual([911, 480]);
   button("Import").element().focus();
-  // After Add a subsystem and the 3D view's own controls, before the items.
-  for (let tabs = 0; tabs < 5 && document.activeElement !== cancel.element(); tabs++) await userEvent.keyboard("{Tab}");
+  // After Add a subsystem, the 3D view's own controls, the items and At.
+  for (let tabs = 0; tabs < 40 && document.activeElement !== cancel.element(); tabs++) await userEvent.keyboard("{Tab}");
   await expect.element(cancel).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   expect(editor.cancelImport).toHaveBeenCalledOnce();
 });
+
+/** Whether two boxes on screen share any of their area. */
+const meets = (one: Element, other: Element) => {
+  const a = one.getBoundingClientRect();
+  const b = other.getBoundingClientRect();
+  return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+};
 
 test("a builder sees every change control greyed with the reason", async () => {
   const editor = fakeEditor({ picked: intake.id });

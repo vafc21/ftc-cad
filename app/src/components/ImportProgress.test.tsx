@@ -48,3 +48,21 @@ test("the stage is a polite status, not read out every second", async () => {
   await expect.element(statuses[0]).toHaveTextContent(/^Saving a fast copy$/);
   expect(document.querySelectorAll("[aria-live], [role=alert], [role=log], [role=timer]")).toHaveLength(0);
 });
+
+test("the status is there before an import, so its first stage is said too", async () => {
+  fakeClock();
+  const screen = await render(<ImportProgress importing={null} onCancel={() => {}} />);
+  const status = page.getByRole("status").element();
+  expect(status.textContent).toBe("");
+  expect(page.getByRole("button", { name: "Cancel" }).query()).toBeNull();
+  expect(page.getByText("The first open of a big file takes a few minutes.").query()).toBeNull();
+  expect((screen.container.firstElementChild as HTMLElement).getBoundingClientRect().height).toBe(0); // takes no room
+  await screen.rerender(<ImportProgress importing={{ ...saving, stage: "copying", since: NOW }} onCancel={() => {}} />);
+  await expect.element(page.getByText("Copying the file · 0:00")).toBeVisible();
+  expect(page.getByRole("status").element()).toBe(status); // the same live region, filled
+  expect(status.textContent).toBe("Copying the file");
+  await screen.rerender(<ImportProgress importing={null} onCancel={() => {}} />);
+  await expect.element(page.getByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+  expect(page.getByRole("status").element()).toBe(status);
+  expect(status.textContent).toBe("");
+});

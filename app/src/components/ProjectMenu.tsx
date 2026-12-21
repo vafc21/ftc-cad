@@ -46,8 +46,8 @@ export function ProjectMenu(props: Props) {
       : "The list of projects is on the server, which can't be reached.";
   const reason = why ? "new-project-why" : !canUse ? "projects-offline" : null;
   const cannotCreate = blocked || isCreating || !name.trim();
-  const robotReason = whyNotNewRobot ? "new-robot-why" : !canUse ? "projects-offline" : null;
-  const cannotMakeRobot = robotReason !== null || isMakingRobot;
+  const robotReason = whyNotNewRobot ? "new-robot-why" : !canUse ? "projects-offline" : isMakingRobot ? "new-robot-making" : null;
+  const cannotMakeRobot = robotReason !== null;
 
   async function open(id: string) {
     const problem = await onOpen(id);
@@ -164,6 +164,12 @@ export function ProjectMenu(props: Props) {
         {whyNotNewRobot && (
           <p className="quiet" id="new-robot-why">
             {whyNotNewRobot}
+          </p>
+        )}
+        {/* The file dialog is open, then the robot is made. */}
+        {isMakingRobot && (
+          <p className="quiet" id="new-robot-making">
+            Import a STEP file
           </p>
         )}
         {problem && (

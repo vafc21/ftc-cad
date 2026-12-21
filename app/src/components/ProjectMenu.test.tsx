@@ -212,8 +212,14 @@ test("New robot from a STEP file waits for the robot it is making", async () => 
   await button.click();
   await newRobotButton.click();
   await expect.element(newRobotButton).toHaveAttribute("aria-disabled", "true");
+  // Greyed with a reason that is on screen: what is open now, in the words of the file dialog's title.
+  await expect.element(newRobotButton).toHaveAccessibleDescription("Import a STEP file");
+  await expect.element(menu.getByText("Import a STEP file", { exact: true })).toBeVisible();
   await newRobotButton.click({ force: true });
   expect(newRobot).toHaveBeenCalledOnce();
   made.resolve(null);
   await expect.element(menu).not.toBeInTheDocument();
+  await button.click();
+  await expect.element(newRobotButton).not.toHaveAttribute("aria-disabled");
+  expect(menu.getByText("Import a STEP file", { exact: true }).query()).toBeNull();
 });

@@ -13,6 +13,7 @@ import { TeamScreen } from "./components/TeamScreen";
 import { UpdateLine } from "./components/UpdateLine";
 import { WelcomeDialog } from "./components/WelcomeDialog";
 import plate from "./lib/plate.py?raw";
+import { EMPTY_ROBOT, writeRobot } from "./lib/robot";
 import * as robotFiles from "./lib/robotFiles";
 import { laptopNameFor } from "./lib/team";
 import { Updates, openReleasePage } from "./lib/updates";
@@ -254,8 +255,12 @@ async function newRobot(workspace: Workspace, robots: Map<string, RobotEditor>):
   if (!path) return null;
   const made = await workspace.createRobot(fileStem(path));
   if ("problem" in made) return made.problem;
+  // A new robot's version 1 is the empty list. Opened here, not only when the robot is on screen: another
+  // project opened meanwhile would leave the editor without a kept version, and Keep would do nothing.
+  const robot = robotOf(robots, made.id, workspace);
+  robot.open({ n: 1, source: writeRobot(EMPTY_ROBOT) });
   // The editor tells its own failures and progress on the robot's screen.
-  robotOf(robots, made.id, workspace).importFile(path).catch((error: unknown) => console.error(error));
+  robot.importFile(path).catch((error: unknown) => console.error(error));
   return null;
 }
 

@@ -23,6 +23,7 @@ const openDialog = vi.fn();
 const importRobotFile = vi.fn();
 const convertRobotFile = vi.fn();
 const robotFileModel = vi.fn();
+const serverHasFile = vi.fn();
 /** Stand-ins for the Rust commands check_for_updates and open_release_page. */
 const checkUpdates = vi.fn<() => Promise<UpdateCheck>>();
 const openReleasePage = vi.fn();
@@ -56,6 +57,7 @@ beforeEach(async () => {
   importRobotFile.mockReset();
   convertRobotFile.mockReset();
   robotFileModel.mockReset();
+  serverHasFile.mockReset();
   checkUpdates.mockReset().mockResolvedValue({ kind: "newest", version: "0.1.0" });
   openReleasePage.mockReset().mockResolvedValue(null);
   runDesign.mockReset().mockImplementation(({ source }) => {
@@ -74,6 +76,7 @@ beforeEach(async () => {
     if (command === "convert_robot_file") return convertRobotFile(args);
     if (command === "robot_file_state") return "ready"; // the import has just converted it
     if (command === "robot_file_model") return robotFileModel(args);
+    if (command === "server_has_file") return serverHasFile(args);
     if (command === "plugin:window|set_title") return void titles.push(args.value);
     if (command === "check_for_updates") return checkUpdates();
     if (command === "open_release_page") return openReleasePage(args);
@@ -976,4 +979,32 @@ test("New robot from a STEP file does nothing when the dialog is closed without 
   expect(server.projects).toHaveLength(before);
   expect(importRobotFile).not.toHaveBeenCalled();
   await expect.element(projectButton).toHaveTextContent("Claw version 1");
+});
+
+test("a robot made while another project was opened still keeps its import", async () => {
+  const report = { units: "mm", total_size: [60, 40, 6], solids: 1, parts: [], parts_cut: 0 };
+  openDialog.mockResolvedValue("C:\\robots\\Robot 12-20-26.step");
+  importRobotFile.mockResolvedValue({ sha256: "ab".repeat(32), name: "Robot 12-20-26", bytes: 1000, wasNew: true });
+  convertRobotFile.mockResolvedValue(report);
+  robotFileModel.mockImplementation(async () => answer(JSON.stringify(report), await plateGlb()));
+  serverHasFile.mockResolvedValue(true);
+  await opened();
+  // The server makes the robot, but its answer comes only after Arm was opened.
+  const answered = Promise.withResolvers<void>();
+  server.answerLater = () => (server.lastRequest?.url.endsWith("/projects") && server.lastRequest.method === "POST" ? answered.promise : Promise.resolve());
+  await projectButton.click();
+  await menu.getByRole("button", { name: "New robot from a STEP file" }).click();
+  await vi.waitFor(() => expect(server.projects.some(({ name }) => name === "Robot 12-20-26")).toBe(true));
+  await menu.getByRole("button", { name: "Arm" }).click();
+  await expect.element(size("arm 1")).toBeVisible();
+  answered.resolve();
+  await vi.waitFor(() => expect(robotFileModel).toHaveBeenCalled()); // imported while Arm is on screen
+  await expect.element(projectButton).toHaveTextContent("Arm version 1");
+
+  await openProject(/Robot 12-20-26/);
+  await expect.element(page.getByRole("button", { name: "Robot 12-20-26 · 60 x 40 x 6 mm" })).toBeVisible();
+  await robotMain.getByRole("button", { name: "Keep", exact: true }).click();
+  const made = () => server.projects.find(({ name }) => name === "Robot 12-20-26")!;
+  await vi.waitFor(() => expect(made().versions).toHaveLength(2));
+  await expect.element(projectButton).toHaveTextContent("Robot 12-20-26 version 2");
 });
