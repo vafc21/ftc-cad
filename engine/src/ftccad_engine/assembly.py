@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import struct
+from array import array
+from collections.abc import Callable, Iterable, Iterator
 
 from build123d import Vector
 from OCP.BinXCAFDrivers import BinXCAFDrivers, BinXCAFDrivers_DocumentRetrievalDriver
@@ -16,18 +19,22 @@ from OCP.collections import (
     Sequence_TCollection_AsciiString,
     Sequence_TDF_Label,
 )
+from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.IFSelect import IFSelect_RetDone
+from OCP.Interface import Interface_Static
 from OCP.Message import Message_ProgressRange
 from OCP.PCDM import PCDM_ReaderStatus, PCDM_StoreStatus
 from OCP.RWGltf import RWGltf_CafWriter
 from OCP.RWMesh import RWMesh_CoordinateSystem
-from OCP.STEPCAFControl import STEPCAFControl_Reader
+from OCP.STEPCAFControl import STEPCAFControl_Controller, STEPCAFControl_Reader, STEPCAFControl_Writer
+from OCP.STEPControl import STEPControl_AsIs
 from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDF import TDF_Label, TDF_Tool
 from OCP.TDocStd import TDocStd_Document
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
+from OCP.TopLoc import TopLoc_Location
 from OCP.XCAFApp import XCAFApp_Application
 from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
@@ -50,8 +57,20 @@ ANGULAR_DEFLECTION = 0.5  # radians
 _FORMAT = "BinXCAF"
 _UNIT_NAMES = {"MILLIMETRE": "mm", "INCH": "in", "METRE": "m"}
 _SAVE_FAILED = "The file could not be saved."
+# For write_step, put back afterwards. No display triangles; and no curve of each edge on each of its faces
+# (PCURVE): the original robot file has none and readers make them again, and with them its STEP was 767 MB,
+# 4.2 times the original (without them 333 MB, 1.8 times, as OCCT writes a point once per use: see
+# merge_repeated_values).
+_STEP_SETTINGS = {"write.step.tessellated": "Off", "write.surfacecurve.mode": "Off", "write.step.unit": "MM"}
 # Names some CAD exports give every body (Onshape via HOOPS writes "0"); the instance then has the real name.
 _GENERIC_NAMES = {"", "COMPOUND", "SOLID", "SHELL"}
+# A point or direction as OCCT writes it: "#12 = CARTESIAN_POINT('',(0.,0.,1.));", maybe over several lines.
+_REPEATED_VALUE = re.compile(
+    rb"\s*#(\d+)\s*=\s*(CARTESIAN_POINT|DIRECTION)\s*\(\s*''\s*,\s*(\([^()']*\))\s*\)\s*;\s*"
+)
+_ENTITY_ID = re.compile(rb"\s*#(\d+)\s*=")
+_TEXT_OR_REFERENCE = re.compile(rb"'(?:[^']|'')*'|#(\d+)")  # a reference inside text is part of the text
+_SPACE = re.compile(rb"\s+")
 _OCCURRENCE = re.compile(r"\s+(<[0-9]+>|\([0-9]+\))$")  # "Roller Shim <3>", "Roller Shim (3)"; not "Standoff(8)"
 
 
@@ -103,10 +122,16 @@ def _units(reader: STEPCAFControl_Reader) -> str:
     return ", ".join(names)
 
 
-def read_step(path: str) -> tuple[TDocStd_Document, str]:
-    """The file as an XCAF document (geometry in mm) and the length units it declares ("mm", "in", ...)."""
+def new_document() -> TDocStd_Document:
+    """An empty XCAF document of the copy's format."""
     doc = TDocStd_Document(TCollection_ExtendedString(_FORMAT))
     _app().InitDocument(doc)
+    return doc
+
+
+def read_step(path: str) -> tuple[TDocStd_Document, str]:
+    """The file as an XCAF document (geometry in mm) and the length units it declares ("mm", "in", ...)."""
+    doc = new_document()
     reader = STEPCAFControl_Reader()
     reader.SetNameMode(True)
     reader.SetColorMode(True)
@@ -133,6 +158,110 @@ def open_copy(folder: str) -> TDocStd_Document:
     if driver.GetStatus() != PCDM_ReaderStatus.PCDM_RS_OK:
         raise RuntimeError(f"The assembly copy in {folder!r} did not open: {driver.GetStatus()}")
     return doc
+
+
+def placement(at, turn) -> TopLoc_Location:
+    """Turn about the fixed X axis by turn[0] degrees, then Y by turn[1], then Z by turn[2], then move by at (mm).
+
+    So a point p goes to at + Rz * Ry * Rx * p (protocol/fixtures/robot/turns.json).
+    """
+    trsf = gp_Trsf()
+    trsf.SetTranslation(gp_Vec(*at))
+    for axis, degrees in zip(((0, 0, 1), (0, 1, 0), (1, 0, 0)), reversed(turn)):
+        rotation = gp_Trsf()
+        rotation.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(*axis)), math.radians(degrees))
+        trsf.Multiply(rotation)  # trsf = trsf * rotation: the rotation applies first
+    return TopLoc_Location(trsf)
+
+
+def write_step(doc: TDocStd_Document, path: str) -> None:
+    """The document as a STEP file in mm with its names and colours, and no display triangles."""
+    STEPCAFControl_Controller.Init_s()  # defines the settings; "write.step.tessellated" only exists after it
+    writer = STEPCAFControl_Writer()
+    before = {name: Interface_Static.CVal_s(name) for name in _STEP_SETTINGS}
+    try:
+        for name, value in _STEP_SETTINGS.items():
+            if not Interface_Static.SetCVal_s(name, value):
+                raise RuntimeError(f"The STEP setting {name!r} could not be set to {value!r}.")
+        writer.SetNameMode(True)
+        writer.SetColorMode(True)
+        if not writer.Transfer(doc, STEPControl_AsIs) or writer.Write(path) != IFSelect_RetDone:
+            raise ImportProblem("export", _SAVE_FAILED)
+    finally:
+        for name, value in before.items():
+            Interface_Static.SetCVal_s(name, value)
+    merge_repeated_values(path)
+
+
+def merge_repeated_values(path: str) -> None:
+    """Keep one entity per point or direction value in the STEP file at path, and point every use at it.
+
+    OCCT writes a CARTESIAN_POINT or DIRECTION for every use; the real robot's STEP had 2.72 million points
+    of which 1.12 million differ. Only unnamed ones whose text is the same (spaces aside) are merged, so no
+    shape changes. Reads the file twice and never holds all of it: the first pass maps each repeated
+    entity's number to the first one with its value, the second writes the file again without them.
+    """
+    values: dict[bytes, int] = {}
+    kept = array("I")  # kept[n]: the entity that replaces entity n, 0 if n stays
+    with open(path, "rb") as file:
+        for entity in _data_entities(file, lambda _line: None):
+            match = _REPEATED_VALUE.fullmatch(entity)
+            if match:
+                number = int(match[1])
+                first = values.setdefault(match[2] + _SPACE.sub(b"", match[3]), number)
+                if first != number:
+                    if number >= len(kept):
+                        kept.frombytes(bytes(kept.itemsize * (number + 1 - len(kept))))
+                    kept[number] = first
+    del values
+    if not any(kept):
+        return
+
+    def kept_reference(match: re.Match) -> bytes:
+        number = match[1] and int(match[1])
+        return b"#%d" % kept[number] if number and number < len(kept) and kept[number] else match[0]
+
+    merged = path + ".merging"
+    try:
+        with open(path, "rb") as file, open(merged, "wb") as out:
+            for entity in _data_entities(file, out.write):
+                number = _ENTITY_ID.match(entity)
+                if int(number[1]) < len(kept) and kept[int(number[1])]:
+                    continue
+                out.write(entity[:number.end()] + _TEXT_OR_REFERENCE.sub(kept_reference, entity[number.end():]))
+        os.replace(merged, path)
+    except BaseException as error:
+        try:
+            os.remove(merged)
+        except OSError:
+            pass
+        if isinstance(error, OSError):
+            raise ImportProblem("export", _SAVE_FAILED) from None
+        raise
+
+
+def _data_entities(lines: Iterable[bytes], other: Callable[[bytes], None]) -> Iterator[bytes]:
+    """Each entity of the DATA section of a STEP file's lines, with its line breaks; every other line to other.
+
+    An entity starts on a new line and ends with the first line that ends in ";" outside text, as OCCT writes.
+    """
+    section, entity, quotes = "header", [], 0
+    for line in lines:
+        bare = line.strip()
+        if section != "data" or (not entity and bare in (b"", b"ENDSEC;")):
+            other(line)
+            if section == "header" and bare == b"DATA;":
+                section = "data"
+            elif section == "data" and bare == b"ENDSEC;":
+                section = "end"
+            continue
+        entity.append(line)
+        quotes += line.count(b"'")  # an escaped quote ('') counts twice, so the parity says inside or not
+        if quotes % 2 == 0 and bare.endswith(b";"):
+            yield b"".join(entity)
+            entity, quotes = [], 0
+    if section != "end" or entity:
+        raise RuntimeError("The STEP file ends inside its DATA section.")
 
 
 def write_glb(doc: TDocStd_Document, path: str) -> None:
