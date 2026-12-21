@@ -55,6 +55,10 @@ ANGULAR_DEFLECTION = 0.5  # radians
 _FORMAT = "BinXCAF"
 _UNIT_NAMES = {"MILLIMETRE": "mm", "INCH": "in", "METRE": "m"}
 _SAVE_FAILED = "The file could not be saved."
+# For write_step, put back afterwards. No display triangles; and no curve of each edge on each of its faces
+# (PCURVE): the original robot file has none and readers make them again, and with them its STEP was 767 MB,
+# 4.2 times the original (without them 333 MB, 1.8 times: OCCT writes a point once per use).
+_STEP_SETTINGS = {"write.step.tessellated": "Off", "write.surfacecurve.mode": "Off", "write.step.unit": "MM"}
 # Names some CAD exports give every body (Onshape via HOOPS writes "0"); the instance then has the real name.
 _GENERIC_NAMES = {"", "COMPOUND", "SOLID", "SHELL"}
 _OCCURRENCE = re.compile(r"\s+(<[0-9]+>|\([0-9]+\))$")  # "Roller Shim <3>", "Roller Shim (3)"; not "Standoff(8)"
@@ -162,21 +166,20 @@ def placement(at, turn) -> TopLoc_Location:
 
 def write_step(doc: TDocStd_Document, path: str) -> None:
     """The document as a STEP file in mm with its names and colours, and no display triangles."""
-    STEPCAFControl_Controller.Init_s()  # defines the settings below; "write.step.tessellated" only exists after it
+    STEPCAFControl_Controller.Init_s()  # defines the settings; "write.step.tessellated" only exists after it
     writer = STEPCAFControl_Writer()
-    tessellated = Interface_Static.IVal_s("write.step.tessellated")
-    unit = Interface_Static.CVal_s("write.step.unit")
-    # Triangles made the real robot's STEP 767 MB, 4 times the original.
-    Interface_Static.SetIVal_s("write.step.tessellated", 0)
-    Interface_Static.SetCVal_s("write.step.unit", "MM")
+    before = {name: Interface_Static.CVal_s(name) for name in _STEP_SETTINGS}
     try:
+        for name, value in _STEP_SETTINGS.items():
+            if not Interface_Static.SetCVal_s(name, value):
+                raise RuntimeError(f"The STEP setting {name!r} could not be set to {value!r}.")
         writer.SetNameMode(True)
         writer.SetColorMode(True)
         if not writer.Transfer(doc, STEPControl_AsIs) or writer.Write(path) != IFSelect_RetDone:
             raise ImportProblem("export", _SAVE_FAILED)
     finally:
-        Interface_Static.SetIVal_s("write.step.tessellated", tessellated)
-        Interface_Static.SetCVal_s("write.step.unit", unit)
+        for name, value in before.items():
+            Interface_Static.SetCVal_s(name, value)
 
 
 def write_glb(doc: TDocStd_Document, path: str) -> None:

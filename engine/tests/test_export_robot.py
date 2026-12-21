@@ -128,6 +128,12 @@ def test_whole_robot_has_no_display_triangles(whole):
     assert not re.search(r"TRIANGULATED|TESSELLATED", whole[0].read_text())
 
 
+def test_whole_robot_has_no_curves_on_faces_and_reads_back_valid(whole):
+    # They made the real robot's STEP 4.2 times the original (767 MB); its own file has none.
+    assert "PCURVE" not in whole[0].read_text()
+    assert import_step(str(whole[0])).is_valid
+
+
 def test_whole_robot_is_at_most_one_and_a_half_times_the_original(whole, three_part, plate):
     assert whole[0].stat().st_size <= 1.5 * (three_part[0].stat().st_size + plate.stat().st_size)
 
@@ -141,9 +147,16 @@ def test_a_moved_file_item_moves_its_whole_tree(tmp_path, three_part):
 
 def test_the_step_settings_are_put_back(tmp_path, plate):
     STEPCAFControl_Controller.Init_s()
-    before = Interface_Static.IVal_s("write.step.tessellated"), Interface_Static.CVal_s("write.step.unit")
-    export_robot("Test robot", [_intake(plate)], str(tmp_path / "robot.step"), lambda _stage: None)
-    assert (Interface_Static.IVal_s("write.step.tessellated"), Interface_Static.CVal_s("write.step.unit")) == before
+    settings = {"write.step.tessellated": "On", "write.surfacecurve.mode": "On", "write.step.unit": "INCH"}
+    defaults = {name: Interface_Static.CVal_s(name) for name in settings}
+    try:
+        for name, value in settings.items():
+            assert Interface_Static.SetCVal_s(name, value)
+        export_robot("Test robot", [_intake(plate)], str(tmp_path / "robot.step"), lambda _stage: None)
+        assert {name: Interface_Static.CVal_s(name) for name in settings} == settings
+    finally:
+        for name, value in defaults.items():
+            Interface_Static.SetCVal_s(name, value)
 
 
 def test_an_unwritable_path_is_an_export_error(tmp_path, plate):
