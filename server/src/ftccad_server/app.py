@@ -19,14 +19,16 @@ from typing import Annotated
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import people
 from .adapters import Adapter
 from .config import ConfigError, Settings, is_allowed_address
+from .files import DAMAGED, MAX_FILE_BYTES, FileRefused, FileStore
 from .hub import Hub
 from .jobs import BROKEN, Jobs, Refused
 from .launch import Launcher
@@ -85,6 +87,11 @@ def _near_join(scope: Scope) -> bool:
     return scope["path"].rstrip("/") == "/join"
 
 
+def _is_file_upload(scope: Scope) -> bool:
+    """PUT /files/...: the one request that may bring more than MAX_BODY (the route checks the rest)."""
+    return scope["method"] == "PUT" and scope["path"].startswith("/files/")
+
+
 class _Gate:
     """In front of every route: without a valid key there is no answer, not even a 404, except for a
     join. It also stops a request that sends too much."""
@@ -117,7 +124,9 @@ class _Gate:
             return
         self._saw(caller.laptop_id)
         scope.setdefault("state", {}).update(laptop_id=caller.laptop_id, caller=caller)
-        await self._app(scope, _limited(receive) if scope["type"] == "http" else receive, send)
+        if scope["type"] == "http":
+            receive = _limited(receive, MAX_FILE_BYTES if _is_file_upload(scope) else MAX_BODY)
+        await self._app(scope, receive, send)
 
     async def _join(self, scope: Scope, receive: Receive, send: Send) -> None:
         client = scope.get("client")
@@ -221,9 +230,10 @@ def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.hub, app.state.tools, app.state.jobs, app.state.usage = store, hub, tools, jobs, usage
     app.state.share = share
+    app.state.files = files = FileStore(settings.files_dir)
     app.add_middleware(_Gate, store=store)
     _add_error_answers(app)
-    _add_routes(app, store, hub, jobs, usage, share)
+    _add_routes(app, store, hub, jobs, usage, share, files)
     return app
 
 
@@ -250,6 +260,15 @@ def _add_error_answers(app: FastAPI) -> None:
             return _error(404, str(refused))
         return _error(400, str(refused), problem=refused.problem)
 
+    @app.exception_handler(FileRefused)
+    async def file_refused(request: Request, refused: FileRefused) -> JSONResponse:
+        answer = _error(refused.status, str(refused))
+        # No length, or more than any file may have: close rather than let uvicorn read and drop what comes.
+        # Other refusals keep the connection, so that a laptop still sending hears the sentence, not a reset.
+        if refused.status in (411, 413):
+            answer.headers["connection"] = "close"
+        return answer
+
     @app.exception_handler(NotFound)
     async def not_found(request: Request, error: NotFound) -> JSONResponse:
         return _error(404, str(error))
@@ -263,7 +282,8 @@ def _add_error_answers(app: FastAPI) -> None:
         return _error(500, BROKEN)   # uvicorn logs it
 
 
-def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, share: Share) -> None:
+def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, share: Share,
+                files: FileStore) -> None:
     def project_with(project_id: str, n: int | None = None) -> dict:
         version = store.get_version(project_id, n)
         project = next(p for p in store.list_projects() if p["id"] == project_id)
@@ -338,6 +358,31 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
         if offered:
             hub.forget(laptop_id, body.job_id)
         return {"n": n}
+
+    # ---- files: imported STEP files, once per SHA-256 ----
+
+    @app.put("/files/{sha256}")
+    async def put_file(sha256: str, request: Request):
+        """Streamed to the disk, checked against the hash; refusals come before any of the body is read."""
+        need("keep", request)
+        length = request.headers.get("content-length", "")
+        try:
+            size = await files.receive(sha256, int(length) if length.isascii() and length.isdigit() else None,
+                                       request.stream())
+        except ClientDisconnect:   # nobody hears this; the part is gone already
+            return _error(400, DAMAGED)
+        return {"sha256": sha256, "size": size}
+
+    @app.api_route("/files/{sha256}", methods=["GET", "HEAD"])
+    async def get_file(sha256: str, request: Request):
+        """The original bytes; HEAD tells only whether the file is here, so Keep sends it once."""
+        size = files.size(sha256)
+        if size is None:
+            raise HTTPException(404)
+        headers = {"content-length": str(size)}
+        if request.method == "HEAD":
+            return Response(headers=headers, media_type="application/octet-stream")
+        return StreamingResponse(files.read(sha256), headers=headers, media_type="application/octet-stream")
 
     # ---- me: this laptop and its person ----
 

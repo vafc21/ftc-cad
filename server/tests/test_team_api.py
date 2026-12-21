@@ -312,5 +312,7 @@ async def test_my_laptops_my_code_and_removing_my_own_laptop(server):
 
 
 async def test_no_route_deletes_anything(server):
-    methods = {method for route in server.app.routes for method in (getattr(route, "methods", None) or ())}
-    assert methods.isdisjoint({"DELETE", "PUT", "PATCH"})
+    changing = {(method, route.path) for route in server.app.routes
+                for method in (getattr(route, "methods", None) or ()) if method in ("DELETE", "PUT", "PATCH")}
+    # The one PUT adds a file under its own SHA-256: what is there already has the same bytes (test_files.py).
+    assert changing == {("PUT", "/files/{sha256}")}

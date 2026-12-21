@@ -65,6 +65,11 @@ class Settings:
     def db_path(self) -> Path:
         return self.data_dir / DB_NAME
 
+    @property
+    def files_dir(self) -> Path:
+        """The file store: imported STEP files, once per SHA-256."""
+        return self.data_dir / "files"
+
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
         data_dir = data_dir_from_env(env)

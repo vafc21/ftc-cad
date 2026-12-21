@@ -179,6 +179,8 @@ ROUTES = {
     ("POST", "/team/people/{person_id}/ai"), ("POST", "/team/people/{person_id}/code"),
     ("POST", "/team/people/{person_id}/cancel"), ("POST", "/team/people/{person_id}/remove"),
     ("POST", "/team/laptops/{laptop_id}/remove"),
+    # test_files.py
+    ("PUT", "/files/{sha256}"), ("GET", "/files/{sha256}"), ("HEAD", "/files/{sha256}"),
 }
 NOT_VALID_KEY = {"error": "This laptop's key is not valid."}
 
@@ -196,10 +198,12 @@ async def test_every_route_refuses_missing_or_wrong_key(server):
     other = {("GET", path) for path in ("/", "/nope", "/docs", "/redoc", "/openapi.json", "/join", "/join/")}
     async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{server.settings.public_port}") as client:
         for method, path in (routes | other) - {("WS", "/ws"), ("POST", "/join")}:
-            path = path.format(project_id=server.project, person_id="p", laptop_id="l")
+            path = path.format(project_id=server.project, person_id="p", laptop_id="l", sha256="a" * 64)
             for headers in wrong:
                 answer = await client.request(method, path, headers=headers)
                 assert answer.status_code == 401, (method, path, headers)
+                if method == "HEAD":   # an answer without a body
+                    continue
                 # The key of a removed laptop hears so; /join in another form never looks at the key.
                 removed = headers == wrong[5] and not path.startswith("/join")
                 assert answer.json() == ({"error": app_module.REMOVED} if removed else NOT_VALID_KEY)
