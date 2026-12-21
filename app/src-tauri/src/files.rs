@@ -384,7 +384,8 @@ fn not_step() -> EngineError {
     EngineError::new("not_step", "This isn't a STEP file.")
 }
 
-fn cant_read() -> EngineError {
+/// The STEP file can't be read: one the user chose, or the store's own.
+pub(crate) fn cant_read() -> EngineError {
     EngineError::new(
         "read",
         "The app can't read that file. Check that it isn't open in another program.",

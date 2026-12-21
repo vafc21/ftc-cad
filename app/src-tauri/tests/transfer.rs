@@ -48,6 +48,10 @@ struct Seen {
 enum Answer {
     /// Reads the whole request, then answers with this status and body.
     With(u16, Vec<u8>),
+    /// Reads only the head, then answers with this status and body, and keeps the connection a
+    /// while without reading: as the server refuses a file with 401, 403 or 507 before it reads
+    /// any of it. (For 411 and 413 it closes; `real_server` tests that.)
+    RefuseUnread(u16, Vec<u8>),
     /// Reads the head and half the body, then closes the connection.
     CutHalfway,
     /// Reads the request, then answers 200 with the length of `bytes` but only half of them, and
@@ -73,6 +77,7 @@ fn stand_in(answers: Vec<Answer>) -> (String, JoinHandle<Vec<Seen>>) {
                 (request.headers.get("content-length")).map_or(0, |length| length.parse().unwrap());
             let wanted = match answer {
                 Answer::CutHalfway => length / 2,
+                Answer::RefuseUnread(..) => 0,
                 _ => length,
             };
             while rest.len() < wanted {
@@ -86,9 +91,10 @@ fn stand_in(answers: Vec<Answer>) -> (String, JoinHandle<Vec<Seen>>) {
             rest.truncate(wanted);
             request.body = rest;
             let is_head = request.method == "HEAD";
+            let is_refusal = matches!(answer, Answer::RefuseUnread(..));
             seen.push(request);
             match answer {
-                Answer::With(status, body) => {
+                Answer::With(status, body) | Answer::RefuseUnread(status, body) => {
                     let head = format!(
                         "HTTP/1.1 {status} Whatever\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -109,6 +115,9 @@ fn stand_in(answers: Vec<Answer>) -> (String, JoinHandle<Vec<Seen>>) {
                 }
             }
             let _ = stream.flush();
+            if is_refusal {
+                thread::sleep(std::time::Duration::from_secs(1));
+            }
         }
         seen
     });
@@ -163,7 +172,15 @@ struct Source {
 
 impl Source {
     fn new() -> Source {
-        let bytes = file_bytes();
+        Source::of(file_bytes())
+    }
+
+    /// 16 MiB: more than the connection takes in before the server reads any of it.
+    fn big() -> Source {
+        Source::of((0..16 << 20).map(|i: u32| (i % 253) as u8).collect())
+    }
+
+    fn of(bytes: Vec<u8>) -> Source {
         let folder = TempDir::new().unwrap();
         fs::write(folder.path().join("robot.step"), &bytes).unwrap();
         Source {
@@ -216,6 +233,7 @@ fn upload_sends_the_key_the_length_and_the_bytes() {
     assert_eq!(request.headers["authorization"], format!("Bearer {KEY}"));
     let length = source.bytes.len() as u64;
     assert_eq!(request.headers["content-length"], length.to_string());
+    assert!(!request.headers.contains_key("transfer-encoding"));
     assert!(request.body == source.bytes, "other bytes arrived");
     let last = *progress.last().unwrap();
     assert_eq!((last.done, last.total), (length, length));
@@ -251,6 +269,34 @@ fn a_server_refusal_brings_its_sentence() {
     assert_eq!(message(send()), FULL);
     assert_eq!(message(send()), long.chars().take(300).collect::<String>());
     assert_eq!(message(send()), "The server had a problem. Try again.");
+}
+
+#[test]
+fn a_refusal_before_the_body_is_read_brings_its_sentence() {
+    let source = Source::big();
+    let (url, _server) = stand_in(vec![Answer::RefuseUnread(
+        507,
+        json(&format!(r#"{{"error": "{FULL}"}}"#)),
+    )]);
+    let send = upload(&url, KEY, &source.path(), &source.sha256, &mut |_| {});
+    assert_eq!(message(send), FULL);
+}
+
+/// A folder opens as a file on Unix, and fails when it is read.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cant_be_read_while_it_is_sent_is_a_read_error() {
+    let folder = TempDir::new().unwrap();
+    let (url, _server) = stand_in(vec![Answer::CutHalfway]);
+    let sha256 = sha256_hex(b"a file");
+    let error = upload(&url, KEY, folder.path(), &sha256, &mut |_| {}).unwrap_err();
+    assert_eq!(
+        (error.kind.as_str(), error.message.as_str()),
+        (
+            "read",
+            "The app can't read that file. Check that it isn't open in another program."
+        )
+    );
 }
 
 #[test]
@@ -361,4 +407,159 @@ fn no_server_set_up_is_unreachable() {
     let folder = TempDir::new().unwrap();
     let settings = Settings::new(folder.path().join("settings.json"), KeyStore::in_memory());
     assert_eq!(message(way_to_server(&settings)), UNREACHABLE);
+}
+
+/// The real server (server/), started by `fixtures/real_server.py` with the Python of
+/// server/.venv, in this checkout or, for a worktree, in the main one.
+#[cfg(unix)]
+mod real_server {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+
+    struct RealServer {
+        child: Child,
+        url: String,
+        said: serde_json::Value,
+        _data: TempDir,
+    }
+
+    impl RealServer {
+        /// `mode`: "normal", or "full" for a disk with no room for a new file.
+        fn start(mode: &str) -> RealServer {
+            let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let data = TempDir::new().unwrap();
+            let errors = data.path().join("server.log");
+            let mut child = Command::new(server_python(&repo))
+                .arg("-I")
+                .arg("-B")
+                .arg(repo.join("app/src-tauri/tests/fixtures/real_server.py"))
+                .arg(repo.join("server/src"))
+                .arg(repo.join("server/tests"))
+                .arg(data.path().join("server"))
+                .arg(mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(fs::File::create(&errors).unwrap())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let said: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| {
+                let _ = child.kill();
+                panic!(
+                    "the server did not start:\n{}",
+                    fs::read_to_string(&errors).unwrap()
+                )
+            });
+            RealServer {
+                child,
+                url: said["url"].as_str().unwrap().into(),
+                said,
+                _data: data,
+            }
+        }
+
+        fn key(&self, laptop: &str) -> String {
+            self.said["keys"][laptop].as_str().unwrap().into()
+        }
+
+        fn sentence(&self, name: &str) -> String {
+            self.said[name].as_str().unwrap().into()
+        }
+    }
+
+    impl Drop for RealServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn server_python(repo: &Path) -> PathBuf {
+        if let Some(python) = std::env::var_os("FTCCAD_SERVER_PYTHON") {
+            return python.into();
+        }
+        let common = Command::new("git")
+            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        let main = PathBuf::from(String::from_utf8(common.stdout).unwrap().trim()).join("..");
+        [repo.to_path_buf(), main]
+            .iter()
+            .map(|checkout| checkout.join("server/.venv/bin/python"))
+            .find(|python| python.exists())
+            .expect("There is no server. Make server/.venv, or set FTCCAD_SERVER_PYTHON.")
+    }
+
+    #[test]
+    fn its_refusals_come_with_their_sentences_before_the_body_is_read() {
+        let server = RealServer::start("normal");
+        let source = Source::big();
+        let send =
+            |key: &str, file: &Path| upload(&server.url, key, file, &source.sha256, &mut |_| {});
+        assert_eq!(
+            message(send("not-a-key", &source.path())),
+            server.sentence("bad_key")
+        );
+        assert_eq!(
+            message(send(&server.key("builder"), &source.path())),
+            server.sentence("builder_refusal")
+        );
+        // Over 500 MB, but sparse: it takes no room.
+        let huge = source.folder.path().join("huge.step");
+        fs::File::create(&huge)
+            .unwrap()
+            .set_len(500_000_001)
+            .unwrap();
+        assert_eq!(
+            message(send(&server.key("lead"), &huge)),
+            server.sentence("too_big")
+        );
+        assert!(!has_file(&server.url, &server.key("lead"), &source.sha256).unwrap());
+    }
+
+    #[test]
+    fn a_full_disk_refuses_with_its_sentence() {
+        let server = RealServer::start("full");
+        let source = Source::big();
+        let sent = upload(
+            &server.url,
+            &server.key("lead"),
+            &source.path(),
+            &source.sha256,
+            &mut |_| {},
+        );
+        assert_eq!(message(sent), server.sentence("full"));
+    }
+
+    #[test]
+    fn a_file_goes_there_and_back() {
+        let server = RealServer::start("normal");
+        let (url, key) = (server.url.as_str(), server.key("lead"));
+        let source = Source::new();
+        let mut progress = Vec::new();
+        upload(url, &key, &source.path(), &source.sha256, &mut |p| {
+            progress.push(p)
+        })
+        .unwrap();
+        let length = source.bytes.len() as u64;
+        assert_eq!(
+            progress.last().map(|p| (p.done, p.total)),
+            Some((length, length))
+        );
+        assert!(has_file(url, &key, &source.sha256).unwrap());
+        // Any key may get it.
+        let builder = server.key("builder");
+        assert!(has_file(url, &builder, &source.sha256).unwrap());
+        let data = TempDir::new().unwrap();
+        let store = FileStore::new(data.path());
+        download(url, &builder, &source.sha256, &store, &mut |_| {}).unwrap();
+        assert_eq!(store.state(&source.sha256), FileState::Stored);
+        assert!(fs::read(store.step(&source.sha256).unwrap()).unwrap() == source.bytes);
+    }
 }

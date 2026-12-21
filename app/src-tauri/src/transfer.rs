@@ -5,24 +5,32 @@
 //! The key goes only in the `Authorization` header: never into an error or a log. As in
 //! `updates.rs`, no proxy and no redirects. A 500 MB file on school Wi-Fi takes minutes, so
 //! there is no limit on the whole; a connection that brings nothing for `STALL` is given up.
+//!
+//! Uploads go with reqwest's async client: the server may refuse one before it reads the body
+//! (no key, no right, too big, almost full), and only the async client then hands over the
+//! answer with its sentence. The blocking one first finishes sending, which fails.
 
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri::ipc::Channel;
-use tauri_plugin_http::reqwest::blocking::{Body, Client, Response};
-use tauri_plugin_http::reqwest::{self, StatusCode, redirect};
+use tauri_plugin_http::reqwest::blocking::{self, Client};
+use tauri_plugin_http::reqwest::header::CONTENT_LENGTH;
+use tauri_plugin_http::reqwest::{self, Body, StatusCode, redirect};
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
 
 use crate::background;
 use crate::engine::EngineError;
-use crate::files::{FileStore, MAX_IMPORT_BYTES, is_sha256, store_error};
+use crate::files::{FileStore, MAX_IMPORT_BYTES, cant_read, is_sha256};
 use crate::settings::{Settings, is_way_safe};
 
 pub const UNREACHABLE: &str = "The server can't be reached.";
@@ -90,7 +98,7 @@ fn has_file_within(
     stall: Duration,
 ) -> Result<bool, EngineError> {
     checked_sha256(sha256)?;
-    let response = (client(Some(stall))?.head(file_url(url, sha256)))
+    let response = (client(stall)?.head(file_url(url, sha256)))
         .bearer_auth(key)
         .send()
         .map_err(no_answer)?;
@@ -101,17 +109,8 @@ fn has_file_within(
     }
 }
 
-/// What the thread that sends the file tells the one that waits for it.
-enum Sending {
-    /// The number of bytes read from the file so far.
-    Read(u64),
-    Done(Result<(), EngineError>),
-}
-
-/// The request runs in a thread of its own, because its body is read where it is sent and
-/// `on_progress` can't go there. This thread waits for it, and gives up on it if nothing has
-/// moved for `stall`: the request has no way to be stopped, so the other thread is left to end
-/// when the connection does.
+/// The request runs on Tauri's runtime, while this thread passes progress on and gives up if
+/// nothing has moved for `stall`. Giving up drops the request, which closes its connection.
 fn upload_within(
     url: &str,
     key: &str,
@@ -121,45 +120,99 @@ fn upload_within(
     stall: Duration,
 ) -> Result<(), EngineError> {
     checked_sha256(sha256)?;
-    let source = File::open(file).map_err(store_error)?;
-    let total = source.metadata().map_err(store_error)?.len();
-    let (tell, told) = mpsc::channel();
-    let reader = Counting::new(source, {
-        let tell = tell.clone();
-        move |done| {
-            let _ = tell.send(Sending::Read(done));
-        }
-    });
-    let request = (client(None)?.put(file_url(url, sha256)))
+    let source = File::open(file).map_err(|_| cant_read())?;
+    let total = source.metadata().map_err(|_| cant_read())?.len();
+    let url = file_url(url, sha256);
+    tauri::async_runtime::block_on(send_file(url, key, source, total, on_progress, stall))
+}
+
+async fn send_file(
+    url: String,
+    key: &str,
+    source: File,
+    total: u64,
+    on_progress: &mut dyn FnMut(Progress),
+    stall: Duration,
+) -> Result<(), EngineError> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .connect_timeout(CONNECT)
+        .build()
+        .map_err(no_client)?;
+    let (tell, mut told) = mpsc::unbounded_channel();
+    let failed = Arc::new(AtomicBool::new(false));
+    let body = Body::wrap_stream(chunks_of(source, tell, failed.clone()));
+    let sending = (client.put(url))
         .bearer_auth(key)
-        .body(Body::sized(reader, total));
-    let sending = move || {
-        let sent = request
-            .send()
-            .map_err(no_answer)
-            .and_then(|response| match response.status() {
-                StatusCode::OK => Ok(()),
-                _ => Err(refusal(response)),
-            });
-        let _ = tell.send(Sending::Done(sent));
-    };
-    thread::Builder::new()
-        .name("upload".into())
-        .spawn(sending)
-        .map_err(|_| EngineError::internal())?;
+        .header(CONTENT_LENGTH, total)
+        .body(body)
+        .send();
+    tokio::pin!(sending);
     let mut reports = Reports::new(total, on_progress);
     reports.tell(0);
-    loop {
-        match told.recv_timeout(stall) {
-            Ok(Sending::Read(done)) => reports.tell(done),
-            Ok(Sending::Done(sent)) => return sent,
-            Err(RecvTimeoutError::Timeout) => {
-                eprintln!("sending a file to the server: nothing moved for {stall:?}");
-                return Err(unreachable());
-            }
-            Err(RecvTimeoutError::Disconnected) => return Err(EngineError::internal()),
+    let answer = loop {
+        tokio::select! {
+            answer = &mut sending => break answer,
+            read = timeout(stall, told.recv()) => match read {
+                Ok(Some(done)) => reports.tell(done),
+                // The body is sent, or the server wants no more of it: now the answer.
+                Ok(None) => break timeout(stall, &mut sending).await.map_err(|_| stalled())?,
+                Err(_) => return Err(stalled()),
+            },
+        }
+    };
+    // What was read before the answer came.
+    while let Ok(done) = told.try_recv() {
+        reports.tell(done);
+    }
+    match answer {
+        Ok(response) if response.status() == StatusCode::OK => Ok(()),
+        Ok(response) => Err(refusal_in(&answer_of(response, stall).await)),
+        Err(_) if failed.load(Ordering::Relaxed) => Err(cant_read()),
+        Err(error) => Err(no_answer(error)),
+    }
+}
+
+/// The file in chunks, for the body. Tells `tell` the number of bytes read so far after each
+/// chunk, and sets `failed` if the file can't be read.
+fn chunks_of(
+    source: File,
+    tell: mpsc::UnboundedSender<u64>,
+    failed: Arc<AtomicBool>,
+) -> impl Stream<Item = io::Result<Vec<u8>>> + Send + 'static {
+    let source = tokio::fs::File::from_std(source);
+    stream::try_unfold(
+        (source, 0, tell, failed),
+        |(mut source, done, tell, failed)| async move {
+            let mut chunk = vec![0; CHUNK];
+            let count = match source.read(&mut chunk).await {
+                Ok(0) => return Ok(None),
+                Ok(count) => count,
+                Err(error) => {
+                    eprintln!("reading a file to send: {error}");
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
+            };
+            chunk.truncate(count);
+            let done = done + count as u64;
+            let _ = tell.send(done);
+            Ok(Some((chunk, (source, done, tell, failed))))
+        },
+    )
+}
+
+/// The first `MAX_REFUSAL_BYTES` of an answer's body, or what came of them.
+async fn answer_of(mut response: reqwest::Response, stall: Duration) -> Vec<u8> {
+    let mut answer = Vec::new();
+    while (answer.len() as u64) < MAX_REFUSAL_BYTES {
+        match timeout(stall, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => answer.extend_from_slice(&chunk),
+            _ => break,
         }
     }
+    answer
 }
 
 fn download_within(
@@ -174,7 +227,7 @@ fn download_within(
     if store.step(sha256).is_some() {
         return Ok(());
     }
-    let response = (client(Some(stall))?.get(file_url(url, sha256)))
+    let response = (client(stall)?.get(file_url(url, sha256)))
         .bearer_auth(key)
         .send()
         .map_err(no_answer)?;
@@ -194,21 +247,22 @@ fn download_within(
     received
 }
 
-/// No proxy, which would see the key, and no redirects. `stall`: how long the request may wait
-/// for the answer, and each read of the answer for bytes. The blocking client puts its timeout
-/// on each read, not on the whole body. But while a body is sent it counts the whole time, so
-/// a request with a body has none.
-fn client(stall: Option<Duration>) -> Result<Client, EngineError> {
+/// The blocking client, for HEAD and GET. No proxy, which would see the key, and no redirects.
+/// `stall`: how long the request may wait for the answer, and each read of the answer for
+/// bytes. The blocking client puts its timeout on each read, not on the whole body.
+fn client(stall: Duration) -> Result<Client, EngineError> {
     Client::builder()
         .no_proxy()
         .redirect(redirect::Policy::none())
         .connect_timeout(CONNECT)
         .timeout(stall)
         .build()
-        .map_err(|error| {
-            eprintln!("making a client for the server: {error}");
-            EngineError::internal()
-        })
+        .map_err(no_client)
+}
+
+fn no_client(error: reqwest::Error) -> EngineError {
+    eprintln!("making a client for the server: {error}");
+    EngineError::internal()
 }
 
 fn file_url(url: &str, sha256: &str) -> String {
@@ -231,23 +285,34 @@ fn no_answer(error: reqwest::Error) -> EngineError {
     unreachable()
 }
 
+/// The refusal in a blocking answer.
+fn refusal(response: blocking::Response) -> EngineError {
+    let mut answer = Vec::new();
+    let _ = response.take(MAX_REFUSAL_BYTES).read_to_end(&mut answer);
+    refusal_in(&answer)
+}
+
 /// The sentence of a refusal, `{"error": sentence}`, shortened.
-fn refusal(response: Response) -> EngineError {
+fn refusal_in(answer: &[u8]) -> EngineError {
     #[derive(Deserialize)]
     struct Refusal {
         error: String,
     }
-    let mut answer = Vec::new();
-    let _ = response.take(MAX_REFUSAL_BYTES).read_to_end(&mut answer);
-    let sentence = serde_json::from_slice::<Refusal>(&answer)
+    let sentence = serde_json::from_slice::<Refusal>(answer)
         .ok()
         .map(|refusal| refusal.error.chars().take(MAX_SENTENCE_CHARS).collect())
         .filter(|sentence: &String| !sentence.trim().is_empty());
     EngineError::new("server", sentence.as_deref().unwrap_or(PROBLEM))
 }
 
-/// Reads through to `inner`, at most `CHUNK` bytes at a time, and tells `tell` the number of
-/// bytes read so far after each read. Remembers whether `inner` failed.
+/// Nothing moved for the stall's time.
+fn stalled() -> EngineError {
+    eprintln!("sending a file to the server: nothing moved for a while");
+    unreachable()
+}
+
+/// Reads through to `inner`, the server's answer, at most `CHUNK` bytes at a time, and tells
+/// `tell` the number of bytes read so far after each read. Remembers whether `inner` failed.
 struct Counting<R, F> {
     inner: R,
     done: u64,
@@ -375,6 +440,7 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+    use std::thread;
     use std::time::Instant;
     use tempfile::TempDir;
 
