@@ -13,10 +13,13 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
 
 #[cfg(not(windows))]
 mod dev;
@@ -32,6 +35,9 @@ const READY_LIMIT: Duration = Duration::from_secs(60);
 const EXIT_LIMIT: Duration = Duration::from_secs(5);
 const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LOG_BYTES: usize = 64 * 1024;
+/// How often a long request looks whether it was cancelled.
+const CANCEL_CHECK: Duration = Duration::from_millis(100);
+const GIB: u64 = 1024 * 1024 * 1024;
 
 pub struct WorkerCommand {
     /// `resources/engine/python.exe` of the bundled engine.
@@ -47,17 +53,26 @@ pub struct WorkerCommand {
     pub job_dir: PathBuf,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
     pub memory_bytes: u64,
-    /// For `request` only; starting up has its own limit.
+    /// For the request only, however many stage lines come; starting up has its own limit.
     pub wall_time: Duration,
 }
 
+impl Limits {
+    /// For opening a robot's STEP file, and for exporting the whole robot.
+    pub const CONVERT: Limits = Limits {
+        memory_bytes: 6 * GIB,
+        wall_time: Duration::from_secs(900),
+    };
+}
+
+/// For designs.
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            memory_bytes: 4 * 1024 * 1024 * 1024,
+            memory_bytes: 4 * GIB,
             wall_time: Duration::from_secs(120),
         }
     }
@@ -73,6 +88,8 @@ pub enum SandboxError {
     OutOfMemory,
     /// The worker ended, or broke the protocol, without a usable reply.
     Crashed(Option<i32>),
+    /// The app was asked to stop the request, and stopped the worker.
+    Cancelled,
 }
 
 impl fmt::Display for SandboxError {
@@ -83,6 +100,7 @@ impl fmt::Display for SandboxError {
             SandboxError::TimedOut => "That took too long and was stopped.",
             SandboxError::OutOfMemory => "The design needed too much memory and was stopped.",
             SandboxError::Crashed(_) => "The CAD engine stopped unexpectedly.",
+            SandboxError::Cancelled => "Stopped.",
         })
     }
 }
@@ -178,16 +196,46 @@ impl LockedWorker {
     /// the log is complete and the process is gone, so the design cannot change files that the
     /// app then reads.
     pub fn request(mut self, json: &str) -> Result<String, SandboxError> {
-        self.wait_ready()?;
-        // Line breaks in JSON are only ever spacing, and the worker reads one line.
-        let line = json.replace(['\r', '\n'], " ") + "\n";
-        // On its own thread because writing blocks while the worker is not reading. If it
-        // fails, the worker is gone and the missing reply says so.
-        let stdin = self.stdin.take();
-        thread::spawn(move || stdin.map(|mut pipe| pipe.write_all(line.as_bytes())));
+        self.send(json)?;
         let reply = self.next_line(self.wall_time)?;
         self.stop();
         Ok(reply)
+    }
+
+    /// Like `request`, for a request that says how far it got before it replies: each line
+    /// `{"stage": "<text>"}` goes to `on_stage`, and the first other line is the reply. The time
+    /// limit is for the whole request. Once `cancel` is set, the worker is stopped within 100 ms.
+    pub fn request_with_stages(
+        mut self,
+        json: &str,
+        cancel: &AtomicBool,
+        on_stage: &mut dyn FnMut(&str),
+    ) -> Result<String, SandboxError> {
+        self.send(json)?;
+        let deadline = Instant::now() + self.wall_time;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                self.stop();
+                return Err(SandboxError::Cancelled);
+            }
+            // Here, because a worker that prints stages without a pause always has a line ready.
+            let now = Instant::now();
+            if now >= deadline {
+                self.stop();
+                return Err(SandboxError::TimedOut);
+            }
+            let line = match self.receive((deadline - now).min(CANCEL_CHECK)) {
+                Err(SandboxError::TimedOut) => continue,
+                result => result.inspect_err(|_| self.stop())?,
+            };
+            match serde_json::from_str::<StageLine>(&line) {
+                Ok(StageLine { stage }) => on_stage(&stage),
+                Err(_) => {
+                    self.stop();
+                    return Ok(line);
+                }
+            }
+        }
     }
 
     /// What the worker printed (the last 64 KiB), for the app's log. Never show it to the user.
@@ -195,21 +243,36 @@ impl LockedWorker {
         self.log.clone()
     }
 
+    fn send(&mut self, json: &str) -> Result<(), SandboxError> {
+        self.wait_ready()?;
+        // Line breaks in JSON are only ever spacing, and the worker reads one line.
+        let line = json.replace(['\r', '\n'], " ") + "\n";
+        // On its own thread because writing blocks while the worker is not reading. If it
+        // fails, the worker is gone and the missing reply says so.
+        let stdin = self.stdin.take();
+        thread::spawn(move || stdin.map(|mut pipe| pipe.write_all(line.as_bytes())));
+        Ok(())
+    }
+
+    /// The next line. Without one, the worker is stopped.
     fn next_line(&mut self, limit: Duration) -> Result<String, SandboxError> {
-        let error = match self.lines.recv_timeout(limit) {
-            Ok(Some(line)) => return Ok(line),
-            Err(RecvTimeoutError::Timeout) => SandboxError::TimedOut,
+        self.receive(limit).inspect_err(|_| self.stop())
+    }
+
+    /// The next line, or why there is none. The worker is left as it is.
+    fn receive(&mut self, limit: Duration) -> Result<String, SandboxError> {
+        match self.lines.recv_timeout(limit) {
+            Ok(Some(line)) => Ok(line),
+            Err(RecvTimeoutError::Timeout) => Err(SandboxError::TimedOut),
             Ok(None) | Err(RecvTimeoutError::Disconnected) => {
                 let code = self.process.wait(EXIT_LIMIT);
-                if self.process.hit_memory_limit() {
+                Err(if self.process.hit_memory_limit() {
                     SandboxError::OutOfMemory
                 } else {
                     SandboxError::Crashed(code)
-                }
+                })
             }
-        };
-        self.stop();
-        Err(error)
+        }
     }
 
     /// Ends the process and completes the log.
@@ -217,6 +280,13 @@ impl LockedWorker {
         self.process.kill();
         let _ = self.log_end.recv_timeout(EXIT_LIMIT);
     }
+}
+
+/// A line that tells how far a long request got. Only exactly this shape is one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StageLine {
+    stage: String,
 }
 
 /// Sends each line of the worker, then `None` once no usable line can follow: the pipe ended,
