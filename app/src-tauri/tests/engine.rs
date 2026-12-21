@@ -253,7 +253,9 @@ fn a_real_step_file_converts() {
     let mut stages = Vec::new();
     let report = bench
         .engine
-        .convert("robot", &step, &into, &mut |stage| stages.push(stage))
+        .convert("robot", &step, &into, "convert", &mut |stage| {
+            stages.push(stage)
+        })
         .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
     assert_eq!(stages, [Stage::Read, Stage::Save, Stage::Model]);
     assert_eq!((report.units.as_str(), report.solids), ("mm", 1));
@@ -273,7 +275,7 @@ fn the_whole_robot_exports_with_a_placed_subsystem() {
     let fail = |error: EngineError| -> ! { panic!("{error:?}\n{}", bench.log()) };
     bench
         .engine
-        .convert("robot", &step, &converted, &mut |_| {})
+        .convert("robot", &step, &converted, "convert", &mut |_| {})
         .unwrap_or_else(|error| fail(error));
     let report = bench
         .engine
@@ -302,9 +304,15 @@ fn the_whole_robot_exports_with_a_placed_subsystem() {
     let mut stages = Vec::new();
     bench
         .engine
-        .export_robot("robot", "Robot", &items, true, &dest, &mut |stage| {
-            stages.push(stage)
-        })
+        .export_robot(
+            "robot",
+            "Robot",
+            &items,
+            true,
+            &dest,
+            "export",
+            &mut |stage| stages.push(stage),
+        )
         .unwrap_or_else(|error| fail(error));
     assert_eq!(stages, [Stage::Open, Stage::Place, Stage::Write]);
     assert!(fs::read(&dest).unwrap().starts_with(b"ISO-10303-21;"));
@@ -335,10 +343,15 @@ fn an_export_with_nothing_in_it_or_a_bad_name_starts_no_worker() {
     let items = two_items(folder);
     let export = |items: &[ExportItem], whole: bool, dest: &Path| {
         let mut stages = Vec::new();
-        let result =
-            (bench.engine).export_robot("robot", "Robot", items, whole, dest, &mut |stage| {
-                stages.push(stage)
-            });
+        let result = (bench.engine).export_robot(
+            "robot",
+            "Robot",
+            items,
+            whole,
+            dest,
+            "export",
+            &mut |stage| stages.push(stage),
+        );
         assert_eq!(stages, []);
         result.unwrap_err()
     };
@@ -857,8 +870,18 @@ mod fakes {
             into: &Path,
             stages: &mut Vec<Stage>,
         ) -> Result<ftccad_app::engine::FileReport, EngineError> {
+            self.convert_as("convert", into, stages)
+        }
+
+        /// `convert`, stopped by `cancel(id)`.
+        fn convert_as(
+            &self,
+            id: &str,
+            into: &Path,
+            stages: &mut Vec<Stage>,
+        ) -> Result<ftccad_app::engine::FileReport, EngineError> {
             let step = self.step();
-            (self.engine).convert("fake", &step, into, &mut |stage| stages.push(stage))
+            (self.engine).convert("fake", &step, into, id, &mut |stage| stages.push(stage))
         }
     }
 
@@ -974,7 +997,7 @@ mod fakes {
             let begin = Instant::now();
             let mut stages = 0;
             let error = (bench.engine)
-                .convert("robot", &step, &into, &mut |_| {
+                .convert("robot", &step, &into, "convert", &mut |_| {
                     stages += 1;
                     if slow {
                         sleep(Duration::from_millis(1));
@@ -1012,7 +1035,7 @@ mod fakes {
             let (bench, into) = (bench.clone(), into.clone());
             move || {
                 let step = bench.step();
-                (bench.engine).convert("robot", &step, &into, &mut |stage| {
+                (bench.engine).convert("robot", &step, &into, "convert", &mut |stage| {
                     stage_seen.send(stage).unwrap()
                 })
             }
@@ -1021,7 +1044,7 @@ mod fakes {
         let pid = bench.starts(1)[0].clone();
         assert!(is_running(&pid));
         let cancelled = Instant::now();
-        bench.engine.cancel();
+        bench.engine.cancel("convert");
         let error = convert.join().unwrap().unwrap_err();
         assert_eq!(
             (error.kind.as_str(), error.message.as_str()),
@@ -1058,10 +1081,10 @@ mod fakes {
         let into = bench.new_folder("into");
         let convert = thread::spawn({
             let (bench, into) = (bench.clone(), into.clone());
-            move || bench.convert(&into, &mut Vec::new()).map(drop)
+            move || bench.convert_as("waits", &into, &mut Vec::new()).map(drop)
         });
         sleep(Duration::from_millis(500)); // the convert waits for the design now
-        bench.engine.cancel();
+        bench.engine.cancel("waits");
         fs::write(bench.path("go"), "").unwrap();
         design.join().unwrap().unwrap();
         let error = convert.join().unwrap().unwrap_err();
@@ -1074,7 +1097,7 @@ mod fakes {
         assert_eq!(bench.starts(2).len(), 2, "a worker started for the convert");
         assert_eq!(names_in(&into), Vec::<String>::new());
         // A later convert is not cancelled by it.
-        bench.convert(&into, &mut Vec::new()).unwrap();
+        bench.convert_as("later", &into, &mut Vec::new()).unwrap();
     }
 
     #[test]
@@ -1089,9 +1112,11 @@ mod fakes {
              converted(request['out_dir'])",
         )));
         let step = bench.step();
-        let convert = |into: &str, mut on_stage: Box<dyn FnMut(Stage) + Send>| {
-            let (bench, step, into) = (bench.clone(), step.clone(), bench.new_folder(into));
-            thread::spawn(move || (bench.engine).convert("robot", &step, &into, &mut on_stage))
+        let convert = |into: &'static str, mut on_stage: Box<dyn FnMut(Stage) + Send>| {
+            let (bench, step, folder) = (bench.clone(), step.clone(), bench.new_folder(into));
+            thread::spawn(move || {
+                (bench.engine).convert("robot", &step, &folder, into, &mut on_stage)
+            })
         };
         let (stage_seen, stage) = std::sync::mpsc::channel();
         let first = convert(
@@ -1100,7 +1125,7 @@ mod fakes {
         );
         assert_eq!(stage.recv().unwrap(), Stage::Read);
         let cancelled = Instant::now();
-        bench.engine.cancel();
+        bench.engine.cancel("first");
         // Sent right after the cancel, before the first convert looks for it.
         let second = convert("second", Box::new(|_| {}));
         let error = first.join().unwrap().unwrap_err();
@@ -1117,6 +1142,126 @@ mod fakes {
         assert_eq!(
             names_in(&bench.path("second")),
             ["assembly.xbf", "model.glb", "report.json"]
+        );
+    }
+
+    /// The first convert stages "read" and waits to be cancelled; the others finish at once.
+    fn first_waits() -> Arc<Bench> {
+        Arc::new(python_bench(&convert_or_design(
+            "started = os.path.join(ROOT, 'started')\n\
+             if not os.path.exists(started):\n    \
+                 write(started, b'')\n    \
+                 stage('read')\n    \
+                 time.sleep(60)\n\
+             converted(request['out_dir'])",
+        )))
+    }
+
+    #[test]
+    fn a_cancel_stops_only_the_request_with_its_id() {
+        let bench = first_waits();
+        let (stage_seen, stage) = std::sync::mpsc::channel();
+        let running = thread::spawn({
+            let bench = bench.clone();
+            move || {
+                let into = bench.new_folder("running");
+                let step = bench.step();
+                (bench.engine).convert("robot", &step, &into, "running", &mut |stage| {
+                    stage_seen.send(stage).unwrap()
+                })
+            }
+        });
+        assert_eq!(stage.recv().unwrap(), Stage::Read);
+        let pid = bench.starts(1)[0].clone();
+        let waiting = thread::spawn({
+            let bench = bench.clone();
+            move || {
+                let into = bench.new_folder("waiting");
+                (bench.engine).convert("robot", &bench.step(), &into, "waiting", &mut |_| {})
+            }
+        });
+        sleep(Duration::from_millis(500)); // it waits for the running one now
+        // Cancelling the waiting one leaves the running one running.
+        bench.engine.cancel("waiting");
+        sleep(Duration::from_millis(500));
+        assert!(is_running(&pid), "the running convert was stopped");
+        assert!(!running.is_finished());
+        // Cancelling the running one leaves the waiting one cancelled, and nothing else.
+        bench.engine.cancel("running");
+        let error = running.join().unwrap().unwrap_err();
+        assert_eq!(error.kind, "cancelled");
+        let error = waiting.join().unwrap().unwrap_err();
+        assert_eq!(error.kind, "cancelled");
+        assert_eq!(names_in(&bench.path("waiting")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn cancelling_a_running_request_lets_the_waiting_one_finish() {
+        let bench = first_waits();
+        let (stage_seen, stage) = std::sync::mpsc::channel();
+        let running = thread::spawn({
+            let bench = bench.clone();
+            move || {
+                let into = bench.new_folder("running");
+                (bench.engine).convert("robot", &bench.step(), &into, "running", &mut |stage| {
+                    stage_seen.send(stage).unwrap()
+                })
+            }
+        });
+        assert_eq!(stage.recv().unwrap(), Stage::Read);
+        let waiting = thread::spawn({
+            let bench = bench.clone();
+            move || {
+                let into = bench.new_folder("waiting");
+                (bench.engine).convert("robot", &bench.step(), &into, "waiting", &mut |_| {})
+            }
+        });
+        sleep(Duration::from_millis(500)); // it waits for the running one now, as an import
+        // waits for an export
+        bench.engine.cancel("running");
+        assert_eq!(running.join().unwrap().unwrap_err().kind, "cancelled");
+        waiting
+            .join()
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+        assert_eq!(
+            names_in(&bench.path("waiting")),
+            ["assembly.xbf", "model.glb", "report.json"]
+        );
+    }
+
+    #[test]
+    fn a_cancel_that_comes_before_its_request_is_honoured() {
+        let bench = python_bench(&convert_or_design("converted(request['out_dir'])"));
+        let into = bench.new_folder("into");
+        bench.engine.cancel("early");
+        let error = bench
+            .convert_as("early", &into, &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(error.kind, "cancelled");
+        sleep(Duration::from_millis(200));
+        assert!(!bench.path("starts").exists(), "a worker started for it");
+        assert_eq!(names_in(&into), Vec::<String>::new());
+        // Another id is not cancelled by it.
+        bench
+            .convert_as("other", &into, &mut Vec::new())
+            .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+    }
+
+    #[test]
+    fn a_full_disk_in_the_engine_gets_the_apps_words() {
+        let bench = python_bench(
+            "say({'ok': False, 'error': {'kind': 'space', 'message': 'No space left on device', 'line': None}})",
+        );
+        let error = bench
+            .convert(&bench.new_folder("into"), &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(
+            (error.kind.as_str(), error.message.as_str()),
+            (
+                "space",
+                "There isn't enough space on this laptop for this file."
+            )
         );
     }
 
@@ -1299,6 +1444,7 @@ mod fakes {
                 &items,
                 whole,
                 &dest,
+                "export",
                 &mut |stage| stages.push(stage),
             );
             result.unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
@@ -1356,7 +1502,15 @@ mod fakes {
         let dest = bench.path("robot.step");
         fs::write(&dest, "an older file").unwrap();
         let error = (bench.engine)
-            .export_robot("robot", "My robot", &items, true, &dest, &mut |_| {})
+            .export_robot(
+                "robot",
+                "My robot",
+                &items,
+                true,
+                &dest,
+                "export",
+                &mut |_| {},
+            )
             .unwrap_err();
         assert_eq!(error.message, BROKEN);
         assert_eq!(fs::read(&dest).unwrap(), b"an older file");
@@ -1379,7 +1533,15 @@ mod fakes {
         fs::write(bench.path("intake.step"), "ISO-10303-21;sub").unwrap();
         let dest = bench.path("robot.step");
         let export = |whole| {
-            (bench.engine).export_robot("robot", "My robot", &items, whole, &dest, &mut |_| {})
+            (bench.engine).export_robot(
+                "robot",
+                "My robot",
+                &items,
+                whole,
+                &dest,
+                "export",
+                &mut |_| {},
+            )
         };
         export(true).unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
         assert_eq!(
@@ -1393,7 +1555,15 @@ mod fakes {
         fs::write(bench.path("converted/assembly.xbf"), "fast copy").unwrap();
         fs::write(bench.path("intake.step"), "ISO-10303-21;sub").unwrap();
         let error = (bench.engine)
-            .export_robot("robot", "My robot", &items, true, &dest, &mut |_| {})
+            .export_robot(
+                "robot",
+                "My robot",
+                &items,
+                true,
+                &dest,
+                "export",
+                &mut |_| {},
+            )
             .unwrap_err();
         assert_eq!(
             error.message,

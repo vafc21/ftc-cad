@@ -1,8 +1,11 @@
+import errno
 import json
+import os
 import re
 import shutil
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from build123d import export_step, import_step
@@ -26,6 +29,8 @@ from test_worker import worker  # noqa: F401  (the fixture)
 TURNS = json.loads(
     (Path(__file__).resolve().parents[2] / "protocol" / "fixtures" / "robot" / "turns.json").read_text("utf-8")
 )
+SPACE = ("space", "There isn't enough space on this laptop for this file.")
+SAVE_FAILED = ("export", "The file could not be saved.")
 INTAKE_AT = {"at": [100, 0, 0], "turn": [0, 0, 90]}
 
 
@@ -295,3 +300,27 @@ def test_worker_export_robot_sends_stages_then_ok(worker, tmp_path, three_part, 
     stages, reply = worker().request_with_stages(request)
     assert stages == ["open", "place", "write"] and reply == {"ok": True}
     assert len(import_step(str(out)).solids()) == 3 + 1
+
+
+def test_a_robot_that_cant_be_written_says_space_only_on_a_full_disk(tmp_path, plate, monkeypatch):
+    path = str(tmp_path / "missing" / "robot.step")  # OCCT can't write there, as on a full disk
+    for free, told in [(0, SPACE), (10**12, SAVE_FAILED)]:
+        monkeypatch.setattr(assembly.shutil, "disk_usage", lambda _path: SimpleNamespace(total=10**12, used=0, free=free))
+        with pytest.raises(ImportProblem) as problem:
+            export_robot("Test robot", [_intake(plate)], path, lambda _stage: None)
+        assert (problem.value.kind, problem.value.message) == told
+
+
+@pytest.mark.parametrize(("error", "told"), [(errno.ENOSPC, SPACE), (errno.EACCES, SAVE_FAILED)])
+def test_a_merge_that_cant_be_written_says_space_only_on_a_full_disk(tmp_path, monkeypatch, error, told):
+    path = tmp_path / "small.step"
+    path.write_text(MERGE_BEFORE)
+
+    def fail(*_args):
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(assembly.os, "replace", fail)
+    with pytest.raises(ImportProblem) as problem:
+        merge_repeated_values(str(path))
+    assert (problem.value.kind, problem.value.message) == told
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["small.step"]

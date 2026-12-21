@@ -288,9 +288,14 @@ fn a_ready_file_is_not_converted_again() {
     assert_eq!(file_state(&store, &sha256).unwrap(), FileState::Ready);
 
     let mut stages = Vec::new();
-    let report = convert_file(&bench.engine, &store, "robot", &sha256, &mut |stage| {
-        stages.push(stage)
-    })
+    let report = convert_file(
+        &bench.engine,
+        &store,
+        "robot",
+        &sha256,
+        "convert",
+        &mut |stage| stages.push(stage),
+    )
     .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
     let expected: Value = serde_json::from_str(FILE_REPORT).unwrap();
     assert_eq!(serde_json::to_value(&report).unwrap(), expected);
@@ -429,7 +434,15 @@ fn bad_sha256_strings_are_refused() {
         let what = format!("{sha256:?}");
         let ignore = |_| {};
         internal(
-            convert_file(&bench.engine, &store, "robot", sha256, &mut |_| {}).map(ignore),
+            convert_file(
+                &bench.engine,
+                &store,
+                "robot",
+                sha256,
+                "convert",
+                &mut |_| {},
+            )
+            .map(ignore),
             &what,
         );
         internal(file_model(&store, sha256).map(drop), &what);
@@ -451,6 +464,7 @@ fn bad_sha256_strings_are_refused() {
                 &items,
                 true,
                 &dest,
+                "export",
                 &mut |_| {},
             ),
             &what,
@@ -469,7 +483,7 @@ fn bad_sha256_strings_are_refused() {
     for id in ["", "..", "../x", "a/b", "a.b", &"a".repeat(41)] {
         let what = format!("project {id:?}");
         internal(
-            convert_file(&bench.engine, &store, id, &good, &mut |_| {}).map(drop),
+            convert_file(&bench.engine, &store, id, &good, "convert", &mut |_| {}).map(drop),
             &what,
         );
         internal(
@@ -493,6 +507,7 @@ fn bad_sha256_strings_are_refused() {
                 &items,
                 true,
                 &dest,
+                "export",
                 &mut |_| {},
             ),
             &what,
@@ -506,6 +521,7 @@ fn bad_sha256_strings_are_refused() {
                 &[],
                 true,
                 &dest,
+                "export",
                 &mut |_| {},
             ),
             &what,
@@ -587,6 +603,7 @@ fn an_export_waits_until_every_part_it_needs_is_there() {
             &items,
             whole,
             &dest,
+            "export",
             &mut |stage| stages.push(stage),
         );
         assert_eq!(stages, []);
@@ -616,9 +633,14 @@ fn the_three_part_robot_converts_with_the_real_engine() {
     let store = FileStore::new(&bench.path("data"));
     let sha256 = store.import(&fixture()).unwrap().sha256;
     let mut stages = Vec::new();
-    let report = convert_file(&bench.engine, &store, "robot", &sha256, &mut |stage| {
-        stages.push(stage)
-    })
+    let report = convert_file(
+        &bench.engine,
+        &store,
+        "robot",
+        &sha256,
+        "convert",
+        &mut |stage| stages.push(stage),
+    )
     .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
     assert_eq!(stages, [Stage::Read, Stage::Save, Stage::Model]);
     assert_eq!((report.units.as_str(), report.solids), ("mm", 3));
@@ -651,9 +673,14 @@ mod fakes {
         let store = FileStore::new(&bench.path("data"));
         let sha256 = store.import(&fixture()).unwrap().sha256;
         let mut stages = Vec::new();
-        let report = convert_file(&bench.engine, &store, "robot", &sha256, &mut |stage| {
-            stages.push(stage)
-        })
+        let report = convert_file(
+            &bench.engine,
+            &store,
+            "robot",
+            &sha256,
+            "convert",
+            &mut |stage| stages.push(stage),
+        )
         .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
         assert_eq!(stages, [Stage::Read, Stage::Save, Stage::Model]);
         assert_eq!(report.solids, 3);
@@ -683,9 +710,14 @@ mod fakes {
         let convert = thread::spawn({
             let (bench, store, sha256) = (bench.clone(), store.clone(), sha256.clone());
             move || {
-                convert_file(&bench.engine, &store, "robot", &sha256, &mut |stage| {
-                    stage_seen.send(stage).unwrap()
-                })
+                convert_file(
+                    &bench.engine,
+                    &store,
+                    "robot",
+                    &sha256,
+                    "convert",
+                    &mut |stage| stage_seen.send(stage).unwrap(),
+                )
             }
         });
         assert_eq!(stage.recv().unwrap(), Stage::Read);
@@ -693,7 +725,7 @@ mod fakes {
             names_in(&bench.path("data/files")),
             [format!("{sha256}.part-1"), format!("{sha256}.step")]
         );
-        bench.engine.cancel();
+        bench.engine.cancel("convert");
         let error = convert.join().unwrap().unwrap_err();
         assert_eq!(
             (error.kind.as_str(), error.message.as_str()),
@@ -808,6 +840,7 @@ mod fakes {
             &items,
             true,
             &dest,
+            "export",
             &mut |stage| stages.push(stage),
         )
         .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
@@ -852,6 +885,7 @@ mod fakes {
             &items,
             false,
             &dest,
+            "export",
             &mut |_| {},
         )
         .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));

@@ -67,6 +67,7 @@ pub fn convert_file(
     store: &FileStore,
     project_id: &str,
     sha256: &str,
+    cancel_id: &str,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<FileReport, EngineError> {
     checked_project(project_id)?;
@@ -78,7 +79,7 @@ pub fn convert_file(
     }
     let step = store.step(sha256).ok_or_else(EngineError::internal)?;
     let part = store.start_convert(sha256).map_err(store_error)?;
-    let report = engine.convert(project_id, &step, part.path(), on_stage)?;
+    let report = engine.convert(project_id, &step, part.path(), cancel_id, on_stage)?;
     part.finish(&[]).map_err(store_error)?;
     Ok(report)
 }
@@ -125,6 +126,7 @@ pub fn export(
     items: &[RobotItem],
     whole: bool,
     dest: &Path,
+    cancel_id: &str,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<(), EngineError> {
     checked_project(project_id)?;
@@ -179,7 +181,7 @@ pub fn export(
         };
         sent.push(item);
     }
-    engine.export_robot(project_id, name, &sent, whole, dest, on_stage)
+    engine.export_robot(project_id, name, &sent, whole, dest, cancel_id, on_stage)
 }
 
 fn checked_sha256(sha256: &str) -> Result<(), EngineError> {
@@ -233,19 +235,28 @@ pub async fn robot_file_state(
     file_state(&store, &sha256)
 }
 
+/// `cancel_id`: what `cancel_engine` is given to stop this convert; new for each.
 #[tauri::command]
 pub async fn convert_robot_file(
     engine: State<'_, Arc<Engine>>,
     store: State<'_, Arc<FileStore>>,
     project_id: String,
     sha256: String,
+    cancel_id: String,
     on_stage: Channel<Stage>,
 ) -> Result<FileReport, EngineError> {
     let (engine, store) = (engine.inner().clone(), store.inner().clone());
     background(move || {
-        convert_file(&engine, &store, &project_id, &sha256, &mut |stage| {
-            let _ = on_stage.send(stage);
-        })
+        convert_file(
+            &engine,
+            &store,
+            &project_id,
+            &sha256,
+            &cancel_id,
+            &mut |stage| {
+                let _ = on_stage.send(stage);
+            },
+        )
     })
     .await
 }
@@ -276,6 +287,7 @@ pub async fn placed_model(
     .await
 }
 
+/// `cancel_id`: what `cancel_engine` is given to stop this export; new for each.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn export_robot(
@@ -286,6 +298,7 @@ pub async fn export_robot(
     items: Vec<RobotItem>,
     whole: bool,
     dest_path: PathBuf,
+    cancel_id: String,
     on_stage: Channel<Stage>,
 ) -> Result<(), EngineError> {
     let (engine, store) = (engine.inner().clone(), store.inner().clone());
@@ -301,16 +314,17 @@ pub async fn export_robot(
             &items,
             whole,
             &dest_path,
+            &cancel_id,
             &mut on_stage,
         )
     })
     .await
 }
 
-/// Stops the convert or export that runs or waits.
+/// Stops the convert or export that was given `id`, whether it runs, waits, or comes later.
 #[tauri::command]
-pub fn cancel_engine(engine: State<'_, Arc<Engine>>) {
-    engine.cancel();
+pub fn cancel_engine(engine: State<'_, Arc<Engine>>, id: String) {
+    engine.cancel(&id);
 }
 
 #[tauri::command]
