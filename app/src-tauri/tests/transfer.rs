@@ -18,6 +18,8 @@ use tempfile::TempDir;
 const UNREACHABLE: &str = "The server can't be reached.";
 const DAMAGED: &str = "The file was damaged on the way. Try again.";
 const FULL: &str = "The server is almost full, so it can't take new files. Ask Vlad to make room.";
+/// The server's sentence for a file over 500 MB, which the laptop also says itself.
+const TOO_BIG: &str = "This file is over 500 MB, the largest the server takes.";
 /// Made up for the tests: a real key is made by the app when it joins.
 const KEY: &str = "test-key-7f3a9c1e5b2d4f6a8c0e1b3d5f7a9c2e";
 
@@ -50,7 +52,8 @@ enum Answer {
     With(u16, Vec<u8>),
     /// Reads only the head, then answers with this status and body, and keeps the connection a
     /// while without reading: as the server refuses a file with 401, 403 or 507 before it reads
-    /// any of it. (For 411 and 413 it closes; `real_server` tests that.)
+    /// any of it. (For 411 and 413 it closes, which on Linux can reset the connection before the
+    /// answer is read: so the laptop refuses a file over 500 MB itself, and sends none.)
     RefuseUnread(u16, Vec<u8>),
     /// Reads the head and half the body, then closes the connection.
     CutHalfway,
@@ -155,6 +158,32 @@ fn read_head(stream: &mut TcpStream) -> (Seen, Vec<u8>) {
         body: Vec::new(),
     };
     (seen, rest)
+}
+
+/// An address that takes connections but never answers, and the listener, to check that no
+/// connection came: see `nothing_came`.
+fn listening() -> (String, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    (
+        format!("http://{}", listener.local_addr().unwrap()),
+        listener,
+    )
+}
+
+fn nothing_came(listener: TcpListener) {
+    listener.set_nonblocking(true).unwrap();
+    let error = listener.accept().expect_err("a connection came");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+/// A file over 500 MB, but sparse: it takes no room.
+fn huge_file(folder: &Path) -> std::path::PathBuf {
+    let huge = folder.join("huge.step");
+    fs::File::create(&huge)
+        .unwrap()
+        .set_len(500_000_001)
+        .unwrap();
+    huge
 }
 
 /// An address where nothing answers.
@@ -269,6 +298,35 @@ fn a_server_refusal_brings_its_sentence() {
     assert_eq!(message(send()), FULL);
     assert_eq!(message(send()), long.chars().take(300).collect::<String>());
     assert_eq!(message(send()), "The server had a problem. Try again.");
+}
+
+#[test]
+fn a_file_over_500_mb_is_refused_by_the_laptop_and_nothing_is_sent() {
+    let source = Source::new();
+    let huge = huge_file(source.folder.path());
+    let (url, listener) = listening();
+    let mut progress = Vec::new();
+    let sent = upload(&url, KEY, &huge, &source.sha256, &mut |p| progress.push(p));
+    assert_eq!(message(sent), TOO_BIG);
+    assert_eq!(progress, []);
+    nothing_came(listener);
+}
+
+/// Only a laptop that doesn't check the size first gets the server's 413, but its sentence still
+/// comes through.
+#[test]
+fn a_413_brings_its_sentence() {
+    let source = Source::new();
+    let (url, server) = stand_in(vec![Answer::With(
+        413,
+        json(&format!(r#"{{"error": "{TOO_BIG}"}}"#)),
+    )]);
+    let sent = upload(&url, KEY, &source.path(), &source.sha256, &mut |_| {});
+    assert_eq!(message(sent), TOO_BIG);
+    assert!(
+        server.join().unwrap()[0].body == source.bytes,
+        "other bytes arrived"
+    );
 }
 
 #[test]
@@ -536,16 +594,24 @@ mod real_server {
             message(send(&server.key("builder"), &source.path())),
             server.sentence("builder_refusal")
         );
-        // Over 500 MB, but sparse: it takes no room.
-        let huge = source.folder.path().join("huge.step");
-        fs::File::create(&huge)
-            .unwrap()
-            .set_len(500_000_001)
-            .unwrap();
+        // Over 500 MB: the laptop refuses it itself, with the server's sentence, and sends none
+        // of it. (The server's 413 and close can reset the connection before the answer is read.)
+        let huge = huge_file(source.folder.path());
+        assert_eq!(server.sentence("too_big"), TOO_BIG);
         assert_eq!(
             message(send(&server.key("lead"), &huge)),
             server.sentence("too_big")
         );
+        let (elsewhere, listener) = listening();
+        let sent = upload(
+            &elsewhere,
+            &server.key("lead"),
+            &huge,
+            &source.sha256,
+            &mut |_| {},
+        );
+        assert_eq!(message(sent), server.sentence("too_big"));
+        nothing_came(listener);
         assert!(!has_file(&server.url, &server.key("lead"), &source.sha256).unwrap());
         assert_eq!(
             message(has_file(&server.url, "not-a-key", &source.sha256)),

@@ -7,8 +7,9 @@
 //! there is no limit on the whole; a connection that brings nothing for `STALL` is given up.
 //!
 //! Uploads go with reqwest's async client: the server may refuse one before it reads the body
-//! (no key, no right, too big, almost full), and only the async client then hands over the
-//! answer with its sentence. The blocking one first finishes sending, which fails.
+//! (no key, no right, almost full), and only the async client then hands over the answer with
+//! its sentence. The blocking one first finishes sending, which fails. A file too big for the
+//! server is refused here, before any of it is sent.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -34,6 +35,11 @@ use crate::files::{FileStore, MAX_IMPORT_BYTES, cant_read, is_sha256};
 use crate::settings::{Settings, is_way_safe};
 
 pub const UNREACHABLE: &str = "The server can't be reached.";
+/// The server's own sentence for a file over `MAX_IMPORT_BYTES`, which the laptop says before it
+/// sends any of it: the server's 413 comes with a closed connection, which on Linux can reset it
+/// before the answer is read. The file store takes no larger file, so only a laptop that
+/// doesn't check gets the 413.
+const TOO_BIG: &str = "This file is over 500 MB, the largest the server takes.";
 /// For a refusal without a sentence, as the window says it.
 const PROBLEM: &str = "The server had a problem. Try again.";
 const MAX_SENTENCE_CHARS: usize = 300;
@@ -137,6 +143,9 @@ fn upload_within(
     checked_sha256(sha256)?;
     let source = File::open(file).map_err(|_| cant_read())?;
     let total = source.metadata().map_err(|_| cant_read())?.len();
+    if total > MAX_IMPORT_BYTES {
+        return Err(EngineError::new("server", TOO_BIG));
+    }
     let url = file_url(url, sha256);
     tauri::async_runtime::block_on(send_file(url, key, source, total, on_progress, stall))
 }
