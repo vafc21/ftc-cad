@@ -1,5 +1,7 @@
 """One-shot engine process: say ready, handle one JSON request line, reply, exit.
 
+Some requests (convert) send {"stage": name} lines before the reply, as each stage starts.
+
 The design source is untrusted and may print, write to descriptor 1, replace
 sys.stdout or exit. So before anything else is imported, descriptor 1 is
 duplicated for replies and then pointed at stderr: nothing the design does
@@ -49,6 +51,13 @@ def _send(stream, reply: dict) -> None:
     stream.flush()
 
 
+_FIELDS = {  # the fields each op needs
+    "run": ("source", "sizes", "out_dir"),
+    "export_step": ("source", "sizes", "path"),
+    "convert": ("step", "out_dir"),
+}
+
+
 def _parse(line: str) -> dict:
     """The request as a dict, or a FormatError."""
     try:
@@ -58,14 +67,15 @@ def _parse(line: str) -> dict:
     if not isinstance(request, dict):
         raise _Format("The request must be a JSON object.")
     op = request.get("op")
-    fields = {"run": ("out_dir",), "export_step": ("path",)}.get(op) if isinstance(op, str) else None
+    fields = _FIELDS.get(op) if isinstance(op, str) else None
     if fields is None:
-        raise _Format("Unknown request: op must be 'run' or 'export_step'.")
-    for name in ("source",) + fields:
-        if not isinstance(request.get(name), str):
+        raise _Format("Unknown request: op must be 'run', 'export_step' or 'convert'.")
+    for name in fields:
+        if name == "sizes":
+            if name not in request or not (request[name] is None or isinstance(request[name], dict)):
+                raise _Format("The request field 'sizes' must be an object or null.")
+        elif not isinstance(request.get(name), str):
             raise _Format(f"The request field {name!r} must be text.")
-    if "sizes" not in request or not (request["sizes"] is None or isinstance(request["sizes"], dict)):
-        raise _Format("The request field 'sizes' must be an object or null.")
     return request
 
 
@@ -77,10 +87,13 @@ class _Export(Exception):
     pass
 
 
-def _handle(request: dict) -> dict:
-    from . import design as design_mod, measure as measure_mod
+def _handle(request: dict, stage=lambda _name: None) -> dict:
+    """The reply to a parsed request. stage(name) tells the app which stage a long request is in."""
+    from . import convert as convert_mod, design as design_mod, measure as measure_mod
     from build123d import export_gltf, export_step
 
+    if request["op"] == "convert":
+        return {"ok": True, "report": convert_mod.convert(request["step"], request["out_dir"], stage)}
     design = design_mod.build_design(request["source"], request["sizes"])
     if request["op"] == "export_step":
         path = request["path"]
@@ -118,6 +131,7 @@ def main() -> int:
 
     from build123d import Box  # noqa: F401  (pay the slow import before saying ready)
     from . import design as design_mod, measure as measure_mod  # noqa: F401
+    from . import assembly as assembly_mod, convert as convert_mod  # noqa: F401
 
     _send(reply, {"ready": True})
     try:
@@ -127,13 +141,15 @@ def main() -> int:
     if line == "":
         return 0  # the app closed an unused worker
     try:
-        result = _handle(_parse(line))
+        result = _handle(_parse(line), lambda name: _send(reply, {"stage": name}))
     except _Format as error:
         result = _error("format", str(error))
     except _Export:
         result = _error("export", "The file could not be saved.")
     except design_mod.DesignError as error:
         result = _error(error.kind, error.message, error.line)
+    except assembly_mod.ImportProblem as error:
+        result = _error(error.kind, error.message)
     except BaseException:  # design code can raise anything, even KeyboardInterrupt
         _log_traceback()
         result = _error("internal", INTERNAL_MESSAGE)

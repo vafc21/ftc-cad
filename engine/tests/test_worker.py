@@ -41,8 +41,20 @@ class Worker:
         self.send_raw(json.dumps(payload).encode("utf-8") + b"\n")
         return self.finish()
 
-    def finish(self) -> dict:
-        line = self.read_line()
+    def request_with_stages(self, payload) -> tuple[list[str], dict]:
+        """Like request, for ops that send {"stage": ...} lines before their one reply."""
+        assert json.loads(self.read_line()) == {"ready": True}
+        self.send_raw(json.dumps(payload).encode("utf-8") + b"\n")
+        stages = []
+        while set(message := json.loads(line := self.read_line())) == {"stage"}:
+            assert line.endswith(b"\n") and not line.endswith(b"\r\n")
+            stages.append(message["stage"])
+        return stages, self.finish(line)
+
+    def finish(self, line: bytes | None = None) -> dict:
+        """The reply (read here unless given), then nothing more on the stream and a clean exit."""
+        if line is None:
+            line = self.read_line()
         rest = self.proc.stdout.read()
         assert rest == b"", f"extra bytes on the reply stream: {rest!r}"
         assert line.endswith(b"\n") and not line.endswith(b"\r\n")
@@ -276,6 +288,8 @@ def test_design_error_passes_kind_message_and_line(worker, tmp_path):
     b'{"op": "run", "source": 5, "sizes": null, "out_dir": "x"}\n',
     b'{"op": "run", "source": "x", "sizes": [], "out_dir": "x"}\n',
     b'{"op": "export_step", "source": "x", "sizes": null}\n',
+    b'{"op": "convert", "step": "x"}\n',
+    b'{"op": "convert", "step": 5, "out_dir": "x"}\n',
     b"\xff\xfe\n",
     b'{"op": ["run"], "source": "x", "sizes": null, "out_dir": "x"}\n',
     b'{"op": {}, "source": "x", "sizes": null, "out_dir": "x"}\n',
@@ -290,6 +304,13 @@ def test_bad_request_line_returns_error_kind_format(worker, line):
     assert reply["error"]["kind"] == "format"
     assert reply["error"]["line"] is None
     assert "Traceback" not in reply["error"]["message"]
+
+
+def test_an_unknown_op_names_the_ops_there_are(worker):
+    w = worker()
+    assert json.loads(w.read_line()) == {"ready": True}
+    w.send_raw(b'{"op": "dance"}\n')
+    assert w.finish()["error"]["message"] == "Unknown request: op must be 'run', 'export_step' or 'convert'."
 
 
 def test_end_of_input_before_request_exits_quietly(worker):

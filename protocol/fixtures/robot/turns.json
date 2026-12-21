@@ -1,0 +1,9 @@
+{
+  "about": "How an item's \"at\" (mm) and \"turn\" (degrees about X, Y, Z) place a point of it. The turns are extrinsic X-Y-Z: turn about the fixed X axis first, then the fixed Y axis, then the fixed Z axis, then move by \"at\"; so placed = at + Rz * Ry * Rx * point. The second case tells this apart from the intrinsic order (which gives [0, -1, 0] there).",
+  "cases": [
+    {"at": [0, 0, 0], "turn": [0, 0, 90], "point": [1, 0, 0], "expected": [0, 1, 0]},
+    {"at": [0, 0, 0], "turn": [90, 0, 90], "point": [0, 0, 1], "expected": [1, 0, 0]},
+    {"at": [100, 0, 0], "turn": [0, 0, 90], "point": [30, 20, 3], "expected": [80, 30, 3]},
+    {"at": [5, -6, 7], "turn": [0, 90, 0], "point": [1, 0, 0], "expected": [5, -6, 6]}
+  ]
+}

@@ -1,0 +1,194 @@
+import json
+import os
+import struct
+from collections import Counter
+
+import numpy as np
+import pytest
+from OCP.BRep import BRep_Tool
+from OCP.collections import Sequence_TDF_Label
+from OCP.Quantity import Quantity_Color
+from OCP.TDataStd import TDataStd_Name
+from OCP.TDF import TDF_Label
+from OCP.TopAbs import TopAbs_FACE
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopLoc import TopLoc_Location
+from OCP.TopoDS import TopoDS
+from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
+
+from assemblies import quiet_occt, write_broken_step, write_inch_cube, write_no_solids, write_three_part_step
+from ftccad_engine.assembly import COPY_FILES, ImportProblem, open_copy
+from ftccad_engine.convert import convert
+from test_worker import worker  # noqa: F401  (the fixture)
+
+
+@pytest.fixture(autouse=True)
+def _quiet():
+    """convert runs in this process here; in the worker OCCT's messages go to the log."""
+    with quiet_occt():
+        yield
+
+
+@pytest.fixture
+def converted(tmp_path):
+    """The three-part fixture converted into tmp_path/out; returns (report, out folder, stages)."""
+    step, out = tmp_path / "input.step", tmp_path / "out"
+    out.mkdir()
+    write_three_part_step(step)
+    stages = []
+    report = convert(str(step), str(out), stages.append)
+    return report, out, stages
+
+
+def _labels(sequence) -> list:
+    return [sequence.Value(i) for i in range(1, sequence.Length() + 1)]
+
+
+def _name(label) -> str | None:
+    name = TDataStd_Name()
+    return name.Get().ToExtString() if label.FindAttribute(TDataStd_Name.GetID_s(), name) else None
+
+
+def _glb_json(path) -> dict:
+    data = path.read_bytes()
+    assert data[:4] == b"glTF"
+    length, kind = struct.unpack("<I4s", data[12:20])
+    assert kind == b"JSON"
+    return json.loads(data[20:20 + length])
+
+
+def _node_matrix(node) -> np.ndarray:
+    if "matrix" in node:
+        return np.array(node["matrix"], dtype=float).reshape(4, 4).T  # glTF is column-major
+    x, y, z, w = node.get("rotation", [0, 0, 0, 1])
+    rotation = np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+    matrix = np.eye(4)
+    matrix[:3, :3] = rotation * np.array(node.get("scale", [1, 1, 1]))
+    matrix[:3, 3] = node.get("translation", [0, 0, 0])
+    return matrix
+
+
+def _glb_bounds(gltf) -> tuple[np.ndarray, np.ndarray]:
+    """The world-space box of every mesh, with node transforms applied."""
+    low, high = np.full(3, np.inf), np.full(3, -np.inf)
+
+    def visit(index, parent):
+        nonlocal low, high
+        node = gltf["nodes"][index]
+        matrix = parent @ _node_matrix(node)
+        if "mesh" in node:
+            for primitive in gltf["meshes"][node["mesh"]]["primitives"]:
+                accessor = gltf["accessors"][primitive["attributes"]["POSITION"]]
+                for corner in np.array(np.meshgrid(*zip(accessor["min"], accessor["max"]))).T.reshape(-1, 3):
+                    point = (matrix @ np.append(corner, 1))[:3]
+                    low, high = np.minimum(low, point), np.maximum(high, point)
+        for child in node.get("children", []):
+            visit(child, matrix)
+
+    for root in gltf["scenes"][gltf.get("scene", 0)]["nodes"]:
+        visit(root, np.eye(4))
+    return low, high
+
+
+def test_three_parts_report_counts_repeats_once(converted):
+    report, _, stages = converted
+    assert report["units"] == "mm"
+    assert report["solids"] == 3
+    assert report["total_size"] == pytest.approx([120, 60, 22.5], abs=1e-3)
+    assert report["parts"] == [{"name": "Base plate", "size": [100, 60, 5], "count": 1},
+                               {"name": "Wheel", "size": [40, 40, 10], "count": 2}]  # sorted by name
+    assert stages == ["read", "save", "model"]
+
+
+def test_the_copy_reopens_with_names_colours_and_one_wheel_body(converted):
+    _, out, _ = converted
+    doc = open_copy(str(out))
+    shapes = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    labels = Sequence_TDF_Label()
+    shapes.GetShapes(labels)
+    by_name = {_name(label): label for label in _labels(labels)}
+    assert set(by_name) == {"Test robot", "Base plate", "Wheel"}
+
+    components = Sequence_TDF_Label()
+    XCAFDoc_ShapeTool.GetComponents_s(by_name["Test robot"], components, False)
+    referred = []
+    for component in _labels(components):
+        target = TDF_Label()
+        assert XCAFDoc_ShapeTool.GetReferredShape_s(component, target)
+        referred.append(_name(target))
+        if _name(target) == "Wheel":
+            assert target.IsEqual(by_name["Wheel"])
+    assert sorted(referred) == ["Base plate", "Wheel", "Wheel"]
+
+    colour = Quantity_Color()
+    assert any(XCAFDoc_DocumentTool.ColorTool_s(doc.Main()).GetColor_s(by_name["Base plate"], kind, colour)
+               for kind in (XCAFDoc_ColorGen, XCAFDoc_ColorSurf))
+    assert (colour.Red(), colour.Green(), colour.Blue()) == pytest.approx((1, 0, 0), abs=1e-3)
+
+
+def test_glb_is_in_metres_y_up_with_instances(converted):
+    _, out, _ = converted
+    gltf = _glb_json(out / "model.glb")
+    low, high = _glb_bounds(gltf)
+    assert list(high - low) == pytest.approx([0.12, 0.0225, 0.06], abs=1e-4)  # Z became Y
+    uses = Counter(node["mesh"] for node in gltf["nodes"] if "mesh" in node)
+    assert {gltf["meshes"][mesh]["name"]: count for mesh, count in uses.items()} == {"Base plate": 1, "Wheel": 2}
+
+
+def test_inch_step_reports_inches_and_millimetre_sizes(tmp_path):
+    step = tmp_path / "input.step"
+    write_inch_cube(step)
+    report = convert(str(step), str(tmp_path), lambda _stage: None)
+    assert report["units"] == "in" and report["total_size"] == pytest.approx([25.4] * 3, abs=1e-3)
+
+
+def test_convert_of_a_broken_step_is_not_step(tmp_path):
+    step = tmp_path / "input.step"
+    write_broken_step(step)
+    with pytest.raises(ImportProblem) as problem:
+        convert(str(step), str(tmp_path), lambda _stage: None)
+    assert (problem.value.kind, problem.value.message) == ("not_step", "This isn't a STEP file.")
+
+
+def test_a_step_without_solids_is_no_solids(tmp_path):
+    step = tmp_path / "input.step"
+    write_no_solids(step)
+    with pytest.raises(ImportProblem) as problem:
+        convert(str(step), str(tmp_path), lambda _stage: None)
+    assert (problem.value.kind, problem.value.message) == ("no_solids", "This STEP file has no solid parts.")
+
+
+def test_the_copy_has_no_triangles(converted):
+    _, out, _ = converted
+    doc = open_copy(str(out))
+    free = Sequence_TDF_Label()
+    XCAFDoc_DocumentTool.ShapeTool_s(doc.Main()).GetFreeShapes(free)
+    faces = 0
+    for label in _labels(free):
+        explorer = TopExp_Explorer(XCAFDoc_ShapeTool.GetShape_s(label), TopAbs_FACE)
+        while explorer.More():
+            assert BRep_Tool.Triangulation_s(TopoDS.Face(explorer.Current()), TopLoc_Location()) is None
+            faces += 1
+            explorer.Next()
+    assert faces > 0
+
+
+def test_worker_convert_sends_stages_then_one_reply(worker, tmp_path):  # noqa: F811
+    step = tmp_path / "input.step"
+    write_three_part_step(step)
+    stages, reply = worker().request_with_stages({"op": "convert", "step": str(step), "out_dir": str(tmp_path)})
+    assert stages == ["read", "save", "model"] and reply["ok"] is True
+    assert reply["report"]["parts"][1] == {"name": "Wheel", "size": [40, 40, 10], "count": 2}
+    assert sorted(os.listdir(tmp_path)) == sorted(["input.step", "model.glb", *COPY_FILES])
+
+
+def test_worker_turns_an_import_problem_into_its_error(worker, tmp_path):  # noqa: F811
+    step = tmp_path / "input.step"
+    write_broken_step(step)
+    stages, reply = worker().request_with_stages({"op": "convert", "step": str(step), "out_dir": str(tmp_path)})
+    assert stages == ["read"]
+    assert reply == {"ok": False, "error": {"kind": "not_step", "message": "This isn't a STEP file.", "line": None}}
