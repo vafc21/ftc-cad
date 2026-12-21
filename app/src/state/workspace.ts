@@ -11,6 +11,7 @@ import {
   NO_TAILSCALE,
   type Project,
   type ProjectInfo,
+  type ProjectKind,
   ServerClient,
   ServerError,
   type Status,
@@ -46,7 +47,7 @@ import {
 import { type ToolDeps, handleToolCall } from "../lib/toolCalls";
 import { type Plan, type Usage, refusalText, shareUsedUp } from "../lib/usage";
 import { takePictures } from "../view/pictures";
-import { type SessionEvent, type SessionState, type Sessions, isBusy, isFinal, reduce } from "./session";
+import { CONFLICT, type SessionEvent, type SessionState, type Sessions, isBusy, isFinal, reduce } from "./session";
 
 export interface WorkspaceState {
   /** The address that was saved. `undefined` until the settings are loaded. */
@@ -105,6 +106,8 @@ export type CodeCheck = { name: string; position: Position } | JoinProblem;
 export const REMOVED_HERE = "This laptop was removed from the team. Ask a mentor for a new code.";
 /** This laptop has no key: it has not joined, or it left the team. */
 export const NOT_JOINED = "The assistant runs on your team's server. Join with a code to use it.";
+/** The server refuses a job in a robot project with the same sentence: a robot's versions are lists, not designs. */
+export const ROBOT_NO_AI = "The assistant can't change a robot yet.";
 const KEEP_AGAIN = "The server didn't answer. Your change is still here: press Keep again.";
 const MAYBE_KEPT = "The server may have kept this change already. Try again when it can be reached.";
 const MAYBE_MADE = `${UNREACHABLE} The project may have been made, so look at the list before you try again.`;
@@ -172,6 +175,7 @@ export function whyNotSend(state: WorkspaceState, now = Date.now()): string | nu
   if (state.connection === "no_tailscale") return NO_TAILSCALE;
   if (state.connection !== "on") return UNREACHABLE;
   if (!session || session.version === null) return "Open a project first.";
+  if (state.projects.some(({ id, kind }) => id === session.project.id && kind === "robot")) return ROBOT_NO_AI;
   if (isBusy(session)) return "You can send the next message when this one is done.";
   if (Object.values(state.sessions).some(({ isSending }) => isSending)) {
     return "Your message in another project is still on its way.";
@@ -729,23 +733,66 @@ export class Workspace {
   }
 
   async create(name: string): Promise<string | null> {
+    const made = await this.#make(name, "subsystem");
+    return "problem" in made ? made.problem : null;
+  }
+
+  /** Makes and opens a robot project, whose first version is an empty robot list. */
+  createRobot(name: string): Promise<{ id: string } | { problem: string }> {
+    return this.#make(name, "robot");
+  }
+
+  async #make(name: string, kind: ProjectKind): Promise<{ id: string } | { problem: string }> {
     const opened = ++this.#opened;
     const client = this.#client;
-    if (!client) return UNREACHABLE;
+    if (!client) return { problem: UNREACHABLE };
     let project: Project;
     try {
-      project = await client.createProject(name);
+      project = await client.createProject(name, kind);
     } catch (error) {
       const { status, message } = error as ServerError;
       void this.refreshProjects();
-      return status === 0 ? MAYBE_MADE : message;
+      return { problem: status === 0 ? MAYBE_MADE : message };
     }
-    if (this.#client !== client) return null;
+    if (this.#client !== client) return { id: project.id };
     this.#set({ projects: [...this.#state.projects.filter(({ id }) => id !== project.id), project] });
     this.#dispatch({ type: "opened", project, version: project.version });
     if (this.#opened === opened) this.#show(project.id);
-    return null;
+    return { id: project.id };
   }
+
+  /** A project's newest version, or version `n`, without opening it. Rejects with a ServerError. */
+  projectVersion = (id: string, n?: number): Promise<Project> =>
+    this.#client ? this.#client.project(id, n) : Promise.reject(new ServerError(0, UNREACHABLE));
+
+  /**
+   * Keeps a robot's list directly: a robot has no assistant's change. A 409 means another laptop kept a
+   * newer version, which is then offered.
+   */
+  keepRobot = async (
+    projectId: string,
+    base: number,
+    source: string,
+  ): Promise<{ n: number } | { problem: string; isConflict: boolean }> => {
+    const client = this.#client;
+    let n: number;
+    try {
+      if (!client) throw new ServerError(0, UNREACHABLE);
+      n = await client.keep(projectId, { base_version: base, source });
+    } catch (error) {
+      const { status, message } = error as ServerError;
+      if (status !== 409) return { problem: message, isConflict: false };
+      await this.#lookUp(projectId, "lookedUp").catch(() => {}); // the offer can come with the next lookup too
+      return { problem: CONFLICT, isConflict: true };
+    }
+    if (this.#client === client) {
+      const projects = this.#state.projects.map((info) => (info.id === projectId ? { ...info, latest: Math.max(info.latest, n) } : info));
+      this.#set({ projects });
+      const session = this.#state.sessions[projectId];
+      if (session) this.#dispatch({ type: "opened", project: session.project, version: { n, source } });
+    }
+    return { n };
+  };
 
   async refreshProjects(): Promise<void> {
     const client = this.#client;

@@ -27,14 +27,20 @@ export async function runDesign(
   sizes?: Record<string, number>,
 ): Promise<{ report: Report; glb: ArrayBuffer }> {
   try {
-    // 4 bytes with the length of the report, the report as JSON, and the model file.
-    const answer = await invoke<ArrayBuffer>("run_design", { projectId, source, sizes });
-    const glbStart = 4 + new DataView(answer).getUint32(0, true);
-    const report = JSON.parse(new TextDecoder().decode(new Uint8Array(answer, 4, glbStart - 4)));
-    return { report, glb: answer.slice(glbStart) };
+    return splitModel<Report>(await invoke<ArrayBuffer>("run_design", { projectId, source, sizes }));
   } catch (error) {
     throw toEngineError(error);
   }
+}
+
+/**
+ * Rust's answer with a 3D model: 4 bytes with the length of the report, the report as JSON, and the model
+ * file. Throws on an answer of another shape.
+ */
+export function splitModel<T>(answer: ArrayBuffer): { report: T; glb: ArrayBuffer } {
+  const glbStart = 4 + new DataView(answer).getUint32(0, true);
+  const report = JSON.parse(new TextDecoder().decode(new Uint8Array(answer, 4, glbStart - 4)));
+  return { report, glb: answer.slice(glbStart) };
 }
 
 /**

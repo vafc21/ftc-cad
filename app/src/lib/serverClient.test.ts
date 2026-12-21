@@ -387,8 +387,9 @@ test("whoever watches the status hears of every failed try", async () => {
 
 test("the routes", async () => {
   expect(await client.models()).toMatchObject(MODELS.map(({ cli, id, label }) => ({ cli, id, label })));
-  const created = await client.createProject(ODD);
-  expect(created).toMatchObject({ name: ODD, latest: 1, version: { n: 1, source: "start design" } });
+  const created = await client.createProject(ODD, "subsystem");
+  expect(created).toMatchObject({ name: ODD, kind: "subsystem", latest: 1, version: { n: 1, source: "start design" } });
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ name: ODD, kind: "subsystem" });
   expect(await client.keep(created.id, { base_version: 1, source: ODD, job_id: JOB })).toBe(2);
   expect(JSON.parse(server.lastRequest!.body)).toEqual({ base_version: 1, source: ODD, job_id: JOB });
   expect(await client.project(created.id)).toMatchObject({ latest: 2, version: { n: 2, source: ODD } });
@@ -400,6 +401,23 @@ test("the routes", async () => {
     `GET /projects/${created.id}`,
     "GET /projects",
   ]);
+});
+
+test("projects say whether they are a robot; an older server's are subsystems", async () => {
+  const robot = await client.createProject("Robot", "robot");
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ name: "Robot", kind: "robot" });
+  expect(robot).toMatchObject({ kind: "robot", version: { n: 1, source: '{"robot": 1, "items": []}' } });
+  server.projects.push({ id: "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85", name: "Old", versions: ["x"] });
+  server.intercept = (request) =>
+    request === "GET /projects" ? json(200, [{ id: "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85", name: "Old", latest: 1 }]) : null;
+  expect(await client.projects()).toEqual([{ id: "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85", name: "Old", latest: 1, kind: "subsystem" }]);
+  server.intercept = () => null;
+  expect((await client.projects()).map(({ kind }) => kind)).toEqual(["robot", "subsystem"]);
+  expect(await client.project(robot.id)).toMatchObject({ kind: "robot" });
+  vi.spyOn(console, "error").mockReturnValue();
+  server.intercept = (request) =>
+    request === "GET /projects" ? json(200, [{ id: robot.id, name: "Robot", latest: 1, kind: "arm" }]) : null;
+  await expect(client.projects()).rejects.toMatchObject({ status: 200 });
 });
 
 test("a server may know less about its models, or more", async () => {
@@ -449,7 +467,7 @@ test("a project id can't lead to another address", async () => {
 });
 
 test("a version conflict can be told from other refusals", async () => {
-  const { id } = await client.createProject("Claw");
+  const { id } = await client.createProject("Claw", "subsystem");
   server.projects[0].versions.push("from another laptop");
   const keeping = client.keep(id, { base_version: 1, source: "mine", job_id: JOB });
   await expect(keeping).rejects.toMatchObject({ status: 409 });

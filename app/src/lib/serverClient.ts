@@ -35,11 +35,15 @@ export interface Model {
   scoresFrom: { name: string; readOn: Date } | null;
 }
 
+export type ProjectKind = "subsystem" | "robot";
+
 export interface ProjectInfo {
   id: string;
   name: string;
   /** The number of the newest version. */
   latest: number;
+  /** A robot's versions are robot lists (lib/robot.ts), a subsystem's are designs. */
+  kind: ProjectKind;
 }
 
 export interface Project extends ProjectInfo {
@@ -241,9 +245,12 @@ interface JoinedData {
 }
 const joined = object<JoinedData>({ name: text, position, ai: flag, is_owner: flag, laptop_name: text });
 
-const info = { id: uuid, name: text, latest: versionNumber };
-const projectInfo = object<ProjectInfo>(info);
-const project = object<Project>({ ...info, version: object({ n: versionNumber, source: text }) });
+type Sent<T extends ProjectInfo> = Omit<T, "kind"> & { kind?: ProjectKind | null };
+/** A server from before robot projects leaves the kind out: all its projects are subsystems. */
+const info = { id: uuid, name: text, latest: versionNumber, kind: maybe(oneOf<ProjectKind>("subsystem", "robot")) };
+const projectInfo = object<Sent<ProjectInfo>>(info);
+const project = object<Sent<Project>>({ ...info, version: object({ n: versionNumber, source: text }) });
+const withKind = <T extends ProjectInfo>(data: Sent<T>): T => ({ ...data, kind: data.kind ?? "subsystem" }) as T;
 
 interface Connection {
   /** The plugin's number for it, once it is open. */
@@ -332,14 +339,15 @@ export class ServerClient {
   /** How much of the plans is used. The server answers at once with what it read last. */
   usage = (): Promise<Plan[]> => this.#request(list(plan), "/usage");
 
-  projects = (): Promise<ProjectInfo[]> => this.#request(list(projectInfo), "/projects");
+  projects = async (): Promise<ProjectInfo[]> =>
+    (await this.#request(list(projectInfo), "/projects")).map((data) => withKind<ProjectInfo>(data));
 
   /** With its newest version, or with version `n`. */
-  project = (id: string, n?: number): Promise<Project> =>
-    this.#request(project, `/projects/${encodeURIComponent(id)}${n === undefined ? "" : `?version=${n}`}`);
+  project = async (id: string, n?: number): Promise<Project> =>
+    withKind<Project>(await this.#request(project, `/projects/${encodeURIComponent(id)}${n === undefined ? "" : `?version=${n}`}`));
 
-  createProject = (name: string): Promise<Project> =>
-    this.#request(project, "/projects", { name, kind: "subsystem" });
+  createProject = async (name: string, kind: ProjectKind): Promise<Project> =>
+    withKind<Project>(await this.#request(project, "/projects", { name, kind }));
 
   /** Returns the number of the new version. The status is 409 if there is a newer one than the base. */
   async keep(projectId: string, version: { base_version: number; source: string; job_id?: string }): Promise<number> {

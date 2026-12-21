@@ -122,7 +122,7 @@ export class FakeServer {
   /** `null`: a server that does not know this address. */
   usage: unknown = plansNow();
   /** Each project's versions, oldest first. */
-  projects: { id: string; name: string; versions: string[] }[] = [];
+  projects: { id: string; name: string; kind?: "subsystem" | "robot"; versions: string[] }[] = [];
   /** Messages from the app, in order. */
   received: ClientMessage[] = [];
   /** Requests from the app, such as "GET /models". */
@@ -398,10 +398,10 @@ export class FakeServer {
 
   #answer(method: string, path: string, body: any, search: string): Response {
     const [, root, id, part] = path.split("/");
-    const info = ({ id, name, versions }: (typeof this.projects)[number]) => ({
+    const info = ({ id, name, kind = "subsystem", versions }: (typeof this.projects)[number]) => ({
       id,
       name,
-      kind: "subsystem",
+      kind,
       latest: versions.length,
     });
     if (root === "models") return json(200, this.models);
@@ -411,7 +411,9 @@ export class FakeServer {
     let project = this.projects.find((project) => project.id === id);
     if (root === "projects" && !id) {
       if (!body.name.trim()) return json(400, { error: "The project needs a name." });
-      project = { id: crypto.randomUUID(), name: body.name.trim(), versions: ["start design"] };
+      const kind = body.kind === "robot" ? "robot" : "subsystem";
+      const first = kind === "robot" ? '{"robot": 1, "items": []}' : "start design";
+      project = { id: crypto.randomUUID(), name: body.name.trim(), kind, versions: [first] };
       this.projects.push(project);
     }
     if (!project) return json(404, { error: "No such project." });
