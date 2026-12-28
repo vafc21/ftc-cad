@@ -3,6 +3,7 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import type { InvokeOptions } from "@tauri-apps/api/core";
 import type { Report } from "./lib/engine";
 import { type ClientMessage, type JobProposal, type ServerMessage, parseClientMessage } from "./lib/protocol";
+import type { Part, PartFile } from "./lib/parts";
 import type { Settings } from "./lib/settings";
 import { type Position, normalizeCode } from "./lib/team";
 
@@ -59,6 +60,27 @@ export function plansNow() {
     { cli: "codex", label: "GPT", ...checked, limits: [week(null, 12)] },
   ];
 }
+
+/** A vendor's part as the stand-in knows it. `offers`: the files it gets from the vendor when the part is fetched. */
+export type FakePart = Part & { offers: PartFile[] };
+export const CHANNEL: FakePart = {
+  key: "gobilda:1120-series-u-channel-11-hole-288mm-length",
+  vendor: "gobilda",
+  name: "1120 Series U-Channel (11 Hole, 288 mm Length)",
+  sku: "1120-0011-0288",
+  url: "https://www.gobilda.com/1120-series-u-channel-11-hole-288mm-length/",
+  files: [],
+  offers: [{ name: "1120-0011-0288.STEP", file: "c1".repeat(32), bytes: 412_000 }],
+};
+export const CORE_HEX: FakePart = {
+  key: "rev:rev-41-1300",
+  vendor: "rev",
+  name: "Core Hex Motor",
+  sku: "REV-41-1300",
+  url: "https://www.revrobotics.com/rev-41-1300/",
+  files: [],
+  offers: [{ name: "REV-41-1300.STEP", file: "c2".repeat(32), bytes: 988_000 }],
+};
 
 export const CLAW = "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85";
 export const ARM = "1c8fad4b-63e2-4a9f-b7c5-8d3eaf204b96";
@@ -123,6 +145,10 @@ export class FakeServer {
   usage: unknown = plansNow();
   /** Each project's versions, oldest first. */
   projects: { id: string; name: string; kind?: "subsystem" | "robot"; versions: string[] }[] = [];
+  /** The vendors' parts that it finds, fetched ones newest first. `null`: a server from before the parts library. */
+  parts: FakePart[] | null = [CHANNEL, CORE_HEX];
+  /** How many parts it says can be searched. */
+  partCounts = { gobilda: 2422, rev: 1090 };
   /** Messages from the app, in order. */
   received: ClientMessage[] = [];
   /** Requests from the app, such as "GET /models". */
@@ -396,6 +422,33 @@ export class FakeServer {
     return json(200, {});
   }
 
+  /** `/parts/search` finds parts with every word; `/parts/fetch` gets the files of one, by its key, number or page. */
+  #answerParts(what: string, body: any, search: URLSearchParams): Response {
+    const parts = this.parts!;
+    const shown = ({ offers: _, ...part }: FakePart): Part => part;
+    if (what === "fetch") {
+      const part = parts.find(({ key, sku, url }) => (body.key ? key === body.key : [sku, url].includes(body.text)));
+      if (!part) return json(404, { error: `No part has the number ${body.text}.` });
+      if (part.offers.length === 0) return json(502, { error: "This part's page has no STEP file." });
+      const fetched = { ...part, files: part.offers };
+      this.parts = [fetched, ...parts.filter((other) => other !== part)];
+      return json(200, shown(fetched));
+    }
+    const words = search.get("q")!.toLowerCase().split(/\s+/).filter(Boolean);
+    const vendor = search.get("vendor");
+    const found = parts.filter(
+      (part) =>
+        (!vendor || part.vendor === vendor) &&
+        (words.length > 0 ? words.every((word) => `${part.name} ${part.sku}`.toLowerCase().includes(word)) : part.files.length > 0),
+    );
+    const list = (id: "gobilda" | "rev", label: string) => ({ vendor: id, label, count: this.partCounts[id], read_on: "2026-12-27" });
+    return json(200, {
+      results: found.slice(0, Number(search.get("limit"))).map(shown),
+      total: found.length,
+      catalogue: [list("gobilda", "goBILDA"), list("rev", "REV")],
+    });
+  }
+
   #answer(method: string, path: string, body: any, search: string): Response {
     const [, root, id, part] = path.split("/");
     const info = ({ id, name, kind = "subsystem", versions }: (typeof this.projects)[number]) => ({
@@ -407,6 +460,8 @@ export class FakeServer {
     if (root === "models") return json(200, this.models);
     if (root === "usage" && this.usage !== null) return json(200, this.usage);
     if (root === "usage") return json(404, { error: "There is nothing at this address." });
+    if (root === "parts" && this.parts) return this.#answerParts(id, body, new URLSearchParams(search));
+    if (root === "parts") return json(404, { error: "There is nothing at this address." });
     if (root === "projects" && !id && method === "GET") return json(200, this.projects.map(info));
     let project = this.projects.find((project) => project.id === id);
     if (root === "projects" && !id) {

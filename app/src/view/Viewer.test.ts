@@ -570,3 +570,37 @@ test("a model the view refused is not read again", async () => {
   }
   expect(details).toHaveBeenCalledTimes(1);
 });
+
+// ---- a part that was just added ----
+
+test("reveal moves back, looking the same way, only when the item isn't wholly in view", async () => {
+  await viewer.show([item("robot", plate)]);
+  await frames(2);
+  await drag(0, 120, 40); // the user turned it
+  const alone = edges();
+  // Beside it and in view: the camera stays.
+  await viewer.show([item("robot", plate), item("near", plate, { at: [0, 0, 8] })]);
+  await frames(2);
+  const before = edges();
+  viewer.reveal("near");
+  await frames(2);
+  expect(edges()).toEqual(before);
+
+  // Less than twice as large in all, so show alone doesn't fit it again, and part of it is outside.
+  await viewer.show([item("robot", plate), item("beside", plate, { at: [58, 0, 0] })]);
+  await frames(2);
+  const cut = edges();
+  expect(Math.max(cut.x + cut.width / 2, 800 - (cut.x - cut.width / 2))).toBeGreaterThan(796); // up to an edge of the view
+  viewer.reveal("beside");
+  await frames(2);
+  const seen = edges();
+  expect(seen.x - seen.width / 2).toBeGreaterThan(5);
+  expect(seen.x + seen.width / 2).toBeLessThan(795);
+  expect(seen.width).toBeGreaterThan(400);
+  // From the same side: the robot alone still has the shape it had.
+  await viewer.show([item("robot", plate)]);
+  await frames(2);
+  const again = edges();
+  expect(again.width / again.height).toBeCloseTo(alone.width / alone.height, 1);
+  viewer.reveal("gone"); // not there: nothing happens
+});

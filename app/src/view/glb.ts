@@ -69,7 +69,7 @@ interface Gltf {
   }[];
   meshes: { primitives: Primitive[] }[];
   materials?: { pbrMetallicRoughness?: { baseColorFactor?: number[] } }[];
-  accessors: { bufferView: number; byteOffset?: number; componentType: number; count: number }[];
+  accessors: { bufferView: number; byteOffset?: number; componentType: number; count: number; min?: number[]; max?: number[] }[];
   bufferViews: { buffer: number; byteOffset?: number; byteStride?: number }[];
 }
 
@@ -86,14 +86,51 @@ const isFace = ({ mode = 4 }: Primitive) => mode === 4;
 const NUMBER_TYPES = { 5121: Uint8Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array };
 const FLOAT = 5126;
 
-/** Throws `TOO_BIG`, or any other error if the file is broken. */
-export function readGlb(glb: ArrayBuffer, limits: Limits = DESIGN_LIMITS): Part[] {
-  // A header of 12 bytes, then two chunks: the description as JSON, and the numbers. Each begins
-  // with its length and its kind.
+/**
+ * The model's description, and where its numbers start. After a header of 12 bytes the file has two chunks: the
+ * description as JSON, and the numbers. Each begins with its length and its kind.
+ */
+function describe(glb: ArrayBuffer, limits: Limits): { gltf: Gltf; numbersStart: number } {
   const jsonBytes = new DataView(glb).getUint32(12, true);
   if (jsonBytes > limits.jsonBytes) throw TOO_BIG;
   const gltf: Gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(glb, 20, jsonBytes)));
-  const numbersStart = 20 + jsonBytes + 8;
+  return { gltf, numbersStart: 20 + jsonBytes + 8 };
+}
+
+/**
+ * The box around a model in mm with Z up, from its description alone: each face's smallest and largest numbers stand
+ * there, so nothing else of a big file is read. `null` if it doesn't say, or can't be read.
+ */
+export function boxOf(glb: ArrayBuffer, limits: Limits = FILE_LIMITS): THREE.Box3 | null {
+  try {
+    const { gltf } = describe(glb, limits);
+    const boxes = new Map<number, THREE.Box3>();
+    const all = new THREE.Box3();
+    for (const { mesh, place } of usedMeshes(gltf, limits)) {
+      let box = boxes.get(mesh);
+      if (!box) {
+        box = new THREE.Box3();
+        for (const { attributes } of gltf.meshes[mesh].primitives.filter(isFace)) {
+          const { min, max } = gltf.accessors[attributes.POSITION];
+          if (!isCorner(min) || !isCorner(max)) return null;
+          box.expandByPoint(new THREE.Vector3(...min)).expandByPoint(new THREE.Vector3(...max));
+        }
+        boxes.set(mesh, box);
+      }
+      all.union(box.clone().applyMatrix4(place));
+    }
+    return all.isEmpty() ? null : all;
+  } catch {
+    return null; // the 3D view says what is wrong with it
+  }
+}
+
+const isCorner = (values: unknown): values is [number, number, number] =>
+  Array.isArray(values) && values.length === 3 && values.every(Number.isFinite);
+
+/** Throws `TOO_BIG`, or any other error if the file is broken. */
+export function readGlb(glb: ArrayBuffer, limits: Limits = DESIGN_LIMITS): Part[] {
+  const { gltf, numbersStart } = describe(glb, limits);
 
   /** The numbers of an accessor, `size` for each item. */
   function numbers(index: number, size: number) {

@@ -11,6 +11,7 @@ interface OneModel {
   onRefused: (error: EngineError) => void;
   items?: never;
   onPlaced?: never;
+  reveal?: never;
 }
 
 /** Several models at their places. Keep `items` the same array while nothing in it changes. */
@@ -18,6 +19,8 @@ interface Placed {
   items: ViewItem[];
   /** The view now shows these items, except those it refused. */
   onPlaced: (shown: Shown) => void;
+  /** The item that was just added, which the view makes sure to show. */
+  reveal?: string | null;
   glb?: never;
   onShown?: never;
   onRefused?: never;
@@ -32,10 +35,11 @@ type Props = (OneModel | Placed) & {
 
 const HELP = "3D view. Arrow keys move, Shift and arrow keys turn, plus and minus zoom.";
 
-export function ModelView({ glb = null, onShown, onRefused, items, onPlaced, hasHelp = false, onTurned }: Props) {
+export function ModelView({ glb = null, onShown, onRefused, items, onPlaced, reveal = null, hasHelp = false, onTurned }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [viewer, setViewer] = useState<Viewer | null>(null);
   const [problem, setProblem] = useState<"lost" | "none" | null>(null);
+  const lastShow = useRef<Promise<Shown> | null>(null);
 
   useEffect(() => {
     // A canvas of its own for each viewer, because a viewer uses its canvas up.
@@ -76,9 +80,14 @@ export function ModelView({ glb = null, onShown, onRefused, items, onPlaced, has
   useEffect(() => {
     if (!viewer || !items) return;
     let isCurrent = true;
-    void viewer.show(items).then((shown) => isCurrent && onPlaced?.(shown));
+    lastShow.current = viewer.show(items);
+    void lastShow.current.then((shown) => isCurrent && onPlaced?.(shown));
     return () => void (isCurrent = false);
   }, [viewer, items, onPlaced]);
+
+  useEffect(() => {
+    if (viewer && reveal !== null) void lastShow.current?.then(() => viewer.reveal(reveal));
+  }, [viewer, reveal]);
 
   const hasModel = glb !== null || (items?.length ?? 0) > 0;
   return (

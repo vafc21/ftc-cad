@@ -9,6 +9,7 @@ import {
   uuid,
   versionNumber,
 } from "./protocol";
+import { type Part, type PartAsk, type PartSearch, type Vendor, isPart, isPartSearch } from "./parts";
 import { type Check, flag, list, maybe, number, object, oneOf, text, whole } from "./shape";
 import { type Laptop, type Me, type Member, type NewCode, POSITIONS, type Position } from "./team";
 import type { Limit, Plan } from "./usage";
@@ -91,6 +92,8 @@ const WAITS_MS = [1, 2, 4, 8, 15].map((seconds) => seconds * 1000);
 /** A connection that ends sooner counts as a failed try. */
 const WORKED_MS = 10_000;
 const ANSWER_MS = 20_000;
+/** For a part the server gets from its vendor, which it asks slowly: up to 90 seconds, and the way back. */
+const FETCH_PART_MS = 100_000;
 /** The server sends a ping every 20 seconds. */
 const SILENCE_MS = 50_000;
 const MAX_ERROR = 300;
@@ -355,6 +358,18 @@ export class ServerClient {
     return (await this.#request(object({ n: versionNumber }), path, version)).n;
   }
 
+  // ---- the vendors' parts (lib/parts.ts) ----
+
+  /** The parts that match, best first; for an empty text, those the team has, newest first. 404: an older server. */
+  async searchParts(typed: string, vendor: Vendor | null): Promise<PartSearch> {
+    const asks = new URLSearchParams({ q: typed, ...(vendor && { vendor }), limit: "50" });
+    const found = await this.#request(isPartSearch, `/parts/search?${asks}`);
+    return { ...found, results: found.results.map(withSku) };
+  }
+
+  /** The part with its files, which the server gets from the vendor the first time. */
+  fetchPart = async (ask: PartAsk): Promise<Part> => withSku(await this.#request(isPart, "/parts/fetch", ask, FETCH_PART_MS));
+
   // ---- this laptop's person, and the team; every change is a POST ----
 
   /** This laptop's person, with their laptops and their waiting code. */
@@ -417,9 +432,9 @@ export class ServerClient {
   }
 
   /** A 401 means this laptop's key is bad, so the connection ends too. */
-  async #request<T>(check: Check<T>, path: string, body?: object): Promise<T> {
+  async #request<T>(check: Check<T>, path: string, body?: object, answerMs = ANSWER_MS): Promise<T> {
     try {
-      return await request(this.#url, this.#key, check, path, body);
+      return await request(this.#url, this.#key, check, path, body, asServerError, answerMs);
     } catch (error) {
       if (error instanceof ServerError && error.status === 401 && this.status !== "bad_key") this.#lost("bad_key");
       throw error;
@@ -516,6 +531,9 @@ export class ServerClient {
   }
 }
 
+/** The server may leave out a number it doesn't know. */
+const withSku = (part: Part): Part => ({ ...part, sku: part.sku ?? null });
+
 const person = (id: string) => `/team/people/${encodeURIComponent(id)}`;
 
 // ---- requests ----
@@ -525,7 +543,7 @@ type Refuse = (status: number, said: string, data: unknown, isPassing?: boolean)
 const asServerError: Refuse = (status, said, _, isPassing) => new ServerError(status, said, isPassing);
 
 /**
- * Only over a safe way, with no proxy and no redirect, given up after 20 seconds. `key` goes in the
+ * Only over a safe way, with no proxy and no redirect, given up after `answerMs`. `key` goes in the
  * `Authorization` header only; without one, none is sent. Rejects with what `refuse` makes.
  */
 async function request<T>(
@@ -535,9 +553,10 @@ async function request<T>(
   path: string,
   body?: object,
   refuse = asServerError,
+  answerMs = ANSWER_MS,
 ): Promise<T> {
   const giveUp = new AbortController();
-  const timer = setTimeout(() => giveUp.abort(), ANSWER_MS);
+  const timer = setTimeout(() => giveUp.abort(), answerMs);
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (key !== null) headers.Authorization = `Bearer ${key}`;
   let status: number;

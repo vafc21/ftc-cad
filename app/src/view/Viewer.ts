@@ -234,6 +234,23 @@ export class Viewer {
     this.#fit(FIRST_DIRECTION);
   }
 
+  /** For an item that was just added: if it isn't wholly in view, moves back so that all is, looking the same way. */
+  reveal(key: string): void {
+    const box = this.#placed.get(key)?.box;
+    if (box && !this.#sees(box)) this.#fit(this.#direction());
+  }
+
+  #sees({ min, max }: THREE.Box3): boolean {
+    this.#resize();
+    this.#camera.updateMatrixWorld();
+    const corners = [min.x, max.x].flatMap((x) => [min.y, max.y].flatMap((y) => [min.z, max.z].map((z) => new THREE.Vector3(x, y, z))));
+    return corners.every((corner) => {
+      const isBehind = corner.clone().applyMatrix4(this.#camera.matrixWorldInverse).z >= 0;
+      const { x, y } = corner.project(this.#camera);
+      return !isBehind && Math.abs(x) <= 1 && Math.abs(y) <= 1;
+    });
+  }
+
   /** From the model towards the camera. */
   #direction(): THREE.Vector3 {
     return this.#camera.position.clone().sub(this.#controls.target).normalize();
