@@ -3,7 +3,7 @@ import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from
 import { isMesh, leftOutWhy } from "../lib/cadFiles";
 import { type ExportState, toEngineError } from "../lib/engine";
 import { count, fileName, sides } from "../lib/format";
-import { MAX_ITEMS, type RobotItem, UNREADABLE, itemName } from "../lib/robot";
+import { type RobotItem, UNREADABLE, itemName } from "../lib/robot";
 import { type ExportItem, STAGE_WORDS, type Stage, exportRobot } from "../lib/robotFiles";
 import type { ProjectInfo } from "../lib/serverClient";
 import type { PartsLibrary as Library } from "../state/parts";
@@ -388,7 +388,7 @@ export const RobotDesign = memo(function RobotDesign({
         )}
       </main>
       {parts && isPartsOpen && (
-        <PartsLibrary library={parts} why={why} whyOffline={whyOffline} isFull={doc.items.length >= MAX_ITEMS} items={doc.items}
+        <PartsLibrary library={parts} why={why} whyOffline={whyOffline} items={doc.items}
           picked={picked} onClose={closeParts} />
       )}
 

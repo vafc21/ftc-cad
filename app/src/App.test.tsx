@@ -1047,6 +1047,31 @@ test("Cancel goes back to the project before, and leaves nothing on the server o
   expect(page.getByRole("alert").query()).toBeNull();
 });
 
+test("a file dropped on a robot that is importing is told to wait, and one dropped after that is taken", async () => {
+  const converted = cadFile();
+  await robotOpened();
+  await vi.waitFor(() => expect(Object.keys(dragListeners)).toHaveLength(4));
+  const drops = document.getElementsByClassName("drop");
+  const next = "C:\\robots\\claw arm.step";
+  dragged("drop");
+  await expect.element(page.getByText(/^(Copying|Reading) the file/)).toBeVisible();
+  dragged("enter", [next]);
+  await vi.waitFor(() => expect(drops[0]).toHaveTextContent('Add to RobotWait until "Robot 12-20-26" is added.'));
+  dragged("drop", [next]);
+  await expect.element(page.getByRole("alert")).toHaveTextContent('Wait until "Robot 12-20-26" is added.');
+  expect(importRobotFile).toHaveBeenCalledOnce();
+
+  // The whole window is drawn again while it goes on, and not when it ends.
+  await page.getByRole("button", { name: "Settings" }).click();
+  await userEvent.keyboard("{Escape}");
+  converted.resolve(FILE_REPORT);
+  await expect.element(shownItem).toBeVisible();
+  dragged("enter", [next]);
+  await vi.waitFor(() => expect(drops[0]).toHaveTextContent("Add to Robotclaw arm"));
+  dragged("drop", [next]);
+  await vi.waitFor(() => expect(importRobotFile).toHaveBeenLastCalledWith({ path: next }));
+});
+
 test("a file that can't be read leaves no project and says why where the user was", async () => {
   const converted = cadFile();
   await opened();

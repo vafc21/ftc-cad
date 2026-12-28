@@ -383,6 +383,26 @@ test("more files than a robot can hold are refused", async () => {
   expect(files.importRobotFile).not.toHaveBeenCalled();
 });
 
+test("a subsystem doesn't go into a full robot either", async () => {
+  const full = Array.from({ length: 200 }, (_, i) => file(`3f2b6c1e-8d4a-4e7b-9c2d-${String(i).padStart(12, "0")}`, SHA_B));
+  editor.open(version(1, robot(...full)));
+  await editor.addSubsystem({ id: INTAKE, name: "Intake", latest: 7, kind: "subsystem" });
+  expect(state().doc.items).toHaveLength(200); // the server refuses a longer list
+  expect(state().notice).toEqual({ text: "A robot can have at most 200 items.", isProblem: true });
+});
+
+test("a second import while one runs is told to wait", async () => {
+  editor.open(version(1, robot()));
+  const converting = deferred<FileReport>();
+  files.convertRobotFile.mockImplementationOnce(() => converting.promise);
+  const first = editor.importFile("/arm.step");
+  expect(await editor.importFile("/claw.step")).toBe("failed");
+  expect(state()).toMatchObject({ notice: { text: 'Wait until "arm" is added.', isProblem: true }, importing: { name: "arm" } });
+  converting.resolve(REPORT);
+  expect(await first).toBe("added");
+  expect(files.importRobotFile).toHaveBeenCalledOnce();
+});
+
 test("an import that no longer fits, because parts came meanwhile, adds nothing", async () => {
   const full = Array.from({ length: 199 }, (_, i) => file(`3f2b6c1e-8d4a-4e7b-9c2d-${String(i).padStart(12, "0")}`, SHA_B));
   editor.open(version(1, robot(...full)));

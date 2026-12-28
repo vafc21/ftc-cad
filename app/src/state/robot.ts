@@ -11,7 +11,6 @@ import {
   EMPTY_ROBOT,
   LIMIT_DEG,
   LIMIT_MM,
-  MAX_ITEMS,
   type RobotDoc,
   type RobotItem,
   UNREADABLE,
@@ -19,6 +18,7 @@ import {
   fileItem,
   parseRobot,
   subsystemItem,
+  whyNoRoom,
   writeRobot,
 } from "../lib/robot";
 import type { FileReport, Imported, Stage, Unit } from "../lib/robotFiles";
@@ -60,7 +60,6 @@ export interface RobotDeps {
 /** How an import ended. After "failed", the notice says why. */
 export type ImportEnd = "added" | "cancelled" | "failed";
 
-const TOO_MANY = { text: `A robot can have at most ${MAX_ITEMS} items.`, isProblem: true };
 const UNIT_NAMES: Record<Unit, string> = { mm: "millimetres", in: "inches", m: "metres" };
 
 /** What a view shows: the same for two items of one file, or of one subsystem version. */
@@ -70,6 +69,9 @@ const isPlace = (values: Vec3, limit: number) =>
   values.length === 3 && values.every((n) => Number.isFinite(n) && -limit <= n && n <= limit);
 
 const nameWithEnding = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+/** Why nothing else can be added while a file of this name is imported. */
+export const waitFor = (name: string) => `Wait until "${name}" is added.`;
 
 /** Errors of the server's requests are told in its words. */
 const asEngineError = (error: unknown): EngineError =>
@@ -153,14 +155,16 @@ export class RobotEditor {
 
   /**
    * Copies CAD files into this laptop's store, converts them and adds them at the origin, unkept: all of them, or
-   * none if one can't be read. One import at a time: a second one does nothing.
+   * none if one can't be read. One import at a time: a second one is told to wait.
    */
   importFiles(paths: string[]): Promise<ImportEnd> {
-    if (paths.length === 0 || (this.#import && !this.#import.isCancelled)) return Promise.resolve("cancelled");
+    if (paths.length === 0) return Promise.resolve("cancelled");
     const refused = paths.find((path) => whyUnreadable(path) !== null);
     if (refused !== undefined) return this.#refuse(paths, refused, whyUnreadable(refused)!);
-    if (this.#state.doc.items.length + paths.length > MAX_ITEMS) {
-      this.#set({ notice: TOO_MANY });
+    const { importing, doc } = this.#state;
+    const why = importing ? waitFor(importing.name) : whyNoRoom(doc.items, paths.length);
+    if (why !== null) {
+      this.#set({ notice: { text: why, isProblem: true } });
       return Promise.resolve("failed");
     }
     const run: ImportRun = { isCancelled: false, stop: new AbortController() };
@@ -207,8 +211,9 @@ export class RobotEditor {
         added.push([item.id, report]);
       }
       if (run.isCancelled) return "cancelled";
-      if (this.#state.doc.items.length + items.length > MAX_ITEMS) { // parts came from the library meanwhile
-        this.#set({ notice: TOO_MANY });
+      const why = whyNoRoom(this.#state.doc.items, items.length); // parts came from the library meanwhile
+      if (why !== null) {
+        this.#set({ notice: { text: why, isProblem: true } });
         return "failed";
       }
       this.#set({ notice: noticeOf(added), ...this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, ...items] }) });
@@ -259,7 +264,9 @@ export class RobotEditor {
 
   /** At the origin, with the project's latest kept version. */
   addSubsystem(project: ProjectInfo): Promise<void> {
-    this.#set(this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, subsystemItem(project)] }));
+    const why = whyNoRoom(this.#state.doc.items);
+    if (why !== null) this.#set({ notice: { text: why, isProblem: true } });
+    else this.#set(this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, subsystemItem(project)] }));
     return this.#queue;
   }
 

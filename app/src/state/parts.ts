@@ -21,7 +21,7 @@ import {
   partItemName,
   searchText,
 } from "../lib/parts";
-import { MAX_ITEMS, type Vec3, fileItem } from "../lib/robot";
+import { type Vec3, fileItem, whyNoRoom } from "../lib/robot";
 import { STAGE_WORDS, type Stage } from "../lib/robotFiles";
 import { ServerError } from "../lib/serverClient";
 import { list } from "../lib/shape";
@@ -109,7 +109,6 @@ export const SEARCH_WAIT_MS = 250;
 /** A part that goes on sooner doesn't say that it waits. */
 const WAITS_MS = 300;
 
-export const ROBOT_FULL = `This robot has ${MAX_ITEMS} items, the most it can have. Remove one first.`;
 const NO_FILE = "The server has no STEP file of this part.";
 
 /** What the screen says of a part on its way. */
@@ -338,7 +337,8 @@ export class PartsLibrary {
   /** Into the robot, where it is seen, and picked, so that its place can be typed. */
   #place(part: Part, file: PartFile, view: ItemView & { step: "shown" }): void {
     const { doc, views } = this.#editor.getState();
-    if (doc.items.length >= MAX_ITEMS) throw new ServerError(400, ROBOT_FULL);
+    const why = whyNoRoom(doc.items);
+    if (why !== null) throw new ServerError(400, why);
     const there = doc.items.flatMap((item): Box[] => {
       const shown = views[item.id];
       const box = shown?.step === "shown" ? this.#boxOf(shown.glb) : null;

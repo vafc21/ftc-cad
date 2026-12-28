@@ -22,9 +22,9 @@ import { laptopNameFor } from "./lib/team";
 import { Updates, openReleasePage } from "./lib/updates";
 import { CadStart, OPENING } from "./state/cadStart";
 import { partsOf } from "./state/parts";
-import { RobotEditor } from "./state/robot";
+import { RobotEditor, waitFor } from "./state/robot";
 import { type SessionState, isBusy, shownSource } from "./state/session";
-import { Workspace, type WorkspaceState, openSession, whyNoServer, whyNotHere, whyNotStart } from "./state/workspace";
+import { Workspace, openSession, whyNoServer, whyNotHere, whyNotStart } from "./state/workspace";
 
 /** Shown as long as no project is open. */
 const EXAMPLE = { id: "local", name: "Example plate", source: plate };
@@ -100,6 +100,8 @@ export function App() {
   const loading = state.url === undefined;
   const robotId = session && state.projects.some(({ id, kind }) => id === session.project.id && kind === "robot") ? session.project.id : null;
   const robot = robotId === null ? null : robotOf(robots, robotId, workspace);
+  /** What the robot imports now. The rest of its state is only for its own screen. */
+  const importing = useSyncExternalStore(robot?.subscribe ?? hearNothing, () => robot?.getState().importing?.name ?? null);
   const getLatest = useCallback(() => workspace.getLatest(), [workspace]);
 
   // The robot shows the kept version the workspace has, but never over a change that isn't kept: Keep then
@@ -275,7 +277,7 @@ export function App() {
         </div>
       )}
       <DropTargets
-        robot={robot && { name: session!.project.name, why: whyNotAdd(state, robot) }}
+        robot={robot && { name: session!.project.name, why: whyNotHere(state, "change_robot") ?? (importing === null ? null : waitFor(importing)) }}
         whyNotNew={whyNoStart}
         onAdd={(paths) => void robot?.importFiles(paths).catch((error: unknown) => console.error(error))}
         onNew={startFrom}
@@ -343,11 +345,8 @@ function robotOf(robots: Map<string, RobotEditor>, id: string, workspace: Worksp
 const editorOf = (id: string, workspace: Workspace) =>
   new RobotEditor(id, { files: robotFiles, projectVersion: workspace.projectVersion, keep: workspace.keepRobot, now: Date.now });
 
-/** Why files can't be added to the open robot now, or `null`. */
-function whyNotAdd(state: WorkspaceState, robot: RobotEditor): string | null {
-  const { importing } = robot.getState();
-  return whyNotHere(state, "change_robot") ?? (importing && `Wait until "${importing.name}" is added.`);
-}
+/** For `useSyncExternalStore`, while no robot is open. */
+const hearNothing = () => () => {};
 
 /** The release page, in the browser. */
 function download(version: string): void {

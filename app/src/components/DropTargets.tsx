@@ -22,6 +22,8 @@ interface Props {
 
 const DIALOG_OPEN = "Finish what is open in front first, then drop the file.";
 
+const DROPPED_BEHIND = "Nothing was opened, because something else was open in front. Drop the file again.";
+
 const isDialogOpen = () => document.querySelector("dialog[open]") !== null;
 const whyRefused = (paths: string[]) => paths.map(whyUnreadable).find((why) => why !== null) ?? null;
 
@@ -55,8 +57,8 @@ export function DropTargets({ robot, whyNotNew, onAdd, onNew, onRefused }: Props
     const at = Math.min(targets.length - 1, Math.max(0, Math.floor((event.x / innerWidth) * targets.length)));
     if (event.type === "over") return setDrag({ paths: event.paths, at });
     setDrag(null);
-    if (isDialogOpen()) return; // nobody would see what came of it
-    const why = whyRefused(event.paths) ?? targets[at].why;
+    // Over an open dialog nobody would see what came of it. This is seen once it is closed.
+    const why = isDialogOpen() ? DROPPED_BEHIND : (whyRefused(event.paths) ?? targets[at].why);
     if (why !== null) onRefused(why);
     else targets[at].take(event.paths);
   }
