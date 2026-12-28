@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import faulthandler
 import logging
 import os
 import re
@@ -70,7 +71,12 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
                 log.info("A job runs, so the server does not stop for an update.")
                 return
             log.info("No job runs: the server stops for an update.")
-            asyncio.get_running_loop().call_later(UPDATE_STOP_S, os._exit, 0)   # only if something hangs
+            # Only if something hangs. The loop may be gone by then, and a thread may keep Python's lock, so this timer
+            # is one that needs neither. It writes where each thread is (never what it reads) and ends the process
+            # with exit code 1: then systemd starts the server again, whatever became of the update. With 0 only the
+            # updater would, and it may have given up by then: it counts from its question, which a server that
+            # hangs can hear late.
+            faulthandler.dump_traceback_later(UPDATE_STOP_S, exit=True)
             stop.set()
 
         asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, stop_for_update)

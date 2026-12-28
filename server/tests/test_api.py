@@ -1159,6 +1159,41 @@ async def test_an_update_stops_the_server_only_when_no_job_runs(tmp_path):
     assert "No job runs: the server stops for an update." in command.log
 
 
+HANGS = """import re, sys, threading, time
+import ftccad_server.app as app_module
+from ftccad_server import admin
+from ftccad_server.config import Settings
+from pathlib import Path
+hang = {{"a thread that goes on": lambda: time.sleep(60),
+        "a thread that keeps Python's lock": lambda: re.match("(a|aa)+$", "a" * 60 + "b")}}[{what!r}]
+real = app_module.serve
+async def serve(app, settings, stop):
+    await real(app, settings, stop)
+    threading.Thread(target=hang).start()   # as one that still reads what a shop sent
+app_module.serve = serve
+admin.UPDATE_STOP_S = 1
+admin.run_server(Settings(Path({data!r}), "127.0.0.1", {port}, {mcp}), {{}}, None)
+"""
+
+
+@pytest.mark.parametrize("what", ["a thread that goes on", "a thread that keeps Python's lock"])
+async def test_a_server_that_hangs_when_it_stops_for_an_update_ends_and_is_started_again(tmp_path, what):
+    """Its port is closed by then, so nothing may keep it: not a thread, although the event loop is gone. Exit code 1 is
+    a failure for systemd, which starts it again (Restart=on-failure), also if the updater has given up waiting."""
+    script = HANGS.format(what=what, data=str(tmp_path / "data"), port=free_port(), mcp=free_port())
+    process = await asyncio.create_subprocess_exec(sys.executable, "-c", script, stderr=asyncio.subprocess.PIPE)
+    try:
+        await process.stderr.readuntil(b"The server is running")
+        process.send_signal(signal.SIGUSR1)
+        log = await asyncio.wait_for(process.stderr.read(), 10)
+        assert await process.wait() == 1
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert b"the server stops for an update" in log and b"File \"<string>\", line " in log   # and where it hung
+
+
 async def test_a_new_reading_of_the_board_shows_without_a_restart(server, tmp_path, monkeypatch):
     updated = tmp_path / "models.json"
     monkeypatch.setattr(models_module, "UPDATED_FILE", updated)
