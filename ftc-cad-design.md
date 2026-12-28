@@ -159,20 +159,20 @@ So the laptop does all geometry and the Jetson stays light.
 
 Vlad picks a **model** and a **speed**. The speed is how hard the model is set to think: Quick (medium), Normal (high, the default) or Best (max). [Call] Each row shows rank, model, score, and the score's source and date. A model with no score shows "unranked", not a guess.
 
-**Only the newest models are listed.** [Vlad] That means the newest version of each line; older versions are hidden. On 2026-12-16 that is:
-- Claude: Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5
+**Only the newest models are listed.** [Vlad] That means the newest version of each line; older versions are hidden. On 2026-12-27 that is:
+- Claude: Fable 5.2, Opus 5.6, Sonnet 5.6, Haiku 5.5 (Opus 5.6 and Sonnet 5.6 need Claude Code 2.1.354 or newer)
 - GPT (from the list Vlad's own Codex login shows): 6.3 Astra, 6.2 Sol, 6.1 Terra, 6 Luna
 
 The Jetson checks for new versions daily. A new version replaces the old one in the list with a one-line notice. A job that is already running finishes on the model it started with.
 
-**The rank changes with the speed**, so the list re-sorts when the speed changes. Scores are from BenchCAD's Claude Code / Codex board, read 2026-12-15:
+**The rank changes with the speed**, so the list re-sorts when the speed changes. Scores are from BenchCAD's Claude Code / Codex board, read 2026-12-27:
 
 | # | Normal (high) | Score | # | Best (max) | Score |
 |---|---|---|---|---|---|
-| 1 | GPT-6.2 Sol | 0.640 | 1 | Claude Fable 5.2 | 0.835 |
-| 2 | Claude Fable 5.2 | about 0.609 | 2 | GPT-6.2 Sol | 0.731 |
-| 3 | Claude Opus 5.5 | 0.297 | 3 | Claude Opus 5.5 | 0.653 |
-| 4 | Claude Sonnet 5.5 | 0.165 | 4 | Claude Sonnet 5.5 | 0.609 |
+| 1 | Claude Opus 5.6 | about 0.790 | 1 | Claude Opus 5.6 | 0.914 |
+| 2 | Claude Sonnet 5.6 | about 0.708 | 2 | Claude Fable 5.2 | 0.835 |
+| 3 | GPT-6.2 Sol | 0.640 | 3 | Claude Sonnet 5.6 | 0.820 |
+| 4 | Claude Fable 5.2 | about 0.609 | 4 | GPT-6.2 Sol | 0.731 |
 | 5 | Claude Haiku 5.5 | 0.112 | 5 | Claude Haiku 5.5 | 0.229 |
 | New | GPT-6.3 Astra | no score yet | New | GPT-6.3 Astra | no score yet |
 

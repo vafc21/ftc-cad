@@ -131,7 +131,9 @@ program (Claude Code: the update of 2026-12-18), do this instead of the plain up
   `codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz`, both from the release `rust-vVERSION`
   (`gh api repos/openai/codex/releases/tags/rust-vVERSION` lists each file's digest).
   After Codex changes, run `ftccad-server doctor`: it fails if a new Codex feature is on that we
-  don't know (see below).
+  don't know (see below). After Claude Code changes, no job may run before the lockdown is proven on the new
+  version: stop the server before the install, run `ftccad-server doctor --live` after it, and start the server
+  only if all checks passed.
 
 ## People
 
@@ -188,7 +190,8 @@ it fails with a message saying to start the server once.
 
 Without `--live` (uses no plan): the address is the Jetson's Tailscale address; the database's layout;
 Claude's MCP settings (our tools, tool calls of up to 2000 seconds); free memory (warns below 1.5 GB
-and names what uses the most); the last backup; the versions of Claude Code (2.1.346 or newer) and
+and names what uses the most); the last backup; the versions of Claude Code (2.1.354 or newer, the
+first one whose `opus` and `sonnet` are Opus 5.6 and Sonnet 5.6) and
 Codex (0.177.1 or newer); that Codex's tool host `codex-code-mode-host` is beside the `codex` that
 run-cli starts (if not: run install.sh again); Codex's features with our `--disable` list (the shell must be off, and every
 feature that is on must be one we know); both logins (with a plan, never an API key); how much of each

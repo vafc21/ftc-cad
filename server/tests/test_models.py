@@ -1,4 +1,6 @@
 import json
+import re
+from pathlib import Path
 
 import pytest
 
@@ -7,7 +9,8 @@ from ftccad_server.admin import main
 from ftccad_server.config import ConfigError
 from ftccad_server.models import load_models, read_models
 
-SOURCE = {"name": "BenchCAD", "url": "https://benchcad.com/leaderboard", "read_on": "2026-12-15"}
+SOURCE = {"name": "BenchCAD", "url": "https://benchcad.com/leaderboard", "read_on": "2026-12-27"}
+BOARD = Path(__file__).parent / "fixtures" / "board" / "leaderboard.html"
 
 
 def entry(id="opus", **more):
@@ -31,24 +34,38 @@ def read(tmp_path):
 
 def test_the_list_is_the_one_in_the_design():
     assert [(m.cli, m.id, m.label) for m in load_models()] == [
-        ("claude", "fable", "Claude Fable 5.2"), ("claude", "opus", "Claude Opus 5.5"),
-        ("claude", "sonnet", "Claude Sonnet 5.5"), ("claude", "haiku", "Claude Haiku 5.5"),
+        ("claude", "fable", "Claude Fable 5.2"), ("claude", "opus", "Claude Opus 5.6"),
+        ("claude", "sonnet", "Claude Sonnet 5.6"), ("claude", "haiku", "Claude Haiku 5.5"),
         ("codex", "gpt-6.3-astra", "GPT-6.3 Astra"), ("codex", "gpt-6.2-sol", "GPT-6.2 Sol"),
         ("codex", "gpt-6.1-terra", "GPT-6.1 Terra"), ("codex", "gpt-6-luna", "GPT-6 Luna")]
 
 
 @pytest.mark.parametrize("effort, expected", [
-    ("high", {"gpt-6.2-sol": (1, 0.640), "fable": (2, 0.609), "opus": (3, 0.297),
-              "sonnet": (4, 0.165), "haiku": (5, 0.112)}),
-    ("max", {"fable": (1, 0.835), "gpt-6.2-sol": (2, 0.731), "opus": (3, 0.653),
-             "sonnet": (4, 0.609), "haiku": (5, 0.229)}),
+    ("high", {"opus": (1, 0.790), "sonnet": (2, 0.708), "gpt-6.2-sol": (3, 0.640), "fable": (4, 0.609),
+              "haiku": (5, 0.112)}),
+    ("max", {"opus": (1, 0.914), "fable": (2, 0.835), "sonnet": (3, 0.820), "gpt-6.2-sol": (4, 0.731),
+             "haiku": (5, 0.229)}),
     ("medium", {}),
 ])
 def test_the_ranks_are_the_ones_in_the_design(effort, expected):
     ranks = {m.id: m.ranks[effort] for m in load_models()}
     assert {id: (rank.rank, rank.score) for id, rank in ranks.items() if rank is not None} == expected
     assert len(ranks) == 8   # the others are there, as None
-    assert [id for id, rank in ranks.items() if rank and rank.about] == (["fable"] if effort == "high" else [])
+    assert [id for id, rank in ranks.items() if rank and rank.about] == (
+        ["fable", "opus", "sonnet"] if effort == "high" else [])
+
+
+def test_every_score_is_the_one_on_the_board_and_none_is_left_out():
+    """The table with a Harness column tests the models inside the two programs this server runs."""
+    [table] = [t for t in re.findall(r"(?s)<table>.*?</table>", BOARD.read_text()) if "<th>Harness</th>" in t]
+    board = {(name, effort, harness): (float(score), bool(about)) for name, effort, harness, about, score in re.findall(
+        r'<b>([^<]+) \((low|medium|high|xhigh|max)\)</b>.*?<td><b>([^<]+)</b></td>.*?<span class="lbt__v">(≈?)([0-9.]+)</span>', table)}
+    assert len(board) == 55
+    for model in load_models():
+        harness = {"claude": "Claude Code", "codex": "Codex"}[model.cli]
+        for effort in ("high", "max"):
+            rank = model.ranks[effort]
+            assert (rank and (rank.score, rank.about)) == board.get((model.label, effort, harness)), (model.label, effort)
 
 
 def test_only_the_newest_gpt_is_new_and_all_say_where_the_scores_are_from():

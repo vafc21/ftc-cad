@@ -138,7 +138,8 @@ def version(value: str) -> tuple[int, ...]:
 
 def test_the_pinned_versions_are_not_older_than_the_server_accepts():
     assert version(setting("versions.env", "CODEX_VERSION")) >= MIN_VERSIONS["codex"] >= (0, 177, 1)
-    assert version(setting("versions.env", "CLAUDE_VERSION")) >= MIN_VERSIONS["claude"]
+    # 2.1.354 is the first version whose `opus` and `sonnet` are the ones in models.json.
+    assert version(setting("versions.env", "CLAUDE_VERSION")) >= MIN_VERSIONS["claude"] >= (2, 1, 354)
 
 
 def test_the_pinned_python_is_one_the_server_takes():
@@ -163,7 +164,7 @@ def test_versions_are_pinned_in_one_place():
     install = text("install.sh")
     for name in ("UV_VERSION", "PYTHON_VERSION", "CLAUDE_VERSION", "CODEX_VERSION"):
         assert f"{name}=" not in install   # only read from versions.env
-    assert not re.search(r"\b2\.1\.346\b|\b0\.177\.1\b|\b3\.12\.\d+\b|\b0\.13\.16\b|[0-9a-f]{64}", install)
+    assert not re.search(r"\b2\.1\.358\b|\b0\.177\.1\b|\b3\.12\.\d+\b|\b0\.13\.16\b|[0-9a-f]{64}", install)
 
 
 # ---- install.sh --plan, with this computer's commands replaced ----
@@ -212,12 +213,12 @@ def test_plan_lists_every_change_and_changes_nothing(jetson):
     for needed in ("user ftccad:", "user ftccad-claude:", "user ftccad-codex:", "/opt/ftccad/python/bin",
                    "temporary folder", "/run/ftccad/claude", "/opt/ftccad/codex/current", "/opt/ftccad/claude/current",
                    "/opt/ftccad/empty/claude", "/var/lib/ftccad/data", "/var/lib/ftccad/backups", "/run/ftccad",
-                   "uv 0.13.16", "Python 3.12.16", "Codex 0.177.1", "Claude Code 2.1.346",
+                   "uv 0.13.16", "Python 3.12.16", "Codex 0.177.1", "Claude Code 2.1.358",
                    "rust-v0.177.1/codex-aarch64-unknown-linux-musl.tar.gz", "/etc/sudoers.d/ftccad",
                    "rust-v0.177.1/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
                    "/opt/ftccad/codex/0.177.1/codex-code-mode-host",
-                   "downloads.claude.ai/claude-code-releases/2.1.346/linux-arm64/claude",
-                   "/opt/ftccad/claude/2.1.346/claude", "/var/lib/ftccad-claude/.local/bin/claude", "/var/lib/ftccad-codex/.codex",
+                   "downloads.claude.ai/claude-code-releases/2.1.358/linux-arm64/claude",
+                   "/opt/ftccad/claude/2.1.358/claude", "/var/lib/ftccad-claude/.local/bin/claude", "/var/lib/ftccad-codex/.codex",
                    "ftccad ALL = (ftccad-claude, ftccad-codex) NOPASSWD: /opt/ftccad/bin/run-cli, /opt/ftccad/bin/stop-cli",
                    "/etc/systemd/system/ftccad-server.service", "ftccad-backup.timer", "/etc/ftccad/ftccad.env",
                    "/etc/ftccad/claude-mcp.json", "/usr/local/bin/ftccad-server", f"Tailscale address {TAILSCALE}",

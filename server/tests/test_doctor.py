@@ -31,7 +31,7 @@ GOOD_FEATURES = features(on=(*CODEX_ALLOWED_FEATURES, "unified_exec"),
                          off=[f for f in CODEX_DISABLED_FEATURES if f != "unified_exec"] + ["js_repl", "memories"])
 
 GOOD = {
-    ("claude", "--version"): (0, "2.1.346 (Claude Code)\n"),
+    ("claude", "--version"): (0, "2.1.358 (Claude Code)\n"),
     ("claude", "auth", "status"): (0, json.dumps({"loggedIn": True, "authMethod": "claude.ai", "email": EMAIL})),
     ("codex", "--version"): (0, "codex-cli 0.177.1\n"),
     ("codex", "login", "status"): (0, "Logged in using ChatGPT\n"),
@@ -147,9 +147,14 @@ async def test_codex_older_than_0_177_1_fails(setup, version, ok):
         assert report(checks)[1] == 1
 
 
-async def test_claude_code_older_than_the_tested_version_fails(setup):
-    checks = await check(setup, Programs(**{"claude_--version": (0, "2.1.300 (Claude Code)")}))
-    assert "2.1.346" in failed(checks)["Claude Code version"]
+@pytest.mark.parametrize("version, ok", [("2.1.346", False), ("2.1.353", False), ("2.1.354", True), ("2.1.358", True)])
+async def test_claude_code_without_the_listed_models_fails(setup, version, ok):
+    """Claude Code itself says what `opus` means: before 2.1.354 that is Opus 5.5, so the list's "Claude Opus 5.6"
+    would be untrue."""
+    result = named(await check(setup, Programs(**{"claude_--version": (0, f"{version} (Claude Code)")})), "Claude Code version")
+    assert (result.status == "ok") == ok and version in result.text
+    if not ok:
+        assert "it must be 2.1.354 or newer" in result.text
 
 
 async def test_a_version_that_cant_be_read_fails(setup):

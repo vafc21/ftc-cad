@@ -359,11 +359,11 @@ async def test_health_models_and_no_docs(server):
         assert (await http.get("/health")).json() == {"ok": True}
         models = (await http.get("/models")).json()
         assert len(models) == 8
-        source = {"name": "BenchCAD", "url": "https://benchcad.com/leaderboard", "read_on": "2026-12-15"}
+        source = {"name": "BenchCAD", "url": "https://benchcad.com/leaderboard", "read_on": "2026-12-27"}
         assert models[0] == {
             "cli": "claude", "id": "fable", "label": "Claude Fable 5.2",
-            "ranks": {"medium": None, "high": {"rank": 2, "score": 0.609, "about": True},
-                      "max": {"rank": 1, "score": 0.835, "about": False}},
+            "ranks": {"medium": None, "high": {"rank": 4, "score": 0.609, "about": True},
+                      "max": {"rank": 2, "score": 0.835, "about": False}},
             "is_new": False, "scores_from": source}
         assert models[4] == {
             "cli": "codex", "id": "gpt-6.3-astra", "label": "GPT-6.3 Astra",

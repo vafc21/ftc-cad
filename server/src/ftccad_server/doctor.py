@@ -51,7 +51,9 @@ from .usage import LABELS, Usage
 Status = Literal["ok", "warn", "fail"]
 
 PROGRAMS = {"claude": "Claude Code", "codex": "Codex"}
-MIN_VERSIONS = {"claude": (2, 1, 346), "codex": (0, 177, 1)}   # Codex: the plan's floor; Claude: the tested one
+# Codex: the plan's floor. Claude Code: the first one whose `opus` and `sonnet` are Opus 5.6 and Sonnet 5.6, as
+# models.json says. The program itself decides what those names mean, so an older one would run other models.
+MIN_VERSIONS = {"claude": (2, 1, 354), "codex": (0, 177, 1)}
 CODEX_PROGRAM = "/opt/ftccad/codex/current/codex"   # the Codex that run-cli starts (its CLI_BIN_codex)
 # Codex 0.177 calls tools through this program, a separate file of its release, which it starts from beside
 # its own file (R72). Without it Codex runs but can't call our tools.
