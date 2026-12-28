@@ -1,6 +1,9 @@
 """Mesh files (STL, OBJ, 3MF, glTF) read into triangles in mm, and the bodies made of the small closed ones."""
 import json
+import math
+import random
 import struct
+import time
 
 import numpy as np
 import pytest
@@ -9,6 +12,7 @@ from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 
+from faces import area, random_face, turn
 from ftccad_engine import meshes
 from ftccad_engine.assembly import ImportProblem
 from ftccad_engine.meshes import Part, bodies_of, read_mesh
@@ -158,6 +162,124 @@ def test_a_face_with_an_inward_corner_is_not_filled(read, outline, area, axes, o
     normals = np.cross(part.corners[:, 1] - part.corners[:, 0], part.corners[:, 2] - part.corners[:, 0])
     assert np.abs(normals.sum(0)).max() / 2 == pytest.approx(area)
     assert np.linalg.norm(normals, axis=1).sum() / 2 == pytest.approx(area)  # nothing twice, nothing turned over
+
+
+def _face(points, tilt=False, digits=9) -> bytes:
+    """An OBJ of one polygon, flat or turned in space."""
+    points = np.array([(x, y, 0) for x, y in points], float)
+    if tilt:
+        points = points @ [[0.6, 0.8, 0], [-0.64, 0.48, 0.6], [0.48, -0.36, 0.8]]
+    text = "".join("v %.*f %.*f %.*f\n" % (digits, x, digits, y, digits, z) for x, y, z in points)
+    return (text + "f " + " ".join(str(i + 1) for i in range(len(points))) + "\n").encode()
+
+
+def _area(part) -> float:
+    return np.linalg.norm(np.cross(part.corners[:, 1] - part.corners[:, 0], part.corners[:, 2] - part.corners[:, 0]), axis=1).sum() / 2
+
+
+# In a plate of 100 x 100. Each runs to its holes over bridges, whose ends are there twice.
+HOLE = [(30, 30), (30, 70), (70, 70), (70, 30), (30, 30)]
+WITH_HOLES = {
+    "one hole": ([(0, 0), (100, 0), (100, 100), (0, 100), (0, 0), *HOLE], 8400),
+    "one hole, begun before the bridge": ([(0, 0), *HOLE, (0, 0), (100, 0), (100, 100), (0, 100)], 8400),
+    "two holes from one corner": (
+        [(0, 0), (60, 10), (60, 20), (80, 20), (80, 10), (60, 10), (0, 0), (100, 0), (100, 100), (0, 100),
+         (0, 0), (10, 60), (10, 80), (20, 80), (20, 60), (10, 60)], 10000 - 200 - 200),
+    "two holes in a row": (
+        [(0, 0), (100, 0), (100, 100), (0, 100), (0, 0), (20, 20), (20, 40), (40, 40), (60, 40), (60, 60), (80, 60), (80, 40), (60, 40),
+         (40, 40), (40, 20), (20, 20)], 10000 - 400 - 400),
+    "a hole whose side lies on its bridge": (
+        [(0, 30), (70, 30), (30, 30), (30, 70), (70, 70), (70, 30), (0, 30), (0, 0), (100, 0), (100, 100), (0, 100)], 8400),
+    "a hole that touches its bridge with a second corner": (
+        [(0, 50), (60, 50), (70, 20), (20, 20), (30, 50), (45, 40), (60, 50), (0, 50), (0, 0), (100, 0), (100, 100), (0, 100)],
+        10000 - 1200 + 150),
+    "a hole that touches the bridge of another": (
+        [(0, 0), (80, 80), (80, 90), (90, 90), (90, 80), (80, 80), (0, 0), (100, 0), (100, 100), (0, 100), (0, 20),
+         (20, 60), (40, 60), (40, 40), (20, 60), (0, 20)], 10000 - 100 - 200),
+}
+
+
+@pytest.mark.parametrize("tilt", [False, True])
+@pytest.mark.parametrize("name", WITH_HOLES)
+def test_a_hole_in_a_face_written_as_one_polygon_stays_a_hole(read, name, tilt):
+    outline, wanted = WITH_HOLES[name]
+    assert abs(area(outline)) == 2 * wanted  # the test's own numbers
+    for start in range(len(outline)):
+        [part] = read("obj", _face(outline[start:] + outline[:start], tilt)).parts
+        assert _area(part) == pytest.approx(wanted), start
+
+
+def test_random_faces_with_holes_are_cut_right(read):
+    """Exactly: no triangle is turned over and together they have the face's area, so each place is covered once."""
+    pick, seen, touching = random.Random(1), 0, 0
+    while seen < 250:
+        made = random_face(pick, pick.choice((1, 1, 2, 3)), pick.choice((1, 5, 10)))
+        if made is None:
+            continue
+        wanted, polygon, touches = made
+        seen, touching = seen + 1, touching + touches
+        # Turned in space and rounded, so that nothing is quite straight any more.
+        [part] = read("obj", _face(polygon, tilt=True, digits=pick.choice((3, 6, 9)))).parts
+        back = np.rint(part.corners @ np.array([[0.6, 0.8, 0], [-0.64, 0.48, 0.6], [0.48, -0.36, 0.8]]).T)[..., :2].astype(int).tolist()
+        turns = [turn(*triangle) for triangle in back]
+        assert min(turns) >= 0 and sum(turns) == wanted, polygon
+    assert touching > 5
+
+
+CANT_CUT = ("unsupported", "This OBJ file has a face that the app can't cut into triangles. Export it again with only triangles "
+                           "(often called Triangulate), or as STL.")
+
+
+@pytest.mark.parametrize("outline", [
+    [(0, 0), (100, 0), (100, 100), (0, 100), (0, 0), *HOLE[::-1]],  # the hole runs the same way as the outside
+    [(0, 0), (100, 100), (100, 50), (100, 0), (0, 100)],  # crosses itself
+    [(0, 0), (100, 100), (100, 50), (100, 0), (0, 100), (0, 50)],  # as much to one side as to the other
+    [(0, 0), (100, 100), (100, 0), (0, 60)],
+    [(0, 0), (100, 100), (100, 0), (0, 100)],
+    [(50 + 40 * math.cos(4 * math.pi * i / 5), 50 + 40 * math.sin(4 * math.pi * i / 5)) for i in range(5)],  # a pentagram
+])
+@pytest.mark.parametrize("tilt", [False, True])
+def test_a_face_that_cant_be_cut_right_refuses_the_file(read, outline, tilt):
+    for points in (outline, outline[::-1], outline[1:] + outline[:1]):
+        assert _refusal(read, "obj", _face(points, tilt)) == CANT_CUT
+
+
+def test_faces_of_one_length_keep_their_own_corners_and_groups(read):
+    notched, plain = [(0, 0), (10, 0), (10, 10), (5, 2), (0, 10)], [(20, 0), (30, 0), (30, 10), (25, 18), (20, 10)]
+    lines = ["v %d %d 0" % point for point in notched + plain + [(x + 40, y) for x, y in notched]]
+    text = "\n".join([*lines, "o Left", "f 1 2 3 4 5", "o Middle", "f 6 7 8 9 10", "f 11 12 13 14 15"])
+    left, middle = read("obj", text.encode()).parts
+    assert (left.name, _area(left), middle.name, _area(middle)) == ("Left", pytest.approx(60), "Middle", pytest.approx(140 + 60))
+
+
+@pytest.mark.parametrize("comment", [b"# from C:\\parts\\", b"  # from C:\\parts\\  ", b"#\\"])
+def test_a_comment_that_ends_as_a_line_that_goes_on_takes_nothing_with_it(read, comment):
+    corners, faces = [b"v 0 0 0", b"v 10 0 0", b"v 0 10 0", b"v 0 0 10"], [b"f 1 3 2", b"f 1 2 4", b"f 1 4 3", b"f 2 3 4"]
+    for at in range(9):
+        lines = corners + faces
+        lines.insert(at, comment)
+        assert _triangles(read("obj", b"\r\n".join(lines)).parts) == 4, at
+
+
+MANY_CORNERS = ("unsupported", "This OBJ file has a face with more than 5,000 corners, the most the app takes. Export it again with only "
+                               "triangles (often called Triangulate), or as STL.")
+
+
+def test_a_face_with_thousands_of_corners_takes_seconds_and_one_with_more_is_refused(read):
+    star = [((50 + i % 2 * 50) * math.cos(math.pi * i / 1500), (50 + i % 2 * 50) * math.sin(math.pi * i / 1500)) for i in range(3000)]
+    began = time.monotonic()
+    [part] = read("obj", _face(star)).parts
+    assert _area(part) == pytest.approx(1500 * 50 * 100 * math.sin(math.pi / 1500), rel=1e-6)
+    corners = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf"
+    assert _refusal(read, "obj", corners + b" 1 2 3" * 1667 + b"\n") == MANY_CORNERS  # 5,001
+    assert _refusal(read, "obj", corners + b" 1 2 3 \\\n" * 200_000 + b"\n") == MANY_CORNERS  # it took minutes to join the lines
+    assert time.monotonic() - began < 20
+
+
+def test_a_face_so_thin_that_it_shows_nothing_refuses_nothing(read):
+    data = _face([(0, 0), (100, 0), (100, 100), (50, 120), (0, 100)])
+    data += b"v 0 0 0\nv 100 0 0\nv 50 0 0\nv 70 .0005 0\nv 30 0 0\nv 20 -.0005 0\nf 6 7 8 9 10 11\nf 6 9 7 11\n"
+    assert _area(read("obj", data).parts[0]) == pytest.approx(11000, abs=0.2)
 
 
 @pytest.mark.parametrize("face", [b"f 1 2 9", b"f 0 1 2", b"f 1 2", b"f a b c", b"f 1 2 -9"])

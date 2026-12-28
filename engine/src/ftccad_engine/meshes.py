@@ -12,7 +12,7 @@ import json
 import os
 import struct
 from array import array
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,7 +33,7 @@ from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS_Compound, TopoDS_Face, TopoDS_Shape, TopoDS_Shell, TopoDS_Solid
 from OCP.XCAFDoc import XCAFDoc_ColorSurf, XCAFDoc_DocumentTool
 
-from . import assembly
+from . import assembly, polygons
 from .assembly import ImportProblem, damaged
 from .kinds import MM_PER_UNIT, NAMES
 
@@ -44,6 +44,7 @@ MAX_BODY_TRIANGLES = 10_000
 """A STEP body has a face for each flat piece of the mesh: 10,000 are 8 MB and open again in 6 s, 20,000 take twice
 that, and other CAD programs give up at about as many."""
 MAX_PARTS = 2000  # more than this become one part
+MAX_CORNERS = 5000  # of one face in an OBJ file, which take 2 to 5 s; twice as many take four times as long
 _MAX_USES = 200_000  # of a mesh by nodes or components, which can repeat each other endlessly
 _FARTHEST = 1e9  # mm; a number beyond this is damage
 _SMOOTH = 0.4  # radians: corners flatter than this are shaded as one round surface (edges.ts draws lines from 25°)
@@ -171,23 +172,31 @@ def _text(raw: bytes) -> str:
 
 # ---- OBJ ----
 
+_ONLY_TRIANGLES = "Export it again with only triangles (often called Triangulate), or as STL."
+
+
 def _read_obj(path: str, scale: float) -> list[Part]:
     points, triangles, quads = array("d"), array("q"), array("q")
-    polygons: list[tuple[int, list[int]]] = []  # five corners and more, with their group
+    many: list[tuple[int, list[int]]] = []  # five corners and more, with their group
     in_group = {3: array("q"), 4: array("q")}  # the group of each triangle and quad
     names, count = [""], 0
     used = False  # the last group has a face
     with open(path, "rb") as file:
         for line in file:
-            while line.rstrip().endswith(b"\\"):  # goes on in the next line
-                line = line.rstrip()[:-1] + next(file, b"")
-            words = line.split()
+            if line.lstrip().startswith(b"#"):
+                continue  # first of all, because a folder's name in a comment can end in "\\"
+            if line.rstrip().endswith(b"\\"):  # goes on in the next line
+                line = _whole_line(line, file)
+            words = line.split(None, MAX_CORNERS + 1)
             if not words:
                 continue
             word = words[0]
             if word == b"v":
                 points.extend((float(words[1]), float(words[2]), float(words[3])))
             elif word == b"f":
+                if len(words) > MAX_CORNERS + 1:
+                    raise ImportProblem("unsupported", f"This OBJ file has a face with more than {MAX_CORNERS:,} corners, the most the "
+                                                       f"app takes. {_ONLY_TRIANGLES}")
                 have = len(points) // 3
                 corners = [_corner(name, have) for name in words[1:]]
                 if len(corners) < 3:
@@ -201,7 +210,7 @@ def _read_obj(path: str, scale: float) -> list[Part]:
                 elif len(corners) == 4:
                     quads.extend(corners)
                 else:
-                    polygons.append((len(names) - 1, corners))
+                    many.append((len(names) - 1, corners))
                     continue
                 in_group[len(corners)].append(len(names) - 1)
             elif word in (b"o", b"g"):
@@ -211,13 +220,20 @@ def _read_obj(path: str, scale: float) -> list[Part]:
                 names[-1] = _text(line.split(None, 1)[1]) if len(words) > 1 else ""
     _check_count(count)
     at = np.array(points).reshape(-1, 3) * scale
-    faces, groups = _all_triangles(at, triangles, quads, polygons, in_group)
-    if len(faces) and faces.max() >= len(at):
-        raise ValueError("a corner that isn't there")
+    faces, groups = _all_triangles(at, triangles, quads, many, in_group)
     order = np.argsort(groups, kind="stable")
     ends = np.searchsorted(groups[order], np.arange(len(names)), side="right")
     corners = at[faces[order]]
     return [Part(name, None, corners[start:end]) for name, start, end in zip(names, [0, *ends], ends)]
+
+
+def _whole_line(line: bytes, file: Iterator[bytes]) -> bytes:
+    """The line with those it goes on in, each without the "\\" at its end."""
+    pieces = []
+    while (piece := line.rstrip()).endswith(b"\\"):
+        pieces.append(piece[:-1])
+        line = next(file, b"")
+    return b"".join([*pieces, line])
 
 
 def _corner(name: bytes, have: int) -> int:
@@ -229,57 +245,56 @@ def _corner(name: bytes, have: int) -> int:
     return index
 
 
-def _all_triangles(at, triangles, quads, polygons, in_group) -> tuple[np.ndarray, np.ndarray]:
+def _all_triangles(at, triangles, quads, many, in_group) -> tuple[np.ndarray, np.ndarray]:
     """Every face as triangles, and the group of each."""
     three = np.array(triangles, np.int64).reshape(-1, 3)
     four = np.array(quads, np.int64).reshape(-1, 4)
-    if len(four) and four.max() >= len(at):
-        raise ValueError("a corner that isn't there")
+    by_length: dict[int, list[tuple[int, list[int]]]] = {}
+    for polygon in many:
+        by_length.setdefault(len(polygon[1]), []).append(polygon)
+    more = [(np.array([group for group, _ in same]), np.array([corners for _, corners in same], np.int64)) for same in by_length.values()]
+    used = np.zeros(len(at), bool)
+    for corners in (three, four, *(corners for _, corners in more)):
+        used[corners] = True  # raises IndexError for a corner that isn't there
+    if not used.any():
+        return three, np.empty(0, np.int64)
+    if not (np.abs(at[used]) < _FARTHEST).all():
+        raise ValueError("no number")
+    size = np.ptp(at[used], axis=0).max()
+
     group_of_four = np.array(in_group[4], np.int64)
     first, second = four[:, [0, 1, 2]], four[:, [0, 2, 3]]
     # An arrow-shaped quad is cut along its other diagonal: there both halves face the same way.
     is_arrow = np.einsum("ij,ij->i", _normals(at[first]), _normals(at[second])) < 0
     first[is_arrow], second[is_arrow] = four[is_arrow][:, [1, 2, 3]], four[is_arrow][:, [1, 3, 0]]
-    cut = [(group, _cut(at, corners)) for group, corners in polygons]
-    faces = np.concatenate([three, first, second, *(piece for _, piece in cut)])
-    groups = np.concatenate([np.array(in_group[3], np.int64), group_of_four, group_of_four,
-                             *(np.full(len(piece), group) for group, piece in cut)])
-    return faces, groups
+    if _is_crossed(at[first[is_arrow]], at[second[is_arrow]], polygons.WRONG * size):
+        raise _cant_cut()
+    faces, groups = [three, first, second], [np.array(in_group[3], np.int64), group_of_four, group_of_four]
+    for group, corners in more:
+        cut = polygons.cut_all(at[corners], size)
+        if any(piece is None for piece in cut):
+            raise _cant_cut()
+        faces.append(np.take_along_axis(corners[:, None], np.array(cut), axis=2).reshape(-1, 3))
+        groups.append(np.repeat(group, len(cut[0])))
+    return np.concatenate(faces), np.concatenate(groups)
+
+
+def _is_crossed(first: np.ndarray, second: np.ndarray, wrong: float) -> bool:
+    """Whether a quad crosses itself: its halves still face apart, and the smaller one is high enough to be seen."""
+    normals = _normals(first), _normals(second)
+    whole = normals[0] + normals[1]
+    turned = np.min([np.einsum("ij,ij->i", normal, whole) for normal in normals], axis=0) <= 0
+    heights = [np.linalg.norm(normal, axis=1) / np.linalg.norm(half - np.roll(half, 1, axis=1), axis=2).max(axis=1).clip(1e-300)
+               for normal, half in zip(normals, (first, second))]
+    return (turned & (np.min(heights, axis=0) > wrong)).any()
+
+
+def _cant_cut() -> ImportProblem:
+    return ImportProblem("unsupported", f"This OBJ file has a face that the app can't cut into triangles. {_ONLY_TRIANGLES}")
 
 
 def _normals(corners: np.ndarray) -> np.ndarray:
     return np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-
-
-def _cut(at: np.ndarray, corners: list[int]) -> np.ndarray:
-    """A flat polygon as triangles, also one with corners that point inwards (by cutting off its ears)."""
-    points = at[corners]  # raises IndexError for a corner that isn't there
-    normal = np.cross(points, np.roll(points, -1, axis=0)).sum(axis=0)
-    drop = int(np.abs(normal).argmax())  # look at it along the axis it faces most, from the front
-    flat = np.delete(points, drop, axis=1)
-    if (normal[drop] > 0) == (drop == 1):  # X and Z, without Y, turn the other way
-        flat[:, 0] *= -1
-    left, found = list(range(len(corners))), []
-
-    def turn(a, b, c) -> float:
-        (ax, ay), (bx, by), (cx, cy) = flat[a], flat[b], flat[c]
-        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-
-    if all(turn(left[i - 2], left[i - 1], left[i]) >= 0 for i in range(len(left))):
-        return np.array([[corners[0], corners[i], corners[i + 1]] for i in range(1, len(corners) - 1)])
-    while len(left) > 3:
-        for i in range(len(left)):
-            a, b, c = left[i - 1], left[i], left[(i + 1) % len(left)]
-            if turn(a, b, c) > 0 and not any(
-                turn(a, b, p) >= 0 and turn(b, c, p) >= 0 and turn(c, a, p) >= 0 for p in left if p not in (a, b, c)
-            ):
-                break
-        else:
-            i = 0  # it crosses itself: any cut is as good
-            a, b, c = left[-1], left[0], left[1]
-        found.append([corners[a], corners[b], corners[c]])
-        del left[i]
-    return np.array([*found, [corners[i] for i in left]])
 
 
 # ---- glTF binary ----
