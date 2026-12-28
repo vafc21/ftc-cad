@@ -6,6 +6,7 @@ too large, its names are only shown and never used as paths, and a zip inside a 
 from __future__ import annotations
 
 import gzip
+import lzma
 import os
 import re
 import struct
@@ -102,7 +103,10 @@ def _from_zip(path: str, unpacked: str) -> tuple[str, str, list[str]]:
             beside = [_shown(other) for other in entries if other is not entry and not _is_hidden(other)]
             with file.open(entry) as inner:
                 _copy(inner.read, unpacked, entry.compress_size)
-    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, struct.error, UnicodeError):
+    except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, OSError, EOFError, NotImplementedError, struct.error,
+            UnicodeError) as error:
+        if isinstance(error, OSError) and error.errno is not None:
+            raise  # the disk, not the file: bz2 has only an OSError without a number for its own
         raise damaged("zip") from None
     if kind == "zip":  # its name said 3MF
         _check_list(unpacked)

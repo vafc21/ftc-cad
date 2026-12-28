@@ -159,6 +159,17 @@ def test_a_locked_or_damaged_zip(opened, tmp_path):
     assert _refusal(opened, gzip.compress(STEP * 500)[:-20]) == damaged
 
 
+@pytest.mark.parametrize("method", [zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_a_zip_damaged_in_the_middle_however_it_was_packed(opened, tmp_path, method):
+    text = STEP + b"".join(b"#%d=CARTESIAN_POINT('',(%d.,%d.,0.));\n" % (i, i * 7919 % 9973, i * 31) for i in range(60_000))
+    data = bytearray(_zip(tmp_path, [("arm.step", text)], method))
+    assert _read(opened(bytes(data))) == text
+    middle = len(data) // 2
+    data[middle:middle + 400] = bytes(byte ^ 0xA5 for byte in data[middle:middle + 400])
+    kind, message = _refusal(opened, bytes(data))
+    assert kind == "damaged" and "zip" in message
+
+
 def test_a_3mf_is_a_zip_of_its_own_kind(opened, tmp_path):
     model = [("[Content_Types].xml", "<Types/>"), ("_rels/.rels", "<R/>"), ("3D/3dmodel.model", "<model/>")]
     data = _zip(tmp_path, model)
