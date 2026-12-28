@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from build123d import Box
 from OCP.collections import Sequence_TDF_Label
 from OCP.PCDM import PCDM_StoreStatus
 from OCP.Quantity import Quantity_Color
@@ -196,12 +197,12 @@ def test_inch_step_reports_inches_and_millimetre_sizes(tmp_path):
     assert report["units"] == "in" and report["total_size"] == pytest.approx([25.4] * 3, abs=1e-3)
 
 
-def test_convert_of_a_broken_step_is_not_step(tmp_path):
+def test_convert_of_a_broken_step_is_damage(tmp_path):
     step = tmp_path / "input.step"
     write_broken_step(step)
     with pytest.raises(ImportProblem) as problem:
         convert(str(step), str(tmp_path), lambda _stage: None)
-    assert (problem.value.kind, problem.value.message) == ("not_step", "This isn't a STEP file.")
+    assert (problem.value.kind, problem.value.message) == ("damaged", "This STEP file can't be read. It may be damaged or only half copied.")
 
 
 def test_a_step_without_solids_is_no_solids(tmp_path):
@@ -226,7 +227,7 @@ def test_the_copy_is_saved_before_meshing(converted, tmp_path):
 def test_worker_convert_sends_stages_then_one_reply(worker, tmp_path):  # noqa: F811
     step = tmp_path / "input.step"
     write_three_part_step(step)
-    stages, reply = worker().request_with_stages({"op": "convert", "step": str(step), "out_dir": str(tmp_path)})
+    stages, reply = worker().request_with_stages({"op": "convert", "file": str(step), "out_dir": str(tmp_path)})
     assert stages == ["read", "save", "model"] and reply["ok"] is True
     wheel = reply["report"]["parts"][1]
     assert (wheel["name"], wheel["count"]) == ("Wheel", 2)
@@ -237,13 +238,14 @@ def test_worker_convert_sends_stages_then_one_reply(worker, tmp_path):  # noqa: 
 def test_worker_turns_an_import_problem_into_its_error(worker, tmp_path):  # noqa: F811
     step = tmp_path / "input.step"
     write_broken_step(step)
-    stages, reply = worker().request_with_stages({"op": "convert", "step": str(step), "out_dir": str(tmp_path)})
+    stages, reply = worker().request_with_stages({"op": "convert", "file": str(step), "out_dir": str(tmp_path)})
     assert stages == ["read"]
-    assert reply == {"ok": False, "error": {"kind": "not_step", "message": "This isn't a STEP file.", "line": None}}
+    assert reply == {"ok": False, "error": {
+        "kind": "damaged", "message": "This STEP file can't be read. It may be damaged or only half copied.", "line": None}}
 
 
 @pytest.mark.parametrize("failing_step", ["ReadFile", "Transfer"])
-def test_an_occt_failure_while_reading_is_not_step(tmp_path, monkeypatch, failing_step):
+def test_an_occt_failure_while_reading_is_damage(tmp_path, monkeypatch, failing_step):
     step = tmp_path / "input.step"
     write_three_part_step(step)
 
@@ -257,7 +259,7 @@ def test_an_occt_failure_while_reading_is_not_step(tmp_path, monkeypatch, failin
     monkeypatch.setattr(assembly, "STEPCAFControl_Reader", FailingReader)
     with pytest.raises(ImportProblem) as problem:
         read_step(str(step))
-    assert (problem.value.kind, problem.value.message) == ("not_step", "This isn't a STEP file.")
+    assert (problem.value.kind, problem.value.message) == ("damaged", "This STEP file can't be read. It may be damaged or only half copied.")
 
 
 def _disk_free(monkeypatch, free: int) -> None:
@@ -309,6 +311,18 @@ def test_worker_tells_a_full_disk_as_space(worker, tmp_path):  # noqa: F811
     )
     path = os.pathsep.join(filter(None, [str(hook), os.environ.get("PYTHONPATH")]))
     stages, reply = worker(env_extra={"PYTHONPATH": path}).request_with_stages(
-        {"op": "convert", "step": str(tmp_path / "input.step"), "out_dir": str(tmp_path)}
+        {"op": "convert", "file": str(tmp_path / "input.step"), "out_dir": str(tmp_path)}
     )
     assert reply == {"ok": False, "error": {"kind": SPACE[0], "message": SPACE[1], "line": None}}
+
+
+def test_a_shape_without_a_name_is_reported():
+    """OCP's FindAttribute ends the process for an attribute that isn't there."""
+    was = XCAFDoc_ShapeTool.AutoNaming_s()
+    XCAFDoc_ShapeTool.SetAutoNaming_s(False)  # as build123d's export_gltf leaves it
+    try:
+        doc = assembly.new_document()
+        XCAFDoc_DocumentTool.ShapeTool_s(doc.Main()).AddShape(Box(1, 2, 3).wrapped, False)
+    finally:
+        XCAFDoc_ShapeTool.SetAutoNaming_s(was)
+    assert [part["name"] for part in assembly.report(doc, "mm")["parts"]] == ["Unnamed part"]

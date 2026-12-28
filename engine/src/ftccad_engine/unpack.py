@@ -14,7 +14,7 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .assembly import ImportProblem
+from .assembly import ImportProblem, damaged
 from .kinds import START_BYTES, kind_of, split_mark
 
 MAX_BYTES = 500_000_000  # the largest CAD file, as app/src-tauri/src/files.rs
@@ -38,10 +38,6 @@ class Source:
     kind: str  # a key of kinds.NAMES
     path: str
     unit: str | None
-
-
-def damaged(what: str) -> ImportProblem:
-    return ImportProblem("damaged", f"This {what} can't be read. It may be damaged or only half copied.")
 
 
 def open_source(path: str, out_dir: str) -> Source:

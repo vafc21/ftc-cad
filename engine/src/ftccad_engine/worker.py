@@ -55,7 +55,7 @@ def _send(stream, reply: dict) -> None:
 _FIELDS = {  # the fields each op needs
     "run": ("source", "sizes", "out_dir"),
     "export_step": ("source", "sizes", "path"),
-    "convert": ("step", "out_dir"),
+    "convert": ("file", "out_dir"),
     "export_robot": ("name", "path", "items"),
 }
 _ITEM_SOURCE = {"file": "copy", "subsystem": "step"}  # the field that names each kind of item's source
@@ -126,7 +126,7 @@ def _handle(request: dict, stage=lambda _name: None) -> dict:
     from build123d import export_gltf, export_step
 
     if request["op"] == "convert":
-        return {"ok": True, "report": convert_mod.convert(request["step"], request["out_dir"], stage)}
+        return {"ok": True, "report": convert_mod.convert(request["file"], request["out_dir"], stage)}
     if request["op"] == "export_robot":
         export_robot_mod.export_robot(request["name"], request["items"], request["path"], stage)
         return {"ok": True}
