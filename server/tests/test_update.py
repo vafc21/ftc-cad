@@ -42,6 +42,7 @@ root = Path({root!r})
 (root / "updater.pid").write_text(str(os.getpid())) if "--nightly" in sys.argv else None
 models.UPDATED_FILE = root / "etc" / "models.json"
 switch.STOP_S = 0.5
+switch.BOOT_ID = root / "boot_id"
 urls = [(root / "downloads" / name).as_uri() for name in ("claude", "board.html", "codex.json")]
 places = switch.Places(root / "opt", root / "etc", root / "state", root / "homes")
 sys.exit(update.main(sys.argv[1:], update.Update(places, *urls, today=lambda: date({today}))))
@@ -64,6 +65,7 @@ case "$*" in
         echo inactive > "$ROOT/server" ;;
     "start ftccad-server.service")
         [ "$(cat "$ROOT/server")" = active ] && exit 0
+        if [ -s "$ROOT/starts-that-fail" ]; then sed -i 1d "$ROOT/starts-that-fail"; exit 1; fi
         if [ -e "$ROOT/kill-at-start" ]; then rm "$ROOT/kill-at-start"; kill -9 "$(cat "$ROOT/updater.pid")"; exit 1; fi
         "$PY" "$ROOT/runner.py" --recover server || exit 1
         echo active > "$ROOT/server" ;;
@@ -173,6 +175,7 @@ class Jetson:
     def boot(self) -> None:
         """The server starts, as after a power cut."""
         self.file("server").write_text("inactive\n")
+        self.file("boot_id").write_text("another\n")
         self.write_runner()
         subprocess.run([self.file("stubs/systemctl"), "start", "ftccad-server.service"], check=True)
 
@@ -203,7 +206,11 @@ class Jetson:
         return [line for line in calls.read_text().splitlines() if line.startswith(start)] if calls.exists() else []
 
     def as_before(self) -> bool:
-        return (self.version, self.versions, self.labels) == (OLD, [OLD], LABELS) and not self.file("state/switch.json").exists()
+        return (self.version, self.versions, self.labels) == (OLD, [OLD], LABELS) and self.nothing_is_left()
+
+    def nothing_is_left(self) -> bool:
+        """No note of a change, and none of what it keeps for the way back."""
+        return not [path for name in ("switch.json", "start.json", "*.before") for path in self.root.rglob(name)]
 
 
 @pytest.fixture
@@ -213,6 +220,8 @@ def jetson(tmp_path, monkeypatch):
     monkeypatch.setenv("PY", sys.executable)
     monkeypatch.setattr(models_module, "UPDATED_FILE", tmp_path / "etc" / "models.json")
     monkeypatch.setattr(switch, "STOP_S", 0.5)
+    monkeypatch.setattr(switch, "BOOT_ID", tmp_path / "boot_id")
+    (tmp_path / "boot_id").write_text("one\n")
     load_models.cache_clear()
     jetson = Jetson(tmp_path)
     jetson.write_runner()
@@ -269,6 +278,7 @@ def test_a_new_model_takes_the_old_ones_place_after_the_checks(jetson):
     assert jetson.said.startswith(f"Claude Opus 5.7 replaced Claude Opus 5.6 and Claude Code {NEW} replaced {OLD}. "
                                   "The server was down for a few seconds.")
     assert jetson.version == NEW and jetson.versions == [OLD, NEW] and jetson.server == "active"
+    assert jetson.nothing_is_left()
     assert jetson.labels == ["Claude Opus 5.7" if label == "Claude Opus 5.6" else label for label in LABELS]
     # Checked once, on the new program and list, with the server stopped: the lockdown, and the new model itself.
     [check] = jetson.calls("ftccad-server")
@@ -466,9 +476,87 @@ def test_a_crash_after_the_checks_does_not_leave_the_server_stopped(jetson):
 
 def test_a_server_that_starts_with_nothing_to_put_back_just_starts(jetson):
     assert jetson.command("--recover", "server").returncode == 0
-    jetson.file("state/switch.json").write_text(json.dumps({"running": True}))   # settled: only the start was missing
-    assert jetson.command("--recover", "server").returncode == 0
-    assert not jetson.file("state/switch.json").exists() and jetson.version == OLD
+    jetson.file("state/start.json").write_text(json.dumps({"running": True}))   # settled: only the start was missing
+    result = jetson.command("--recover", "server")
+    assert (result.returncode, result.stdout) == (0, "") and jetson.version == OLD
+    assert jetson.file("state/start.json").exists()   # until the server runs: this start can still fail
+    jetson.file("server").write_text("active\n")
+    assert jetson.command("--recover", "all").returncode == 0 and jetson.nothing_is_left()
+
+
+def test_a_start_never_removes_the_note_of_a_change_that_begins_just_then(jetson, monkeypatch):
+    """A start looks without the lock. What it saw as settled can be a change with a way back a moment later."""
+    real = update.is_settled
+
+    def settled_and_then_a_change_begins(places):
+        settled = real(places)
+        places.note.write_text("{}")
+        return settled
+    monkeypatch.setattr(update, "is_settled", settled_and_then_a_change_begins)
+    places = Places(jetson.opt, jetson.file("etc"), jetson.file("state"), jetson.file("homes"))
+    assert update.main(["--recover", "server"], Update(places)) == 0 and places.note.exists()
+
+
+# From here on no new file or link can be made where the way back needs one, as on a full disk.
+FULL = """ln -sf /dev/full "$ROOT/etc/models.json.new"; ln -sf /dev/full "$ROOT/state/switch.json.new"
+ln -sf /dev/full "$ROOT/state/start.json.new"; mkdir "$ROOT/opt/claude/current.new"
+"""
+
+
+@pytest.mark.parametrize("own_list", [False, True])
+@pytest.mark.parametrize("passes", [True, False])
+def test_a_disk_that_fills_up_during_the_checks_does_not_leave_the_server_stopped(jetson, passes, own_list):
+    if own_list:
+        jetson.file("etc/models.json").write_text(newest_list().text() + "\n")
+    before = jetson.file("etc/models.json").read_text() if own_list else None
+    jetson.publish(NEW, **OPUS)
+    jetson.file("in-doctor").write_text(FULL + ("" if passes else 'touch "$ROOT/doctor-fails"\n'))
+    jetson.command("--nightly")
+    assert jetson.server == "active" and jetson.nothing_is_left()
+    assert jetson.version == (NEW if passes else OLD) and ("Claude Opus 5.7" in jetson.labels) is passes
+    if not passes:
+        models = jetson.file("etc/models.json")
+        assert (models.read_text() if models.exists() else None) == before
+
+
+def test_a_disk_that_is_full_before_never_stops_the_server(jetson):
+    jetson.publish(NEW, **OPUS)
+    jetson.file("state/switch.json.new").symlink_to("/dev/full")
+    assert jetson.command("--nightly").returncode == 1
+    assert jetson.server == "active" and jetson.version == OLD and not jetson.calls(STOPPED)
+
+
+def test_a_server_start_that_fails_is_tried_again_until_the_server_runs(jetson):
+    jetson.publish(NEW, **OPUS)
+    jetson.file("starts-that-fail").write_text("1\n2\n")
+    assert jetson.command("--nightly").returncode == 1
+    assert jetson.said.endswith("The server did not start again. That is tried once more now, and every night. See: "
+                                "journalctl -u ftccad-server -e.")
+    assert jetson.version == NEW and "Claude Opus 5.7 replaced Claude Opus 5.6" in jetson.said   # it had passed
+    result = jetson.command("--recover", "all")   # ExecStopPost; install.sh asks the same, and goes on
+    assert (result.returncode, jetson.server) == (0, "inactive") and "did not start" in result.stderr
+    jetson.today += timedelta(days=1)
+    assert jetson.update() == 0 and jetson.server == "active" and jetson.nothing_is_left()
+
+
+def test_a_start_that_is_owed_is_not_forgotten_by_the_next_change(jetson):
+    jetson.publish(NEW, **OPUS)
+    jetson.file("server").write_text("inactive\n")
+    jetson.file("state/start.json").write_text(json.dumps({"running": True}))
+    jetson.file("starts-that-fail").write_text("1\n")
+    assert jetson.update() == 0 and jetson.version == NEW and jetson.server == "active"
+
+
+def test_after_a_power_cut_a_server_that_was_stopped_by_hand_since_stays_stopped(jetson):
+    """The computer's own start has started the server, so nothing is owed any more."""
+    jetson.publish(NEW, **OPUS)
+    jetson.file("in-doctor").write_text('kill -9 "$(cat "$ROOT/updater.pid")"; sleep 0.2\n')
+    jetson.command("--nightly")
+    jetson.boot()
+    assert jetson.server == "active"
+    jetson.file("server").write_text("inactive\n")
+    jetson.file("in-doctor").unlink()
+    assert jetson.update() == 0 and jetson.server == "inactive" and jetson.nothing_is_left()
 
 
 def test_two_updates_do_not_run_at_once(jetson):

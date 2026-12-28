@@ -2,13 +2,18 @@
 
 A change counts only once `ftccad-server doctor` has passed on it, on the same path every job takes (run-cli, the
 link `current`, our tools' port). For that the server has to be stopped; it stops itself, and only if no job runs.
-Before anything is changed, what there was is written to a note (`switch.json`) and is on the disk. Whatever ends
-the change early (a failed check, a crash, a power cut), `recover` finds the note, puts the old link and list back
-and starts the server again if it was running. ftccad-server.service calls it before every start, so the server never
-starts on a program that was not proven; ftccad-models.service calls it when it ends, however it ends.
+Before the server is stopped, all that the way back needs is on the disk: the old list and link beside the new ones
+(`.before`), and a note (`switch.json`). From then on only renaming is needed, which works on a full disk too: the
+`.before` ones take their old places, and the note becomes `start.json`, which says that everything is settled and only
+the start of the server may be missing. It stays until the server runs.
+
+Whatever ends the change early (a failed check, a crash, a power cut), `recover` finds the note and does that.
+ftccad-server.service calls it before every start, so the server never starts on a program that was not proven;
+ftccad-models.service calls it when it ends, however it ends.
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -16,7 +21,6 @@ import signal
 import subprocess
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,8 +28,9 @@ from .claude_release import to_disk
 
 SERVER = "ftccad-server.service"
 STOPPED = ("inactive", "failed")   # as `systemctl is-active` says it
-STOP_S = 45              # admin.UPDATE_STOP_S and some more: a server that runs then has said no
+STOP_S = 45              # admin.UPDATE_STOP_S and some more: a server that runs then has said no, or systemd restarts it
 DOCTOR_S = 40 * 60       # its own limits end it after about 20 minutes at the latest
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")   # another one after each start of the computer
 
 
 @dataclass(frozen=True)
@@ -42,7 +47,18 @@ class Places:
 
     @property
     def note(self) -> Path:
+        """There while a change may have to be put back."""
         return self.state / "switch.json"
+
+    @property
+    def start(self) -> Path:
+        """There while the server may have to be started: the same note, renamed."""
+        return self.state / "start.json"
+
+    @property
+    def claude(self) -> Path:
+        """The link to the version of Claude Code that jobs run."""
+        return self.opt / "claude" / "current"
 
 
 class Busy(Exception):
@@ -57,7 +73,7 @@ class Locked(Exception):
     """Another update is at work."""
 
 
-@contextmanager
+@contextlib.contextmanager
 def lock(places: Places) -> Iterator[None]:
     """One update at a time. install.sh takes the same lock. It goes with its process, however that ends."""
     places.state.mkdir(mode=0o755, exist_ok=True)
@@ -109,6 +125,17 @@ def point(link: Path, target: str) -> None:
     to_disk(link.parent)
 
 
+def _before(path: Path) -> Path:
+    """Where the old list or link waits during a change."""
+    return path.with_name(path.name + ".before")
+
+
+def _put_back(path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError):   # it is back already
+        os.replace(_before(path), path)
+    to_disk(path.parent)
+
+
 def server_runs() -> bool:
     """Also while it starts or stops, and if systemd does not say: then it is not surely stopped."""
     return _server_state() not in STOPPED
@@ -118,20 +145,24 @@ def switch(places: Places, models: str, version: str | None, doctor: Sequence[st
     """Puts this list, and this version of Claude Code if one is given, in place, and keeps them if `doctor` (its
     arguments) passes. The server runs afterwards if it ran before. Returns how many seconds it was down (0 if it
     did not run). Raises Busy or NotPassed; then nothing has changed."""
-    running, link = server_runs(), places.opt / "claude" / "current"
-    save(places.note, json.dumps({
-        "running": running, "models": places.models.read_text() if places.models.exists() else None,
-        "claude": os.readlink(link) if version is not None else None}))
+    running = server_runs() or places.start.exists()   # or it should run, and its start failed
+    had_list = places.models.exists()
+    if had_list:
+        save(_before(places.models), places.models.read_text())
+    if version is not None:
+        point(_before(places.claude), os.readlink(places.claude))
+    save(places.note, json.dumps({"running": running, "models": had_list, "claude": version is not None,
+                                  "boot": _boot()}))
     began = time.monotonic()
     try:
         if running and not _stop_server():
             raise Busy
         save(places.models, models)
         if version is not None:
-            point(link, version)
+            point(places.claude, version)
         if (why := _doctor(places, doctor)) is not None:
             raise NotPassed(why)
-        _settled(places, running)   # from here on the new ones count
+        _settle(places)   # from here on the new ones count
     finally:
         recover(places, start=True)
     return time.monotonic() - began if running else 0.0
@@ -139,34 +170,47 @@ def switch(places: Places, models: str, version: str | None, doctor: Sequence[st
 
 def recover(places: Places, start: bool) -> bool:
     """Ends a change that was begun: if it was not settled, the old link and list come back. With `start`, the
-    server is started if it ran before; without, it is just being started. True if something was put back."""
-    if not places.note.exists():
-        return False
-    note = json.loads(places.note.read_text())
-    unsettled = "models" in note
-    if unsettled:
-        if note["models"] is None:
+    server is started if it ran before; without, it is just being started. True if something was put back.
+    Nothing here needs new space on the disk. `places.start` is still there afterwards if the server does not run."""
+    if unsettled := places.note.exists():
+        note = json.loads(places.note.read_text())
+        if note["claude"]:
+            _put_back(places.claude)
+        if note["models"]:
+            _put_back(places.models)
+        else:
             places.models.unlink(missing_ok=True)
             to_disk(places.etc)
-        else:
-            save(places.models, note["models"])
-        if note["claude"] is not None:
-            point(places.opt / "claude" / "current", note["claude"])
-        _settled(places, note["running"])
-    if start and note["running"]:   # its own start looks at the note, which says that all is settled
-        call(["systemctl", "start", SERVER], 180)
-    places.note.unlink(missing_ok=True)
-    to_disk(places.state)
+        _settle(places)
+    if start and places.start.exists():
+        owed = json.loads(places.start.read_text())
+        # After a start of the computer systemd has started the server itself; if it is stopped, someone wants that.
+        if owed["running"] and owed.get("boot", _boot()) == _boot():
+            call(["systemctl", "start", SERVER], 180)
+            if _server_state() != "active":
+                return unsettled   # the note stays: ftccad-models.service tries again when it ends, and every night
+        places.start.unlink()
+        to_disk(places.state)
     return unsettled
 
 
-def _settled(places: Places, running: bool) -> None:
-    """The note stays until the server runs again, so that a crash before that does not leave it stopped."""
-    save(places.note, json.dumps({"running": running}))
+def _settle(places: Places) -> None:
+    """The note says no longer that something has to be put back, only that the server may have to be started."""
+    os.replace(places.note, places.start)
+    to_disk(places.state)
+    for path in (places.claude, places.models):   # after a change that passed
+        _before(path).unlink(missing_ok=True)
 
 
 def is_settled(places: Places) -> bool:
-    return not places.note.exists() or "models" not in json.loads(places.note.read_text())
+    return not places.note.exists()
+
+
+def _boot() -> str | None:
+    try:
+        return BOOT_ID.read_text().strip()
+    except OSError:
+        return None
 
 
 def _server_state() -> str:

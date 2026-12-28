@@ -130,7 +130,8 @@ if [ $PLAN = 0 ] && [ $PROBLEMS -gt 0 ]; then
     die "nothing was changed; fix what is listed above first."
 fi
 # The nightly update of the models (server/src/ftccad_server/switch.py) and this script never work at the same time.
-if [ -e "$MODELS_STATE/switch.json" ]; then
+# switch.json: something may have to be put back. start.json: the server may have to be started.
+if [ -e "$MODELS_STATE/switch.json" ] || [ -e "$MODELS_STATE/start.json" ]; then
     if [ $PLAN = 1 ]; then
         say "  change  an update of the models that was cut off is put back first"
     else

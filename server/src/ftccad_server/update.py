@@ -110,6 +110,10 @@ class Update:
         self.said.append(text if text.endswith(".") else text + ".")
 
     def _end(self, otherwise: str) -> int:
+        if self.places.start.exists():   # recover has left it there
+            self.failed = True
+            self._say("The server did not start again. That is tried once more now, and every night. See: "
+                      "journalctl -u ftccad-server -e")
         self.state |= {"at": _now(), "said": " ".join(self.said) or otherwise}
         self._save_state()
         print(self.state["said"], flush=True)
@@ -474,16 +478,17 @@ def main(argv: Sequence[str] | None = None, update: Update | None = None) -> int
         if args.check:
             return update.check()
         if args.recover == "server":   # just before the server starts
-            if is_settled(places):
-                places.note.unlink(missing_ok=True)
+            if is_settled(places):   # looked at without the lock, so nothing may be changed here
                 return 0
             with lock(places):
-                recover(places, start=False)
-            print("The last update was cut off before its checks had ended, so the old version is back.")
+                if recover(places, start=False):
+                    print("The last update was cut off before its checks had ended, so the old version is back.")
             return 0
         if args.recover == "all":      # after the nightly run, however it ended
             with lock(places):
                 recover(places, start=True)
+            if places.start.exists():   # no failure: an install, which asks this too, may be what helps
+                print("The server did not start. See: journalctl -u ftccad-server -e", file=sys.stderr)
             return 0
         if not args.nightly:
             return by_hand(places)

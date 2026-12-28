@@ -490,11 +490,12 @@ def test_an_install_waits_for_an_update_that_is_at_work(places, jetson):
     assert "flock -n 9" in jetson["log"].read_text()
 
 
-def test_an_install_first_puts_back_an_update_that_was_cut_off(places, jetson):
+@pytest.mark.parametrize("note", ["switch.json", "start.json"])
+def test_an_install_first_puts_back_an_update_that_was_cut_off(places, jetson, note):
     state, venv = places["paths"]["MODELS_STATE"], places["paths"]["OPT"] / "venv" / "bin"
     state.mkdir(parents=True)
     venv.mkdir(parents=True)
-    (state / "switch.json").write_text("{}")
+    (state / note).write_text("{}")
     (venv / "python").write_text(f'#!/bin/bash\necho "python $*" >> "{jetson["log"]}"\nexit 1\n')
     (venv / "python").chmod(0o755)
     result, _ = run_install(places, jetson, "--plan")
