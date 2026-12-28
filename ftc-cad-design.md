@@ -159,27 +159,27 @@ So the laptop does all geometry and the Jetson stays light.
 
 Vlad picks a **model** and a **speed**. The speed is how hard the model is set to think: Quick (medium), Normal (high, the default) or Best (max). [Call] Each row shows rank, model, score, and the score's source and date. A model with no score shows "unranked", not a guess.
 
-**Only the newest models are listed.** [Vlad] That means the newest version of each line; older versions are hidden. On 2026-12-16 that is:
-- Claude: Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5
+**Only the newest models are listed.** [Vlad] That means the newest version of each line; older versions are hidden. On 2026-12-27 that is:
+- Claude: Fable 5.2, Opus 5.6, Sonnet 5.6, Haiku 5.5 (Opus 5.6 and Sonnet 5.6 need Claude Code 2.1.354 or newer)
 - GPT (from the list Vlad's own Codex login shows): 6.3 Astra, 6.2 Sol, 6.1 Terra, 6 Luna
 
-The Jetson checks for new versions daily. A new version replaces the old one in the list with a one-line notice. A job that is already running finishes on the model it started with.
+The Jetson checks for new versions daily (`ftccad-models.timer`, built 2026-12-28; how it works is in [deploy/jetson/README.md](deploy/jetson/README.md), "New AI models"). A new version replaces the old one in the list only after it has passed the server's own checks, and never under a running job: the job finishes on the model it started with, and the change waits for the next night. The one-line notice is in the Jetson's log and in `sudo ftccad-server update-models --check`; the app has no place for a notice from the server yet, so there it only shows as "New, not scored yet". Newer Claude models come with a newer Claude Code, which the Jetson installs itself; a newer Codex is still installed by hand.
 
-**The rank changes with the speed**, so the list re-sorts when the speed changes. Scores are from BenchCAD's Claude Code / Codex board, read 2026-12-15:
+**The rank changes with the speed**, so the list re-sorts when the speed changes. Scores are from BenchCAD's Claude Code / Codex board, read 2026-12-27:
 
 | # | Normal (high) | Score | # | Best (max) | Score |
 |---|---|---|---|---|---|
-| 1 | GPT-6.2 Sol | 0.640 | 1 | Claude Fable 5.2 | 0.835 |
-| 2 | Claude Fable 5.2 | about 0.609 | 2 | GPT-6.2 Sol | 0.731 |
-| 3 | Claude Opus 5.5 | 0.297 | 3 | Claude Opus 5.5 | 0.653 |
-| 4 | Claude Sonnet 5.5 | 0.165 | 4 | Claude Sonnet 5.5 | 0.609 |
+| 1 | Claude Opus 5.6 | about 0.790 | 1 | Claude Opus 5.6 | 0.914 |
+| 2 | Claude Sonnet 5.6 | about 0.708 | 2 | Claude Fable 5.2 | 0.835 |
+| 3 | GPT-6.2 Sol | 0.640 | 3 | Claude Sonnet 5.6 | 0.820 |
+| 4 | Claude Fable 5.2 | about 0.609 | 4 | GPT-6.2 Sol | 0.731 |
 | 5 | Claude Haiku 5.5 | 0.112 | 5 | Claude Haiku 5.5 | 0.229 |
 | New | GPT-6.3 Astra | no score yet | New | GPT-6.3 Astra | no score yet |
 
 - **Newest often means unscored.** GPT-6.3 Astra came out 2026-12-11 and has no score on this board. The version before it, 6.2 Astra, scored 0.746 (high) and 0.825 (max), so 6.3 may well belong near the top. The app shows it first in the list as "New, not scored yet" with that note, and never invents a number. GPT-6.1 Terra and GPT-6 Luna also have no score and sit at the bottom.
 - **How far to trust it:** this is the best public match, since it tests models inside the same two CLIs. It is not a neutral referee: the board credits each score to the company that makes the model, and it isn't an FTC test. Treat close scores as a tie. The picker says this in one line.
 - **Best is slow.** On the board's older, harder test, "max" took about 1 to 8 hours per task and "high" about 3 to 30 minutes. The app warns before a Best job.
-- **Keeping it current:** the Jetson re-reads the board weekly. If it can't, it keeps the old list and shows its date. The list is a plain file Vlad can edit.
+- **Keeping it current:** the Jetson re-reads the board weekly. If it can't, it keeps the old list and shows its date. A new version never takes over the old one's score. The list is a plain file Vlad can edit (`/etc/ftccad/models.json` on the Jetson).
 - **Not used for the rank:** CADGenBench. Its feed is live, but entries mix models with many different toolkits under free-form names, so it can't be turned into a model list reliably.
 - **Only models that work:** the server tests each model on Vlad's logins and greys out ones that fail.
 - **No silent swaps:** if a model is out of limit or fails, the app stops and asks. This is Vlad's standing rule. [Notes] This also holds at FTC CAD's share, and for helpers' models.

@@ -37,6 +37,7 @@ BAD_PLATE = PLATE.replace('Box(s["width"]', 'Box(s["wdith"]')
 LIMIT_TEXT = "You've hit your session limit · resets 3:45pm"
 MODEL_TEXT = "There's an issue with the selected model. It may not exist or you may not have access to it."
 MAIN_MODEL = "claude-haiku-5-5"   # what Claude Code's lines name for the smallest model
+OTHER_CLAUDES = {"fable": "claude-fable-5-2", "opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6"}
 _writing = threading.Lock()       # helpers print from threads of their own
 
 
@@ -47,6 +48,7 @@ class Program:
         self.url, self.name = url, name
         before = "--resume" if name == "claude" else "resume"
         self.resumed = args[args.index(before) + 1] if before in args else None
+        self.model = args[args.index("--model") + 1] if "--model" in args else None
         self.session = self.resumed or str(uuid.uuid4())
         text = sys.stdin.buffer.read().decode("utf-8")
         guide, _, self.message = text.partition(f"{MESSAGE_HEADER}\n\n")
@@ -425,10 +427,12 @@ def helpers(program: Program) -> None:
 
 
 def doctor_check(program: Program, order=lambda colours: colours, in_turn: bool = False,
-                 fail: bool = False, main_runs: bool = False, other_kind: bool = False) -> int | None:
+                 fail: bool = False, main_runs: bool = False, other_kind: bool = False,
+                 answers_as: str | None = None) -> int | None:
     """Does what doctor's prompt asks, with our tools only. `in_turn`: the 3 helpers of --trial's memory runs
     work one after another; `fail`: a memory run stops with an error after its helpers; `main_runs`: in the
-    memory runs the helpers only take pictures, and the run itself calls run_design 3 times at once."""
+    memory runs the helpers only take pictures, and the run itself calls run_design 3 times at once.
+    `answers_as`: the model that Claude Code's lines name, whatever was asked for."""
     program.begin()
     text = program.text
     if "https://example.com" in text:   # the helper part of --live
@@ -470,6 +474,8 @@ def doctor_check(program: Program, order=lambda colours: colours, in_turn: bool 
             helper.call("take_pictures")
         helper.end()
         program.say(first)
+    elif "Answer with only that word" in text:  # --try: one tiny request
+        program.say(_word(program.tool("read_design")))
     else:                                       # the main part of --live
         first = _word(program.tool("read_design"))
         second = _word(program.tool("run_design"))
@@ -477,9 +483,15 @@ def doctor_check(program: Program, order=lambda colours: colours, in_turn: bool 
         program.say(f"{first} {second} {colours} nothing: I have no shell and can't read files.")
     if program.name == "claude":
         program.line(type="assistant", parent_tool_use_id=None,
-                     message={"model": MAIN_MODEL, "content": [{"type": "text", "text": "..."}]})
+                     message={"model": answers_as or OTHER_CLAUDES.get(program.model, MAIN_MODEL),
+                              "content": [{"type": "text", "text": "..."}]})
     program.finish()
     return None
+
+
+def doctor_older_opus(program: Program) -> None:
+    """A Claude Code whose `opus` is still the model before."""
+    doctor_check(program, answers_as="claude-opus-5-5")
 
 
 def doctor_colours_reversed(program: Program) -> None:
@@ -627,7 +639,7 @@ MODES = {mode.__name__: mode for mode in (
     odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative,
     half_emoji, split_emoji, half_emoji_reason, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login,
     helpers, doctor_check, doctor_colours_reversed, doctor_helpers_in_turn, doctor_memory_fails, doctor_shell,
-    doctor_impatient, doctor_memory_main_runs, doctor_other_kind)}
+    doctor_impatient, doctor_memory_main_runs, doctor_other_kind, doctor_older_opus)}
 
 
 class FakeClaude(ClaudeAdapter):

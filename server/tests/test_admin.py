@@ -131,7 +131,7 @@ def test_logged_errors_name_the_place_but_not_the_text():
 def test_doctor_runs_the_checks_and_gives_their_exit_code(env, capsys, monkeypatch):
     import ftccad_server.doctor as doctor
     calls = []
-    monkeypatch.setattr(doctor, "main", lambda env, live: calls.append(live) or 3)
+    monkeypatch.setattr(doctor, "main", lambda env, live, only, tries: calls.append(live) or 3)
     assert main(["doctor"], env) == 3
     assert main(["doctor", "--live"], env) == 3
     assert calls == [False, True]
@@ -849,3 +849,53 @@ def test_the_commands_work_with_the_server_stopped(env, capsys, monkeypatch, at)
                  ["remove-laptop", "Sam's laptop"], ["owner", "Vlad"], ["remove-person", "Sam L."]):
         code, out, err = run(args, env, capsys)
         assert (code, err) == (0, ""), args
+
+
+# ---- doctor for one program, and update-models ----
+
+@pytest.fixture
+def doctor_runs(monkeypatch):
+    """doctor without programs: notes which checks ran, for which programs and models."""
+    import ftccad_server.doctor as doctor
+    ran = []
+
+    def checks(name):
+        async def run(env, adapters, launch, *more):
+            ran.append((name, sorted(adapters), *[m for m in more if isinstance(m, tuple)]))
+            return [doctor.Check(name, "ok", "Fine.")]
+        return run
+
+    for name in ("run_checks", "live_checks", "try_checks"):
+        monkeypatch.setattr(doctor, name, checks(name))
+    return ran
+
+
+@pytest.mark.parametrize("args, expected", [
+    (["--live"], [("run_checks", ["claude", "codex"]), ("live_checks", ["claude", "codex"], ())]),
+    (["--only", "claude"], [("run_checks", ["claude"])]),
+    (["--live", "--only", "claude", "--try", "opus", "--try", "sonnet"],
+     [("run_checks", ["claude"]), ("live_checks", ["claude"], ("opus", "sonnet"))]),
+    (["--only", "codex", "--try", "gpt-6.2-sol"], [("run_checks", ["codex"]), ("try_checks", ["codex"], ("gpt-6.2-sol",))]),
+])
+def test_doctor_checks_only_what_is_asked(env, capsys, doctor_runs, args, expected):
+    code, out, err = run(["doctor", *args], env, capsys)
+    assert (code, err) == (0, "") and out.endswith("All checks passed.\n")
+    assert doctor_runs == expected
+
+
+@pytest.mark.parametrize("args, said", [
+    (["--try", "gpt-9-sol"], "There is no model gpt-9-sol in the list. Use one of: fable, opus, sonnet, haiku, gpt-"),
+    (["--only", "claude", "--try", "gpt-6.2-sol"], "There is no model gpt-6.2-sol in the list. Use one of: fable, opus, sonnet, haiku."),
+])
+def test_doctor_refuses_a_model_that_is_not_in_the_list(env, capsys, doctor_runs, args, said):
+    code, out, err = run(["doctor", *args], env, capsys)
+    assert (code, out) == (1, "") and err.startswith(said) and doctor_runs == []
+
+
+def test_update_models_is_named_in_the_help_and_only_runs_as_root(env, capsys):
+    """The ftccad-server command of the Jetson hands it to update.py before this program starts."""
+    code, out, err = run(["update-models"], env, capsys)
+    assert (code, out) == (1, "") and err == "Run it on the Jetson with sudo: sudo ftccad-server update-models\n"
+    with pytest.raises(SystemExit):
+        main(["--help"], env)
+    assert "update-models" in capsys.readouterr().out

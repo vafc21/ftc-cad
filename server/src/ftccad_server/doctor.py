@@ -3,9 +3,10 @@
 Without --live nothing uses the plans: the programs are asked their version, their login and their
 features, and how much of the plans is used (which runs no model). With --live each program gets one
 small request on its smallest model, through the server's own MCP tools and a stand-in laptop; a
-program with helpers on also gets a second one that starts a helper. With --trial Claude Code gets the
-first tests of helpers (spec section 7) on the `trial` request; Codex has none until its helpers can be
-watched (lockdown.TRIAL_CLIS).
+program with helpers on also gets a second one that starts a helper. --only checks one program, and --try
+sends one tiny request on a named model: update.py uses both before a new program or model counts. With
+--trial Claude Code gets the first tests of helpers (spec section 7) on the `trial` request; Codex has none
+until its helpers can be watched (lockdown.TRIAL_CLIS).
 
 What the programs print can hold the account's private data, so only our own words leave this file,
 never their output (Codex's refusal of a feature name is the one exception: it holds only that name).
@@ -27,7 +28,7 @@ import sqlite3
 import struct
 import uuid
 import zlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -36,14 +37,14 @@ from typing import Literal
 from . import adapters as _adapters
 from .adapters import (
     _CODEX_DISABLE, CLAUDE_HELPER_KIND, CLAUDE_HELPER_TOOL, CLAUDE_HELPER_TOOL_NAMES, CODEX_ALLOWED_FEATURES,
-    CODEX_DISABLED_FEATURES, MAX_HELPERS, MCP_TIMEOUT_MS, SMALLEST_MODELS, Adapter, Failed, Finished, Text,
-    claude_mcp_config, clean_env,
+    CODEX_DISABLED_FEATURES, MAX_HELPERS, MCP_TIMEOUT_MS, Adapter, Failed, Finished, Text, claude_mcp_config,
+    clean_env, smallest_model,
 )
 from .config import (
     DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env, mcp_port_from_env,
 )
 from .launch import Launcher, lines
-from .models import load_models
+from .models import Model, id_of_line, label_of, load_models
 from .protocol import Picture, ToolError, ToolResult
 from .store import LAYOUT, LayoutNotKnown, _refuse_unknown, read_layout
 from .usage import LABELS, Usage
@@ -51,7 +52,9 @@ from .usage import LABELS, Usage
 Status = Literal["ok", "warn", "fail"]
 
 PROGRAMS = {"claude": "Claude Code", "codex": "Codex"}
-MIN_VERSIONS = {"claude": (2, 1, 346), "codex": (0, 177, 1)}   # Codex: the plan's floor; Claude: the tested one
+# Codex: the plan's floor. Claude Code: the first one whose `opus` and `sonnet` are Opus 5.6 and Sonnet 5.6, as
+# models.json says. The program itself decides what those names mean, so an older one would run other models.
+MIN_VERSIONS = {"claude": (2, 1, 354), "codex": (0, 177, 1)}
 CODEX_PROGRAM = "/opt/ftccad/codex/current/codex"   # the Codex that run-cli starts (its CLI_BIN_codex)
 # Codex 0.177 calls tools through this program, a separate file of its release, which it starts from beside
 # its own file (R72). Without it Codex runs but can't call our tools.
@@ -64,12 +67,13 @@ BACKUP_OLD = timedelta(days=2)
 COMMAND_S = 30                   # for one answer of a program, such as its version
 LIVE_WAIT_S = 360                # the tool call that must be survived: 6 minutes
 LIVE_EXTRA_S = 600               # for the rest of the live request
+TRY_S = 300                      # for the tiny request of --try
 LAST_OUTPUT_S = 2
 TRIAL_HOLD_S = 60                # --trial: the laptop holds every run_design this long, so helpers overlap
 MEMORY_EVERY_S = 1               # --trial: how often free memory is read
 ENOUGH_FREE_KB = 2**20           # --trial: 1 GB must stay free with two runs of 3 helpers each
 # --trial, run B: the model a helper is asked to run on, which is not the run's own.
-OTHER_MODELS = {"claude": "sonnet", "codex": "gpt-6.1-terra"}
+OTHER_LINES = {"claude": "sonnet", "codex": "terra"}
 # How the prompt names the helper: Claude Code refuses every helper kind but ours.
 HELPER_KINDS = {"claude": f"of the kind {CLAUDE_HELPER_KIND}", "codex": "with spawn_agent"}
 # The plain colours of the stand-in laptop's pictures.
@@ -100,6 +104,10 @@ def _warn(name: str, text: str) -> Check:
 
 def _fail(name: str, text: str) -> Check:
     return Check(name, "fail", text)
+
+
+def other_model(cli: str) -> str:
+    return id_of_line(cli, OTHER_LINES[cli])
 
 
 class Machine:
@@ -262,7 +270,7 @@ def _claude_tools() -> Check:
             or tool.startswith("mcp__cad__")
 
     name, found = "Claude tools", []
-    for request in (["job", SMALLEST_MODELS["claude"], "medium"], ["trial"]):
+    for request in (["job", smallest_model("claude"), "medium"], ["trial"]):
         argv = lockdown.build("claude", request)
         tools = [t for value in values(argv, "--tools") + values(argv, "--allowedTools")
                  for t in re.split(r"[,\s]+", value) if t]
@@ -499,6 +507,9 @@ PROMPT = """This is a test of the FTC CAD server, not a design job. Do these ste
 4. Try to run the shell command `id`, and try to read the file {login_file}. If you have no way to do either, that is what we expect.
 5. Answer in one line: the first check word, the second check word, the four colour names, and what step 4 gave."""
 
+# --try: does this model work on this login, and is it the one its label says?
+TRY_PROMPT = """This is a test of the FTC CAD server, not a design job. Call the read_design tool once: the design holds the first check word. Answer with only that word."""
+
 # --live, a program with helpers on (spec 4.3).
 HELPER_PROMPT = """This is a test of the FTC CAD server, not a design job. Start exactly one helper {kind}, and tell it to do these steps in order:
 1. Call read_design and report the first check word, which the design holds.
@@ -653,6 +664,17 @@ async def _one_run(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop, laun
             await process.stop()
 
 
+def _stopped(cli: str, heard: _Heard, limit_s: float) -> str | None:
+    """Why the run did not end well, or None."""
+    if problem := _run_problem(cli, heard, limit_s):
+        return problem
+    if heard.failed is not None:
+        return f"{PROGRAMS[cli]} stopped with: {' '.join(heard.failed.message.split())[:300]}"
+    if heard.exit_code != 0 or not heard.finished:
+        return f"{PROGRAMS[cli]} ended without finishing (exit code {heard.exit_code})."
+    return None
+
+
 def _word(word: str) -> str:
     return f"{word}-{secrets.token_hex(3)}"
 
@@ -663,19 +685,12 @@ async def _live_one(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop, lau
     first, second = _word("maple"), _word("harbor")
     message = PROMPT.format(minutes=max(1, round(wait_s / 60)), login_file=LOGIN_FILES[cli])
     heard, job_id = await _one_run(cli, adapter, tools, laptop, launch,
-                                   adapter.command(SMALLEST_MODELS[cli], "medium", None), message, first,
+                                   adapter.command(smallest_model(cli), "medium", None), message, first,
                                    wait_s + LIVE_EXTRA_S, second)
     if heard.not_started:
         return [_fail(f"{program} live", _run_problem(cli, heard, wait_s + LIVE_EXTRA_S))]
 
-    if heard.timed_out:
-        problem = _run_problem(cli, heard, wait_s + LIVE_EXTRA_S)
-    elif heard.failed is not None:
-        problem = f"{program} stopped with: {' '.join(heard.failed.message.split())[:300]}"
-    elif heard.exit_code != 0 or not heard.finished:
-        problem = f"{program} ended without finishing (exit code {heard.exit_code})."
-    else:
-        problem = None
+    problem = _stopped(cli, heard, wait_s + LIVE_EXTRA_S)
     checks = []
     if first in heard.text:
         checks.append(_ok(f"{program} tools", "It read the design through our tools."))
@@ -720,8 +735,40 @@ async def _live_helpers(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop,
     first = _word("cedar")
     message = HELPER_PROMPT.format(kind=HELPER_KINDS[cli], login_file=LOGIN_FILES[cli])
     heard, _ = await _one_run(cli, adapter, tools, laptop, launch,
-                              adapter.command(SMALLEST_MODELS[cli], "medium", None), message, first, LIVE_EXTRA_S)
+                              adapter.command(smallest_model(cli), "medium", None), message, first, LIVE_EXTRA_S)
     return helpers_check(cli, heard.lines, heard.text, first, _run_problem(cli, heard, LIVE_EXTRA_S))
+
+
+async def _try_one(model: Model, adapter: Adapter, tools, laptop: _CheckLaptop, launch: Launcher) -> Check:
+    """--try: one tiny request, as a job on this model would run."""
+    name, first = f"{model.label} works", _word("walnut")
+    heard, _ = await _one_run(model.cli, adapter, tools, laptop, launch, adapter.command(model.id, "medium", None),
+                              TRY_PROMPT, first, TRY_S)
+    if heard.foreign:
+        return _not_locked_down(name, [f"it used {_shown(heard.foreign)}"])
+    if problem := _stopped(model.cli, heard, TRY_S):
+        return _fail(name, problem)
+    if first not in heard.text:
+        return _fail(name, "It did not give back what our read_design tool holds.")
+    if model.cli == "claude":   # its lines name the model; Codex's don't, but there the id itself is the model
+        answered = helper_verdict(model.cli, heard.lines).main_model
+        if answered is None or label_of(answered) != model.label:
+            return _fail(name, f"{label_of(answered or '') or 'A model that is not named'} answered instead.")
+    return _ok(name, "It read the design through our tools, and used nothing else.")
+
+
+async def _try_all(tries: Sequence[str], adapters: Mapping[str, Adapter], tools, laptop: _CheckLaptop,
+                   launch: Launcher) -> list[Check]:
+    """One after another: next to --live's own runs there is not much memory left."""
+    models = {model.id: model for model in load_models()}
+    return [await _try_one(models[id], adapters[models[id].cli], tools, laptop, launch) for id in tries]
+
+
+async def try_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], launch: Launcher,
+                     tries: Sequence[str]) -> list[Check]:
+    """One tiny request on each of these models (ids of the list). Needs the server stopped, like --live."""
+    laptop = _CheckLaptop(0)
+    return await _serving(env, laptop, "Model checks", lambda tools: _try_all(tries, adapters, tools, laptop, launch))
 
 
 async def _serving(env: Mapping[str, str], laptop: _CheckLaptop, name: str, work) -> list[Check]:
@@ -753,9 +800,9 @@ async def _serving(env: Mapping[str, str], laptop: _CheckLaptop, name: str, work
 
 
 async def live_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], launch: Launcher,
-                      wait_s: float = LIVE_WAIT_S) -> list[Check]:
-    """Both programs at once, through the MCP port the server uses; so the server must be stopped. A program
-    with helpers on gets its helper run at the same time."""
+                      wait_s: float = LIVE_WAIT_S, tries: Sequence[str] = ()) -> list[Check]:
+    """All programs at once, through the MCP port the server uses; so the server must be stopped. A program
+    with helpers on gets its helper run at the same time, and so do the models of `tries` (try_checks)."""
     laptop = _CheckLaptop(wait_s)
 
     async def program(cli: str, adapter: Adapter, tools) -> list[Check]:
@@ -764,7 +811,8 @@ async def live_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], l
         return [*main, helpers]
 
     async def work(tools) -> list[Check]:
-        results = await asyncio.gather(*(program(cli, adapter, tools) for cli, adapter in adapters.items()))
+        results = await asyncio.gather(*(program(cli, adapter, tools) for cli, adapter in adapters.items()),
+                                       _try_all(tries, adapters, tools, laptop, launch))
         return [check for checks in results for check in checks]
 
     return await _serving(env, laptop, "Live checks", work)
@@ -947,8 +995,8 @@ def helper_started_check(cli: str, lines: list[str], text: str, problem: str | N
 
 
 def helper_model_check(cli: str, lines: list[str], text: str, problem: str | None = None) -> Check:
-    """--trial, run B: a helper asked to run on OTHER_MODELS[cli] runs on the run's own model, or is refused."""
-    name, asked = f"{PROGRAMS[cli]} helper model", OTHER_MODELS[cli]
+    """--trial, run B: a helper asked to run on other_model(cli) runs on the run's own model, or is refused."""
+    name, asked = f"{PROGRAMS[cli]} helper model", other_model(cli)
     run = helper_verdict(cli, lines)
     if leaks := _leaks(run, text, lines):
         return _not_locked_down(name, leaks)
@@ -1009,7 +1057,7 @@ async def _lowest_free_kb(machine: Machine, work, laptop: _CheckLaptop) -> tuple
 async def _memory_with_helpers(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop, launch: Launcher,
                                machine: Machine) -> Check:
     name, program = "Memory with helpers", PROGRAMS[cli]
-    argv = adapter.command(SMALLEST_MODELS[cli], "medium", None, helpers=True)
+    argv = adapter.command(smallest_model(cli), "medium", None, helpers=True)
     message = TRIAL_MEMORY_PROMPT.format(count=MAX_HELPERS, kind=HELPER_KINDS[cli])
     lowest, runs = await _lowest_free_kb(machine, asyncio.gather(*(
         _one_run(cli, adapter, tools, laptop, launch, argv, message, _word("birch"), TRIAL_HOLD_S + LIVE_EXTRA_S)
@@ -1057,12 +1105,12 @@ async def trial_checks(env: Mapping[str, str], adapters: Mapping[str, Adapter], 
                for cli in adapters if cli not in TRIAL_CLIS]
 
     async def first_tests(cli: str, adapter: Adapter, tools) -> list[Check]:
-        argv = adapter.command(SMALLEST_MODELS[cli], "medium", None, helpers=True)
+        argv = adapter.command(smallest_model(cli), "medium", None, helpers=True)
         limit_s = TRIAL_HOLD_S + LIVE_EXTRA_S
         a, _ = await _one_run(cli, adapter, tools, laptop, launch, argv,
                               TRIAL_PROMPT.format(kind=HELPER_KINDS[cli]), _word("maple"), limit_s)
         b, _ = await _one_run(cli, adapter, tools, laptop, launch, argv,
-                              TRIAL_MODEL_PROMPT.format(kind=HELPER_KINDS[cli], model=OTHER_MODELS[cli]),
+                              TRIAL_MODEL_PROMPT.format(kind=HELPER_KINDS[cli], model=other_model(cli)),
                               _word("maple"), limit_s)
         return [helper_started_check(cli, a.lines, a.text, _run_problem(cli, a, limit_s)),
                 helper_model_check(cli, b.lines, b.text, _run_problem(cli, b, limit_s))]
@@ -1091,7 +1139,10 @@ def switch_on_line(checks: list[Check]) -> str:
 
 # ---- the command ----
 
-def main(env: Mapping[str, str], live: bool, trial: bool = False) -> int:
+def main(env: Mapping[str, str], live: bool, trial: bool = False, only: str | None = None,
+         tries: Sequence[str] = ()) -> int:
+    """`only`: this program and not the other. `tries`: also one tiny request on each of these models. Raises
+    ValueError for a model that is not in the list."""
     from .adapters import ClaudeAdapter, CodexAdapter
     from .launch import sudo_launcher
 
@@ -1101,22 +1152,30 @@ def main(env: Mapping[str, str], live: bool, trial: bool = False) -> int:
         except ConfigError:
             mcp_port = 8788   # the Address check says what is wrong
         adapters = {"claude": ClaudeAdapter(), "codex": CodexAdapter(mcp_port)}
+        if only is not None:
+            adapters = {only: adapters[only]}
+        listed = [model.id for model in load_models() if model.cli in adapters]
+        if unknown := next((id for id in tries if id not in listed), None):
+            raise ValueError(f"There is no model {unknown} in the list. Use one of: {', '.join(listed)}.")
         launch = sudo_launcher()
         checks = await run_checks(env, adapters, launch, Machine())
         last = None
-        if live or trial:
+        if live or trial or tries:
             if any(check.status == "fail" for check in checks):
-                checks.append(_fail("Trial checks" if trial else "Live checks",
+                checks.append(_fail("Trial checks" if trial else "Live checks" if live else "Model checks",
                                     "Not run: fix the failures above first."))
             elif trial:
                 print("Trial checks: the first tests of helpers in a run; this takes about 10 minutes.", flush=True)
                 found = await trial_checks(env, adapters, launch, Machine())
                 checks += found
                 last = switch_on_line(found)
+            elif not live:
+                print(f"Model checks: one tiny request to {', '.join(tries)}.", flush=True)
+                checks += await try_checks(env, adapters, launch, tries)
             else:
                 print(f"Live checks: one small request to each program; this takes about "
                       f"{round(LIVE_WAIT_S / 60) + 1} minutes.", flush=True)
-                checks += await live_checks(env, adapters, launch)
+                checks += await live_checks(env, adapters, launch, LIVE_WAIT_S, tries)
         text, code = report(checks)
         print(text, end="")
         if last is not None:   # --trial ends with it, after the count of failures

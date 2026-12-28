@@ -6,7 +6,8 @@
 #     sudo ./install.sh      does it; safe to run again: what is already right is left alone
 #
 # It never touches docker, the desktop, Tailscale's settings or the system's Python. The pinned
-# versions of what it downloads are in versions.env. See README.md for what comes after it.
+# versions of what it downloads are in versions.env. A newer Claude Code that the nightly update of the models
+# (ftccad-models.timer) has installed stays. See README.md for what comes after it.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -24,6 +25,7 @@ LINK=/usr/local/bin/ftccad-server
 HOME_SERVER=/var/lib/ftccad
 HOME_CLAUDE=/var/lib/ftccad-claude
 HOME_CODEX=/var/lib/ftccad-codex
+MODELS_STATE=/var/lib/ftccad-models
 # ---- end of places ----
 
 BIN=$OPT/bin
@@ -93,7 +95,7 @@ say ""
 say "This computer:"
 [ "$(uname -s)" = Linux ] || problem "This is not Linux."
 [ "$(uname -m)" = aarch64 ] || problem "This is not an aarch64 computer; the downloads are for the Jetson."
-for tool in systemctl tailscale curl tar sha256sum visudo useradd getent ss install runuser; do
+for tool in systemctl tailscale curl tar sha256sum visudo useradd getent ss install runuser flock gpgv; do
     command -v "$tool" >/dev/null || problem "The program $tool is missing."
 done
 TAILSCALE_IP=
@@ -107,7 +109,7 @@ else
 fi
 if command -v ss >/dev/null && ! systemctl is-active --quiet ftccad-server 2>/dev/null; then
     for port in 8787 8788; do
-        if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+        if [ -n "$(ss -ltnH "sport = :$port" 2>/dev/null)" ]; then
             problem "Port $port is used by another program."
         fi
     done
@@ -126,6 +128,19 @@ if [ $PLAN = 1 ] && [ "$(id -u)" != 0 ]; then
 fi
 if [ $PLAN = 0 ] && [ $PROBLEMS -gt 0 ]; then
     die "nothing was changed; fix what is listed above first."
+fi
+# The nightly update of the models (server/src/ftccad_server/switch.py) and this script never work at the same time.
+if [ -e "$MODELS_STATE/switch.json" ]; then
+    if [ $PLAN = 1 ]; then
+        say "  change  an update of the models that was cut off is put back first"
+    else
+        "$VENV/bin/python" -I -m ftccad_server.update --recover all ||
+            die "an update of the models is not finished (see above); nothing was changed."
+    fi
+fi
+if [ $PLAN = 0 ] && [ -d "$MODELS_STATE" ]; then
+    exec 9>"$MODELS_STATE/lock"
+    flock -n 9 || die "an update of the models is being checked now; nothing was changed. Try again in about 10 minutes."
 fi
 WORK= # the downloads and other temporary files; gone when install.sh ends, however it ends
 if [ $PLAN = 0 ]; then
@@ -195,7 +210,7 @@ check_sha256() { # FILE PUBLISHED PINNED: both must be the file's SHA-256
     say "          SHA-256 checked: $got"
 }
 
-uv_ok() { [ -x "$UV" ] && "$UV" --version 2>/dev/null | grep -q "^uv $UV_VERSION "; }
+uv_ok() { [ -x "$UV" ] && [[ "$("$UV" --version 2>/dev/null)" == "uv $UV_VERSION "* ]]; }
 get_uv() {
     local tmp=$WORK/uv
     mkdir "$tmp"
@@ -291,6 +306,11 @@ with open(path, "w") as file:
 PY
     as_user ftccad-claude chmod 0600 "$CLAUDE_SETTINGS"
 }
+# VERSION PINNED: is it a version, newer than the pinned one, and there? Then the nightly update installed it.
+newer_claude() {
+    [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$1" != "$2" ] && [ -x "$OPT/claude/$1/claude" ] &&
+        [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+}
 claude_ok() { [ -x "$CLAUDE_DIR/claude" ] && links_to "$CLAUDE_CURRENT" "$CLAUDE_VERSION"; }
 get_claude() {
     local tmp=$WORK/claude want
@@ -358,6 +378,7 @@ step "$EMPTY/claude: Claude Code starts in it and can't write to it (root, 0555,
 step "$EMPTY/codex: Codex starts in it and can't write to it (root, 0555, empty)" \
     dir_ok make_dir "$EMPTY/codex" 555 root:root
 step "$ETC (root, 0755)" dir_ok make_dir "$ETC" 755 root:root
+step "$MODELS_STATE: what the nightly update of the models did (root, 0755)" dir_ok make_dir "$MODELS_STATE" 755 root:root
 step "$DATA: the database (made by ftccad, 0700)" user_dir_ok user_dir ftccad "$DATA" 700
 step "$BACKUPS: the nightly copies (made by ftccad, 0700)" user_dir_ok user_dir ftccad "$BACKUPS" 700
 step "$TMPFILES: makes /run/ftccad/claude and /run/ftccad/codex (each its user's alone, 0700) at every start, for run-cli's process ids" \
@@ -375,8 +396,13 @@ step "the server from $REPO/server, with its packages from PyPI exactly as in $L
     server_ok install_server
 step "Codex $CODEX_VERSION from $CODEX_URL, and its tool host from $CODEX_HOST_URL, each checked against GitHub's digest and versions.env, to $CODEX_DIR/codex and $CODEX_DIR/codex-code-mode-host, with the link $CODEX_CURRENT" \
     codex_ok get_codex
-step "Claude Code $CLAUDE_VERSION from $CLAUDE_URL, checked against its manifest and versions.env, to $CLAUDE_DIR/claude, with the link $CLAUDE_CURRENT" \
-    claude_ok get_claude
+CLAUDE_NOW=$(readlink "$CLAUDE_CURRENT" 2>/dev/null) || CLAUDE_NOW=
+if newer_claude "$CLAUDE_NOW" "$CLAUDE_VERSION"; then
+    say "  ok      Claude Code $CLAUDE_NOW is newer than the pinned $CLAUDE_VERSION: the nightly update installed it after its checks, so it is kept"
+else
+    step "Claude Code $CLAUDE_VERSION from $CLAUDE_URL, checked against its manifest and versions.env, to $CLAUDE_DIR/claude, with the link $CLAUDE_CURRENT" \
+        claude_ok get_claude
+fi
 step "$HOME_CODEX/.local/bin/codex -> $CODEX_CURRENT/codex, for the login (made by ftccad-codex)" \
     login_link_ok link_for_login ftccad-codex "$HOME_CODEX" codex
 step "$HOME_CLAUDE/.local/bin/claude -> $CLAUDE_CURRENT/claude, for the login (made by ftccad-claude)" \
@@ -402,7 +428,7 @@ grep -v '^#' "$HERE/ftccad.sudoers" | sed 's/^/            /'
 
 say ""
 say "Services:"
-for unit in ftccad-server.service ftccad-backup.service ftccad-backup.timer; do
+for unit in ftccad-server.service ftccad-backup.service ftccad-backup.timer ftccad-models.service ftccad-models.timer; do
     step "$UNITS/$unit" file_ok put_file "$HERE/$unit" "$UNITS/$unit" 644 root:root
 done
 if [ $PLAN = 0 ]; then
@@ -421,6 +447,9 @@ if running ftccad-server.service; then
         systemctl restart ftccad-server.service
     fi
 fi
+# After the restart: a server from before this update would not understand the question whether a job runs.
+step "ftccad-models.timer enabled and started: looks for newer AI models every night at 04:30 (off with FTCCAD_AUTO_UPDATE=0 in $ENV_FILE)" \
+    timer_ok enable_now ftccad-models.timer
 
 say ""
 if [ $PLAN = 1 ]; then

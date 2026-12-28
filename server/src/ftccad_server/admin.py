@@ -49,8 +49,11 @@ def _set_up_logging() -> None:
     logging.getLogger("ftccad_server").setLevel(logging.INFO)
 
 
+UPDATE_STOP_S = 30   # update.py waits longer than this, so a server that still runs then has said no
+
+
 def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher) -> None:
-    """Runs until Ctrl+C or SIGTERM."""
+    """Runs until Ctrl+C or SIGTERM; or until SIGUSR1, if no job runs then (update.py, before it changes a program)."""
     _set_up_logging()   # before the app is built
     from .app import create_app, serve   # not needed, and slow to load, for the other commands
 
@@ -59,6 +62,16 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
         for sig in (signal.SIGINT, signal.SIGTERM):
             asyncio.get_running_loop().add_signal_handler(sig, stop.set)
         app = create_app(settings, adapters, launch)
+
+        def stop_for_update() -> None:
+            if not app.state.jobs.close_if_idle():
+                log.info("A job runs, so the server does not stop for an update.")
+                return
+            log.info("No job runs: the server stops for an update.")
+            asyncio.get_running_loop().call_later(UPDATE_STOP_S, os._exit, 0)   # only if something hangs
+            stop.set()
+
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, stop_for_update)
         if note := app.state.store.upgrade_note:   # this start took the database to a new layout
             log.info(note)
         await serve(app, settings, stop)
@@ -431,6 +444,12 @@ def _parser() -> argparse.ArgumentParser:
     runs.add_argument("--trial", action="store_true",
                       help="also run the first tests of helpers in a run (about 10 minutes; uses the plans a "
                            "little; needs the server stopped)")
+    doctor.add_argument("--only", choices=CLIS, help="check this program and not the other one")
+    doctor.add_argument("--try", dest="tries", metavar="MODEL", action="append", default=[],
+                        help="also send one tiny request on this model of the list, such as opus (needs the server "
+                             "stopped); may be given more than once")
+    sub.add_parser("update-models", help="on the Jetson, with sudo: look for new AI models now, as it does by itself "
+                                         "every night; --check only says what it would do")
     limit = sub.add_parser("limit", help="show how much of each plan's limits FTC CAD may use, or change it")
     limit.add_argument("words", nargs="*", metavar="[PLAN] [PERCENT]",
                        help="PERCENT alone sets both plans; PLAN (claude or gpt) and PERCENT sets one")
@@ -456,7 +475,10 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             _set_up_logging()
             if args.trial:
                 return doctor.main(env, live=False, trial=True)
-            return doctor.main(env, live=args.live)
+            return doctor.main(env, live=args.live, only=args.only, tries=tuple(args.tries))
+        if args.command == "update-models":   # the Jetson's ftccad-server command never gets here with it
+            print("Run it on the Jetson with sudo: sudo ftccad-server update-models", file=sys.stderr)
+            return 1
         if args.command == "add-laptop":   # opens nothing
             print(ADD_LAPTOP_MOVED, file=sys.stderr)
             return 1

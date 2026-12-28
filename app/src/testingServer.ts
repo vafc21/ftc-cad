@@ -37,7 +37,7 @@ const ranked = (high: [number, number], max: [number, number], about = false) =>
 const NO_RANKS = { medium: null, high: null, max: null };
 const SCORES = { name: "BenchCAD", url: "https://benchcad.com/leaderboard", read_on: "2026-12-15" };
 
-/** As the server sends them, with the real scores of ftc-cad-design.md. */
+/** As the server sends them, with the board's scores of 15 Dec 2026. The server has newer ones since. */
 export const MODELS = [
   { cli: "claude", id: "fable", label: "Claude Fable 5.2", ranks: ranked([2, 0.609], [1, 0.835], true) },
   { cli: "claude", id: "opus", label: "Claude Opus 5.5", ranks: ranked([3, 0.297], [3, 0.653]) },

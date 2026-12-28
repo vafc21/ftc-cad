@@ -8,6 +8,9 @@ After=network-online.target tailscaled.service
 Type=simple
 User=ftccad
 Group=ftccad
+# As root ("+"): if a power cut ended an update of the models before its checks had passed, the version before it is
+# put back first. While such checks run the server does not start; it is tried again until they are done.
+ExecStartPre=+/opt/ftccad/bin/ftccad-server update-models --recover server
 ExecStart=/opt/ftccad/bin/ftccad-server serve
 # It exits if it can't start, for example while the database is locked: then it is tried again.
 Restart=on-failure

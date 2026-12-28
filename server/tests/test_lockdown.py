@@ -149,7 +149,7 @@ def test_the_program_gets_the_normal_signals_not_pythons_ignored_ones(tmp_path, 
 
 from ftccad_server import adapters as adapters_module  # noqa: E402
 from ftccad_server.adapters import (  # noqa: E402
-    CLAUDE_HELPER_LIMIT_ENV, CLAUDE_HELPER_MODEL_ENV, CLAUDE_HELPER_MODEL_FORCE_ENV, SMALLEST_MODELS,
+    CLAUDE_HELPER_LIMIT_ENV, CLAUDE_HELPER_MODEL_ENV, CLAUDE_HELPER_MODEL_FORCE_ENV, smallest_model,
 )
 from ftccad_server.lockdown import extra_env  # noqa: E402
 
@@ -158,16 +158,16 @@ ADAPTERS = {"claude": CLAUDE, "codex": CODEX}
 
 @pytest.mark.parametrize("cli", ["claude", "codex"])
 def test_trial_is_a_closed_form_with_no_arguments(cli):
-    for request_ in (["trial", "opus"], ["trial", SMALLEST_MODELS[cli]], ["trial", "medium"], ["trial", "--debug"]):
+    for request_ in (["trial", "opus"], ["trial", smallest_model(cli)], ["trial", "medium"], ["trial", "--debug"]):
         with pytest.raises(Refused):
             build(cli, request_)
 
 
 def test_trial_builds_the_helper_command_line_on_the_smallest_model(monkeypatch):
-    assert build("claude", ["trial"]) == CLAUDE.command(SMALLEST_MODELS["claude"], "medium", None, helpers=True)
-    assert build("claude", ["trial"]) == build("claude", ["job", SMALLEST_MODELS["claude"], "medium"])   # helpers on
+    assert build("claude", ["trial"]) == CLAUDE.command(smallest_model("claude"), "medium", None, helpers=True)
+    assert build("claude", ["trial"]) == build("claude", ["job", smallest_model("claude"), "medium"])   # helpers on
     monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", False)
-    assert build("claude", ["trial"]) != build("claude", ["job", SMALLEST_MODELS["claude"], "medium"])
+    assert build("claude", ["trial"]) != build("claude", ["job", smallest_model("claude"), "medium"])
 
 
 def test_there_is_no_codex_trial_until_its_helpers_are_tested():
@@ -175,7 +175,7 @@ def test_there_is_no_codex_trial_until_its_helpers_are_tested():
     with pytest.raises(Refused):
         build("codex", ["trial"])
     with pytest.raises(Refused):
-        request_for("codex", CODEX.command(SMALLEST_MODELS["codex"], "medium", None, helpers=True))
+        request_for("codex", CODEX.command(smallest_model("codex"), "medium", None, helpers=True))
     assert run("job-1", "/bin/echo", "codex", "trial").returncode == 2
 
 
@@ -183,15 +183,15 @@ def test_request_for_finds_trial_and_a_job_on_the_trial_model_is_still_a_job(mon
     monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", False)
     assert request_for("claude", build("claude", ["trial"])) == ["trial"]
     monkeypatch.setitem(adapters_module.HELPERS_ON, "claude", True)
-    job = ["job", SMALLEST_MODELS["claude"], "medium"]
+    job = ["job", smallest_model("claude"), "medium"]
     assert build("claude", job) == build("claude", ["trial"])
     assert request_for("claude", build("claude", job)) == job
 
 
 def test_with_codex_helpers_on_a_codex_helper_job_is_a_job(monkeypatch):
     monkeypatch.setitem(adapters_module.HELPERS_ON, "codex", True)
-    job = ["job", SMALLEST_MODELS["codex"], "medium"]
-    assert build("codex", job) == CODEX.command(SMALLEST_MODELS["codex"], "medium", None, helpers=True)
+    job = ["job", smallest_model("codex"), "medium"]
+    assert build("codex", job) == CODEX.command(smallest_model("codex"), "medium", None, helpers=True)
     assert request_for("codex", build("codex", job)) == job
 
 
@@ -239,7 +239,7 @@ def changed_one_flag(argv):
 @pytest.mark.parametrize("helpers_on", [False, True])
 def test_no_request_lets_the_server_choose_a_helper_flag(cli, helpers_on, monkeypatch):
     monkeypatch.setitem(adapters_module.HELPERS_ON, cli, helpers_on)
-    trial = ADAPTERS[cli].command(SMALLEST_MODELS[cli], "medium", None, helpers=True)   # Claude's is the trial
+    trial = ADAPTERS[cli].command(smallest_model(cli), "medium", None, helpers=True)   # Claude's is the trial
     lines = [trial, ADAPTERS[cli].command(MODELS[cli][0], "high", SESSION, helpers=True)]
     for argv in lines[:1] + (lines[1:] if helpers_on else []):
         for changed in changed_one_flag(argv):

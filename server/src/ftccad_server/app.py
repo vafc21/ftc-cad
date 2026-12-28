@@ -32,7 +32,7 @@ from .files import DAMAGED, MAX_FILE_BYTES, FileRefused, FileStore
 from .hub import Hub
 from .jobs import BROKEN, Jobs, Refused
 from .launch import Launcher
-from .models import load_models
+from .models import load_models, with_new_scores
 from .protocol import (
     BadMessage, ErrorMsg, JobDismiss, JobStart, JobStop, MeMsg, ServerMessage, Text, ToolResult, dump, parse_client,
 )
@@ -320,6 +320,7 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
 
     @app.get("/models")
     async def models():
+        jobs.models = with_new_scores(jobs.models)
         return [asdict(model) for model in jobs.models]
 
     @app.get("/usage")

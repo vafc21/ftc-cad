@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from .models import load_models
+from .models import id_of_line, load_models
 
 MESSAGE_HEADER = "Message from the student:"
 EFFORTS = ("medium", "high", "max")
@@ -67,7 +67,7 @@ CODEX_ALLOWED_FEATURES = (
 # tool calls can't be watched yet, and no setting holds a Codex helper to the picked model (spec 11.3).
 HELPERS_ON: dict[str, bool] = {"claude": True, "codex": False}
 MAX_HELPERS = 3
-SMALLEST_MODELS = {"claude": "haiku", "codex": "gpt-6-luna"}      # for doctor's runs and the `trial` request
+SMALLEST_LINES = {"claude": "haiku", "codex": "luna"}      # for doctor's runs and the `trial` request
 CAD_TOOLS = ("read_design", "write_design", "run_design", "take_pictures")
 
 # Claude Code 2.1.346: `--tools Agent` gives the helper tool, whose tool uses are named "Agent"; the init line lists
@@ -114,6 +114,11 @@ def claude_agents_json() -> str:
         "tools": [f"mcp__cad__{tool}" for tool in CAD_TOOLS],
         "model": "inherit",
     }}, sort_keys=True, separators=(",", ":"))
+
+
+def smallest_model(cli: str) -> str:
+    """The id of the program's smallest model, whichever version of its line is in the list now."""
+    return id_of_line(cli, SMALLEST_LINES[cli])
 
 
 # Only these names are copied from the server's environment. Paid-key names and
@@ -335,6 +340,12 @@ class ClaudeAdapter:
     def usage_command(self) -> list[str]:
         # Without the last option it saves the answer, with its private part, in a file of its own.
         return ["claude", "-p", "/usage", "--output-format", "json",
+                "--restricted", "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
+
+    def name_command(self, model: str) -> list[str]:
+        """The same question, which runs no model, with the lines of a run: the first one says which model this
+        Claude Code runs for the name `model` (update.py). Tested with 2.1.353, 2.1.354 and 2.1.358."""
+        return ["claude", "-p", "/usage", "--model", model, "--output-format", "stream-json", "--verbose",
                 "--restricted", "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
 
     def env(self, job_token: str) -> dict[str, str]:
