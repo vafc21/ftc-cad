@@ -280,7 +280,7 @@ fn a_file_put_in_the_run_folder_by_the_app_is_readable_by_the_design() {
     worker.wait_ready().unwrap();
     let run = project.job_dir.join("run-1");
     fs::create_dir(&run).unwrap();
-    let input = run.join("input.step");
+    let input = run.join("input.cad");
     let mut copy = fs::File::create_new(&input).unwrap();
     std::io::copy(&mut fs::File::open(&stored).unwrap(), &mut copy).unwrap();
     drop(copy);

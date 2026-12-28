@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod files;
+pub mod kinds;
 pub mod robot;
 pub mod sandbox;
 pub mod settings;
@@ -110,6 +111,7 @@ pub fn run() {
             run_design,
             export_step,
             robot::import_robot_file,
+            robot::robot_file_in_units,
             robot::robot_file_state,
             robot::convert_robot_file,
             robot::robot_file_model,

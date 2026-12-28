@@ -1,7 +1,8 @@
-//! The laptop's store of robot STEP files, once per SHA-256, with what the engine made of them.
+//! The laptop's store of a robot's CAD files, once per SHA-256, with what the engine made of them.
 //!
-//! `<app local data>/files/` holds `<sha256>.step` and, once converted, `<sha256>/` with the
-//! model, the fast copy and the report. `<app local data>/cache/placed/<project>/<version>/`
+//! `<app local data>/files/` holds `<sha256>.step`, whatever kind of CAD file it is (the first
+//! versions of the app took only STEP; its bytes say what it is, see `kinds.rs`), and, once
+//! converted, `<sha256>/` with the model, the fast copy and the report. `<app local data>/cache/placed/<project>/<version>/`
 //! holds a placed subsystem's model, STEP file and report. Every such folder has `engine.txt`
 //! with `engine_stamp()`: one made by another engine counts as missing and is made again.
 //! Folders are made under a `.part-N` name and renamed when complete, so a half one never
@@ -18,11 +19,12 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::engine::{EngineError, STEP_START, is_step_path, remove};
+use crate::engine::{EngineError, remove};
+use crate::kinds::{START_BYTES, Unit, kind_of, mark_length};
 use crate::sandbox::is_project_id;
 use crate::settings::hex;
 
-/// The largest STEP file that the app takes: 500 MB.
+/// The largest CAD file that the app takes: 500 MB.
 pub const MAX_IMPORT_BYTES: u64 = 500_000_000;
 /// The SHA-256 of a placed subsystem's source, in its cache folder.
 pub const SOURCE_FILE: &str = "source.sha256";
@@ -97,7 +99,7 @@ pub fn copy_hashing(
     Ok((hex(&hash.finalize()), copied))
 }
 
-/// A STEP file in the store.
+/// A CAD file in the store.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Imported {
@@ -114,7 +116,7 @@ pub struct Imported {
 pub enum FileState {
     /// Converted by this engine.
     Ready,
-    /// Only the STEP file.
+    /// Only the CAD file itself.
     Stored,
     Missing,
 }
@@ -139,28 +141,33 @@ impl FileStore {
         store
     }
 
-    /// Copies the STEP file at `from`, an absolute path the user chose, into the store.
+    /// Copies the CAD file at `from`, an absolute path the user chose or dropped, into the store.
+    /// What is in a zip only shows when it is converted.
     pub fn import(&self, from: &Path) -> Result<Imported, EngineError> {
         if !from.is_absolute() {
             return Err(EngineError::internal());
         }
-        if !is_step_path(from) {
-            return Err(not_step());
-        }
         let data = fs::symlink_metadata(from).map_err(|_| cant_read())?;
+        if data.is_dir() {
+            return Err(EngineError::new(
+                "not_cad",
+                "This is a folder. Drop the CAD file that is in it.",
+            ));
+        }
         if !data.is_file() {
-            return Err(not_step());
+            return Err(not_cad());
         }
         if data.len() > MAX_IMPORT_BYTES {
             return Err(too_big());
         }
         let mut file = File::open(from).map_err(|_| cant_read())?;
-        let mut start = [0; STEP_START.len()];
-        match file.read_exact(&mut start) {
-            Ok(()) if start == STEP_START => {}
-            Ok(()) => return Err(not_step()),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Err(not_step()),
-            Err(_) => return Err(cant_read()),
+        let start = start_of(&mut file)?;
+        let mark = mark_length(&start);
+        if data.len() == 0 {
+            return Err(EngineError::new("not_cad", "This file is empty."));
+        }
+        if kind_of(&start[mark..], data.len() - mark as u64).is_none() {
+            return Err(not_cad());
         }
         let mut part = self.new_part_file()?;
         let (sha256, bytes) = copy_hashing(
@@ -181,6 +188,29 @@ impl FileStore {
         })
     }
 
+    /// The same file with other units, as a new file in the store: a file without units (STL, OBJ)
+    /// can't say them itself, and the server and the other laptops know a file only by its
+    /// bytes. `None`: with the units that it is read in when nobody picks any.
+    pub fn in_units(&self, sha256: &str, unit: Option<Unit>) -> Result<Imported, EngineError> {
+        let old = self.original(sha256).ok_or_else(EngineError::internal)?;
+        let mut file = File::open(old).map_err(|_| cant_read())?;
+        let start = start_of(&mut file)?;
+        let mark = unit.map_or(&[][..], Unit::mark);
+        let mut part = self.new_part_file()?;
+        let (sha256, bytes) = copy_hashing(
+            &mut mark.chain(&start[mark_length(&start)..]).chain(file),
+            part.as_file_mut(),
+            MAX_IMPORT_BYTES,
+        )?;
+        let was_new = self.keep(part, &sha256)?;
+        Ok(Imported {
+            sha256,
+            name: String::new(),
+            bytes,
+            was_new,
+        })
+    }
+
     /// Takes a file from the server, which must have this SHA-256.
     pub fn receive(
         &self,
@@ -191,7 +221,7 @@ impl FileStore {
         if !is_sha256(sha256) {
             return Err(EngineError::internal());
         }
-        if self.step(sha256).is_some() {
+        if self.original(sha256).is_some() {
             return Ok(());
         }
         let mut part = self.new_part_file()?;
@@ -208,16 +238,17 @@ impl FileStore {
     pub fn state(&self, sha256: &str) -> FileState {
         if self.converted(sha256).is_some() {
             FileState::Ready
-        } else if self.step(sha256).is_some() {
+        } else if self.original(sha256).is_some() {
             FileState::Stored
         } else {
             FileState::Missing
         }
     }
 
-    pub fn step(&self, sha256: &str) -> Option<PathBuf> {
-        let step = self.root.join(format!("{sha256}.step"));
-        (is_sha256(sha256) && is_file(&step)).then_some(step)
+    /// The CAD file as the user gave it.
+    pub fn original(&self, sha256: &str) -> Option<PathBuf> {
+        let file = self.root.join(format!("{sha256}.step"));
+        (is_sha256(sha256) && is_file(&file)).then_some(file)
     }
 
     /// The folder of a file that this engine converted.
@@ -234,7 +265,7 @@ impl FileStore {
         PartFolder::new(&self.root, sha256)
     }
 
-    /// Removes the STEP file and what was made of it.
+    /// Removes the CAD file and what was made of it.
     pub fn forget(&self, sha256: &str) {
         if !is_sha256(sha256) {
             return;
@@ -282,7 +313,7 @@ impl FileStore {
             .map_err(store_error)
     }
 
-    /// Makes `part` the STEP file with this SHA-256, unless the store has it already. Returns
+    /// Makes `part` the CAD file with this SHA-256, unless the store has it already. Returns
     /// whether it was new.
     fn keep(&self, part: NamedTempFile, sha256: &str) -> Result<bool, EngineError> {
         // A name that says what is in the file must never hold half of it.
@@ -422,11 +453,21 @@ fn too_big() -> EngineError {
     )
 }
 
-fn not_step() -> EngineError {
-    EngineError::new("not_step", "This isn't a STEP file.")
+/// The window knows more to say by the file's ending (`app/src/lib/cadFiles.ts`).
+fn not_cad() -> EngineError {
+    EngineError::new("not_cad", "This isn't a CAD file the app can read.")
 }
 
-/// The STEP file can't be read: one the user chose, or the store's own.
+/// At most the first `START_BYTES`, with the rest left in `file`.
+fn start_of(file: &mut File) -> Result<Vec<u8>, EngineError> {
+    let mut start = Vec::new();
+    file.take(START_BYTES as u64)
+        .read_to_end(&mut start)
+        .map_err(|_| cant_read())?;
+    Ok(start)
+}
+
+/// The CAD file can't be read: one the user chose, or the store's own.
 pub(crate) fn cant_read() -> EngineError {
     EngineError::new(
         "read",

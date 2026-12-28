@@ -162,8 +162,9 @@ def converted(out_dir, parts=None):
     shutil.copyfile(PLATE_GLB, os.path.join(out_dir, "model.glb"))
     write(os.path.join(out_dir, "assembly.xbf"), b"the fast copy")
     parts = parts or [{{"name": "Base plate", "size": [100, 60, 5], "count": 1}}]
-    say({{"ok": True, "report": {{"units": "mm", "total_size": [120, 60, 22.5], "solids": 3,
-                                  "parts": parts}}}})
+    say({{"ok": True, "report": {{"kind": "step", "units": "mm", "units_from": "file",
+                                  "total_size": [120, 60, 22.5], "solids": 3, "parts": parts,
+                                  "mesh": {{"triangles": 12, "left_out": "open"}}}}}})
 
 def designed(out_dir):
     """Leaves what a good design run leaves, and replies with its report."""

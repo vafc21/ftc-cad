@@ -380,7 +380,7 @@ fn download_checks_the_hash_and_keeps_nothing_when_damaged() {
     let mut progress = Vec::new();
     download(&url, KEY, &sha256, &store, &mut |p| progress.push(p)).unwrap();
     assert_eq!(store.state(&sha256), FileState::Stored);
-    assert_eq!(fs::read(store.step(&sha256).unwrap()).unwrap(), bytes);
+    assert_eq!(fs::read(store.original(&sha256).unwrap()).unwrap(), bytes);
     assert_eq!(files_in(data.path()), [format!("{sha256}.step")]);
     let length = bytes.len() as u64;
     let last: Progress = *progress.last().unwrap();
@@ -656,6 +656,6 @@ mod real_server {
         let store = FileStore::new(data.path());
         download(url, &builder, &source.sha256, &store, &mut |_| {}).unwrap();
         assert_eq!(store.state(&source.sha256), FileState::Stored);
-        assert!(fs::read(store.step(&source.sha256).unwrap()).unwrap() == source.bytes);
+        assert!(fs::read(store.original(&source.sha256).unwrap()).unwrap() == source.bytes);
     }
 }

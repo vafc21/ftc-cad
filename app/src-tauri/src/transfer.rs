@@ -248,7 +248,7 @@ fn download_within(
     stall: Duration,
 ) -> Result<(), EngineError> {
     checked_sha256(sha256)?;
-    if store.step(sha256).is_some() {
+    if store.original(sha256).is_some() {
         return Ok(());
     }
     let response = (client(stall)?.get(file_url(url, sha256)))
@@ -432,7 +432,7 @@ pub async fn upload_file(
     on_progress: Channel<Progress>,
 ) -> Result<(), EngineError> {
     let (url, key) = checked_command(&sha256, &settings)?;
-    let file = store.step(&sha256).ok_or_else(EngineError::internal)?;
+    let file = store.original(&sha256).ok_or_else(EngineError::internal)?;
     background(move || {
         upload(&url, &key, &file, &sha256, &mut |progress| {
             let _ = on_progress.send(progress);
@@ -516,7 +516,7 @@ mod tests {
         let started = Instant::now();
         let result = download_within(&url, "key", SHA256, &store, &mut |_| {}, SHORT);
         assert_given_up(result, started);
-        assert!(store.step(SHA256).is_none());
+        assert!(store.original(SHA256).is_none());
         let files = std::fs::read_dir(data.path().join("files"));
         assert_eq!(files.into_iter().flatten().count(), 0);
     }
