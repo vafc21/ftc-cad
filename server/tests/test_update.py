@@ -637,6 +637,31 @@ def test_a_name_that_means_a_newer_model_without_a_new_program_gets_its_label(je
     assert check.startswith("ftccad-server doctor --only claude --try opus | ") and jetson.version == OLD
 
 
+def test_a_name_that_means_a_newer_model_and_keeps_failing_is_tried_less_and_less_often(jetson):
+    jetson.claude(OLD, jetson.claude_text(OLD, **OPUS))
+    jetson.file("doctor-fails").touch()
+    tried = []
+    for day in range(20):
+        jetson.today, count = TODAY + timedelta(days=day), len(jetson.calls(STOPPED))
+        jetson.update()
+        if len(jetson.calls(STOPPED)) > count:
+            tried.append(day)
+    assert tried == [0, 1, 3, 7, 14] and jetson.server == "active" and jetson.labels == LABELS
+
+
+def test_while_that_waits_a_newer_program_is_looked_at_and_may_pass(jetson):
+    jetson.claude(OLD, jetson.claude_text(OLD, **OPUS))
+    jetson.publish(NEW, **OPUS)
+    jetson.file("in-doctor").write_text(
+        f'if [ "$(readlink "$ROOT/opt/claude/current")" = {OLD} ]; then touch "$ROOT/doctor-fails"; '
+        'else rm -f "$ROOT/doctor-fails"; fi\n')
+    for day in range(3):
+        jetson.today = TODAY + timedelta(days=day)
+        jetson.update()
+    assert jetson.version == NEW and "Claude Opus 5.7" in jetson.labels
+    assert f"Claude Opus 5.7 replaced Claude Opus 5.6 and Claude Code {NEW} replaced {OLD}." in jetson.said
+
+
 # ---- Codex ----
 
 def test_a_newer_gpt_takes_the_place_of_its_line_after_one_request(jetson):

@@ -155,7 +155,9 @@ class Update:
         except Trouble as why:
             here, silent = None, why
         if here is not None and (new := newer(here, listed)):   # the names mean newer models without a new program
-            return self._change("claude", now, listed, new)
+            if not self._waits("names"):
+                return self._change("claude", now, listed, new)
+            here = listed   # what they mean now did not pass, so a newer program is measured by the list
         with tempfile.TemporaryDirectory(prefix=".new-", dir=self._clean_claude_folder()) as work:
             newest = latest(Path(work), self.releases_url)
             if number(newest) <= number(installed):
@@ -297,7 +299,8 @@ class Update:
             doctor.insert(0, "--live")
         installed = self.installed_claude()
         what = _and([entries[id].label for id in new]) if new else f"Claude Code {version}"
-        key = "claude" if cli == "claude" else next(iter(new.values()))   # what a failed try is remembered by
+        # What a failed try is remembered by. A newer program is another try than the installed one's new names.
+        key = next(iter(new.values())) if cli == "codex" else "names" if version is None else "claude"
         done = [f"{entries[id].label} replaced {before[id]}" for id in new]
         if version is not None:
             done.append(f"Claude Code {version} replaced {installed}" + ("" if new else ", which no longer answered"))
