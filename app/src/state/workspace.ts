@@ -112,7 +112,7 @@ export const ROBOT_NO_AI = "The assistant can't change a robot yet.";
 const NO_PARTS_YET = "Parts come from your team's server. Join with a code first.";
 const KEEP_AGAIN = "The server didn't answer. Your change is still here: press Keep again.";
 const MAYBE_KEPT = "The server may have kept this change already. Try again when it can be reached.";
-const MAYBE_MADE = `${UNREACHABLE} The project may have been made, so look at the list before you try again.`;
+const MAYBE_MADE = "The project may have been made, so look at the list before you try again.";
 const SEND_AGAIN = "The server didn't answer your message. Send it again.";
 const APP_PROBLEM = "Something went wrong in the app. Try again.";
 
@@ -183,6 +183,12 @@ export function whyNotStart(state: WorkspaceState): string | null {
   if (!state.hasKey) return "Projects are on your team's server. Join your team with a code first.";
   if (state.connection === "no_tailscale") return NO_TAILSCALE;
   return whyNotHere(state, "make_robot") ?? (state.connection === "on" ? null : UNREACHABLE);
+}
+
+/** Why no project came of it. `mayBeMade`: nobody knows whether the server made it all the same. */
+export interface NotMade {
+  problem: string;
+  mayBeMade?: true;
 }
 
 /** In words for the user. `null` if a message can be sent. */
@@ -759,11 +765,11 @@ export class Workspace {
    * Makes a robot project, whose first version is an empty robot list. `onMade` hears its id before the screen can
    * show it. `opens`, asked then: whether it opens; else it is only in the list.
    */
-  createRobot(name: string, onMade?: (id: string) => void, opens = () => true): Promise<{ id: string } | { problem: string }> {
+  createRobot(name: string, onMade?: (id: string) => void, opens = () => true): Promise<{ id: string } | NotMade> {
     return this.#make(name, "robot", onMade, opens);
   }
 
-  async #make(name: string, kind: ProjectKind, onMade?: (id: string) => void, opens = () => true): Promise<{ id: string } | { problem: string }> {
+  async #make(name: string, kind: ProjectKind, onMade?: (id: string) => void, opens = () => true): Promise<{ id: string } | NotMade> {
     const opened = opens() ? ++this.#opened : this.#opened;
     const client = this.#client;
     if (!client) return { problem: UNREACHABLE };
@@ -771,9 +777,10 @@ export class Workspace {
     try {
       project = await client.createProject(name, kind);
     } catch (error) {
-      const { status, message } = error as ServerError;
+      const { status, message, isPassing } = error as ServerError;
       void this.refreshProjects();
-      return { problem: status === 0 ? MAYBE_MADE : message };
+      if (!isPassing || message === NO_TAILSCALE) return { problem: message }; // the server said no, or got nothing
+      return { problem: status >= 500 ? message : `${message} ${MAYBE_MADE}`, mayBeMade: true };
     }
     onMade?.(project.id);
     if (this.#client !== client) return { id: project.id };

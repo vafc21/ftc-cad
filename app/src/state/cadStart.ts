@@ -6,6 +6,7 @@
 import { projectNameOf, whyUnreadable } from "../lib/cadFiles";
 import { EMPTY_ROBOT, writeRobot } from "../lib/robot";
 import type { RobotEditor } from "./robot";
+import type { NotMade } from "./workspace";
 
 /** Why nothing can be changed in a project that isn't made yet. */
 export const OPENING = "You can change and export the robot once its file is open.";
@@ -28,7 +29,7 @@ export interface StartState {
 export interface StartDeps {
   editor(id: string): RobotEditor;
   /** `onMade` hears the id before the screen can show the project; `opens` is asked whether it opens. */
-  createRobot(name: string, onMade: (id: string) => void, opens: () => boolean): Promise<{ id: string } | { problem: string }>;
+  createRobot(name: string, onMade: (id: string) => void, opens: () => boolean): Promise<{ id: string } | NotMade>;
   onMade(id: string, editor: RobotEditor): void;
   /** Why this person can't make a robot project now, or `null`. */
   whyNot(): string | null;
@@ -83,7 +84,7 @@ export class CadStart {
       opens,
     );
     if ("problem" in made) {
-      const text = `${made.problem} No project was made. The file opens fast when you try again.`;
+      const text = made.mayBeMade ? made.problem : `${made.problem} No project was made. The file opens fast when you try again.`;
       return this.#set({ draft: null, said: { text, isProblem: true } });
     }
     this.#set({ draft: null, said: opens() ? null : { text: `"${name}" is ready.`, isProblem: false, openId: made.id } });

@@ -117,6 +117,15 @@ test("a server that can't make the project says so, and the opened file is kept 
   expect(files.forgetRobotFile).not.toHaveBeenCalled();
 });
 
+test("when nobody knows whether the project was made, that is all that is said", async () => {
+  const problem = "The server can't be reached. The project may have been made, so look at the list before you try again.";
+  createRobot.mockResolvedValue({ problem, mayBeMade: true });
+  const starting = start.from(["/robots/arm.step"]);
+  converted.resolve(REPORT);
+  await starting;
+  expect(state()).toEqual({ draft: null, said: { text: problem, isProblem: true } });
+});
+
 test("while another project is on screen the file goes on opening, and it is told when it is ready", async () => {
   const starting = start.from(["/robots/arm.step"]);
   start.hide();
