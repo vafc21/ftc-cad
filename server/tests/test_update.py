@@ -525,8 +525,9 @@ def test_a_disk_that_fills_up_during_the_checks_does_not_leave_the_server_stoppe
     before = jetson.file("etc/models.json").read_text() if own_list else None
     jetson.publish(NEW, **OPUS)
     jetson.file("in-doctor").write_text(FULL + ("" if passes else 'touch "$ROOT/doctor-fails"\n'))
-    jetson.command("--nightly")
+    night = jetson.command("--nightly")
     assert jetson.server == "active" and jetson.nothing_is_left()
+    assert "Traceback" not in night.stderr and ("No space left on device." in jetson.said) is not passes
     assert jetson.version == (NEW if passes else OLD) and ("Claude Opus 5.7" in jetson.labels) is passes
     if not passes:
         models = jetson.file("etc/models.json")

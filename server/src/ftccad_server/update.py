@@ -87,6 +87,9 @@ class Update:
             except NotGenuine as error:
                 self.failed = True
                 self._say(f"{error}, so it was not used")
+            except OSError as error:   # a full disk, most likely; the server is back by now
+                self.failed = True
+                self._say(f"A file could not be written or read: {error.strerror}")
         return self._end("Nothing new.")
 
     def _end_what_was_cut_off(self) -> None:
@@ -115,8 +118,8 @@ class Update:
             self._say("The server did not start again. That is tried once more now, and every night. See: "
                       "journalctl -u ftccad-server -e")
         self.state |= {"at": _now(), "said": " ".join(self.said) or otherwise}
+        print(self.state["said"], flush=True)   # first: a full disk can keep it from being saved
         self._save_state()
-        print(self.state["said"], flush=True)
         return 1 if self.failed else 0
 
     def _save_state(self) -> None:
