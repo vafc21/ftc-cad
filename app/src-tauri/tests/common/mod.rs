@@ -157,14 +157,14 @@ def write(path, data):
     with open(path, "wb") as file:
         file.write(data)
 
-def converted(out_dir, parts=None):
+def converted(out_dir, parts=None, beside=("claw.step",)):
     """Leaves what a good convert leaves, and replies with its report."""
     shutil.copyfile(PLATE_GLB, os.path.join(out_dir, "model.glb"))
     write(os.path.join(out_dir, "assembly.xbf"), b"the fast copy")
     parts = parts or [{{"name": "Base plate", "size": [100, 60, 5], "count": 1}}]
     say({{"ok": True, "report": {{"kind": "step", "units": "mm", "units_from": "file",
                                   "total_size": [120, 60, 22.5], "solids": 3, "parts": parts,
-                                  "mesh": {{"triangles": 12, "left_out": "open"}}}}}})
+                                  "mesh": {{"triangles": 12, "left_out": "open"}}, "beside": beside}}}})
 
 def designed(out_dir):
     """Leaves what a good design run leaves, and replies with its report."""

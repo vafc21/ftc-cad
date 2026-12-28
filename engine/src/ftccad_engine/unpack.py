@@ -33,11 +33,16 @@ _ENDING = re.compile(r"\.[a-z0-9]{1,8}$")
 
 @dataclass
 class Source:
-    """A CAD file ready to be read. unit: what the user picked for a file without units ("mm", "in", "m")."""
+    """A CAD file ready to be read. unit: what the user picked for a file without units ("mm", "in", "m").
+
+    beside: the names of the other files in its zip. The window knows which of them are CAD files, and says that they
+    were left out.
+    """
 
     kind: str  # a key of kinds.NAMES
     path: str
     unit: str | None
+    beside: list[str]
 
 
 def open_source(path: str, out_dir: str) -> Source:
@@ -52,14 +57,14 @@ def open_source(path: str, out_dir: str) -> Source:
             with open(path, "wb") as out:
                 while chunk := file.read(_CHUNK):
                     out.write(chunk)
-    kind = _kind(path)
+    kind, beside = _kind(path), []
     if kind == "zip":
-        kind, path = _from_zip(path, unpacked)
+        kind, path, beside = _from_zip(path, unpacked)
     elif kind == "gzip":
         kind, path = _from_gzip(path, unpacked), unpacked
     if kind is None:
         raise ImportProblem("not_cad", NOT_CAD)
-    return Source(kind, path, unit)
+    return Source(kind, path, unit, beside)
 
 
 def _kind(path: str) -> str | None:
@@ -81,19 +86,20 @@ def _from_gzip(path: str, unpacked: str) -> str:
     return kind
 
 
-def _from_zip(path: str, unpacked: str) -> tuple[str, str]:
-    """The kind and the path of the one CAD file in a zip; a 3MF file is a zip itself."""
+def _from_zip(path: str, unpacked: str) -> tuple[str, str, list[str]]:
+    """The kind and the path of the one CAD file in a zip, and what else is in it; a 3MF file is a zip itself."""
     _check_list(path)
     try:
         with zipfile.ZipFile(path) as file:
             entries = [entry for entry in file.infolist() if not entry.is_dir()]
             if _is_3mf(entries):
                 _check_growth(sum(entry.file_size for entry in entries), os.path.getsize(path))
-                return "3mf", path
+                return "3mf", path, []
             found = [(entry, kind) for entry in entries if not _is_hidden(entry) and (kind := _kind_in(file, entry))]
             if len(found) != 1:
                 raise ImportProblem("zip", _several([entry for entry, _ in found]) if found else _none(entries))
             entry, kind = found[0]
+            beside = [_shown(other) for other in entries if other is not entry and not _is_hidden(other)]
             with file.open(entry) as inner:
                 _copy(inner.read, unpacked, entry.compress_size)
     except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, struct.error, UnicodeError):
@@ -108,7 +114,7 @@ def _from_zip(path: str, unpacked: str) -> tuple[str, str]:
         except zipfile.BadZipFile:
             raise damaged("zip") from None
         kind = "3mf"
-    return kind, unpacked
+    return kind, unpacked, beside
 
 
 def _check_list(path: str) -> None:
@@ -166,8 +172,14 @@ def _base(entry: zipfile.ZipInfo) -> str:
     return re.split(r"[/\\]", entry.filename)[-1]
 
 
+def _shown(entry: zipfile.ZipInfo) -> str:
+    """Its name for the user. A long one keeps its ending."""
+    name = "".join(c if c.isprintable() else "?" for c in _base(entry))
+    return name if len(name) <= 60 else f"{name[:49]}…{name[-10:]}"
+
+
 def _several(entries: list[zipfile.ZipInfo]) -> str:
-    names = ["".join(c if c.isprintable() else "?" for c in _base(entry))[:60] for entry in entries]
+    names = [_shown(entry) for entry in entries]
     more = f" and {len(names) - _NAMES_SHOWN} more" if len(names) > _NAMES_SHOWN else ""
     return (f"This zip holds {len(names)} CAD files: {', '.join(names[:_NAMES_SHOWN])}{more}. "
             "Unpack it and drop the ones you want.")

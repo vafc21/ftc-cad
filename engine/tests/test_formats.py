@@ -130,6 +130,12 @@ def test_each_format_is_shown_measured_and_exported(tmp_path, name):
     assert _volume(shape) == pytest.approx(VOLUME, rel=5e-3)
 
 
+@pytest.mark.parametrize("name, beside", [("stpz as zip", ["readme.txt"]), ("stl zipped", ["readme.txt"]), ("step", []), ("stl", [])])
+def test_the_report_names_what_else_was_in_the_zip(tmp_path, name, beside):
+    WRITERS[name](tmp_path / "input.cad")
+    assert _convert(tmp_path)[0]["beside"] == beside
+
+
 @pytest.mark.parametrize("name, unit, size", [
     ("stl", "in", [side * 25.4 for side in SIZE]),
     ("obj", "in", [side * 25.4 for side in SIZE]),

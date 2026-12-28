@@ -33,7 +33,7 @@ const INTERNAL: &str = "Something went wrong in the app. Try again.";
 
 const PLATE_GLB: &[u8] = include_bytes!("../../src/view/fixtures/plate.glb");
 const FILE_REPORT: &str = r#"{"kind": "step", "units": "mm", "units_from": "file", "total_size": [120.0, 60.0, 22.5], "solids": 3,
-    "parts": [{"name": "Base plate", "size": [100.0, 60.0, 5.0], "count": 1}], "parts_cut": 0, "mesh": null}"#;
+    "parts": [{"name": "Base plate", "size": [100.0, 60.0, 5.0], "count": 1}], "parts_cut": 0, "mesh": null, "beside": []}"#;
 
 /// The three-part robot of `engine/tests/assemblies.py`.
 fn fixture() -> PathBuf {
@@ -710,6 +710,55 @@ fn the_three_part_robot_converts_with_the_real_engine() {
     assert_eq!(store.state(&sha256), FileState::Ready);
     let model = file_model(&store, &sha256).unwrap();
     assert!(split(&model).1.starts_with(b"glTF"));
+}
+
+/// A 10 mm cube in the corner of the axes has only small bytes in its numbers, and OpenCASCADE
+/// once took it for a text without any triangle.
+#[test]
+fn a_small_cube_is_in_its_3d_model_with_the_real_engine() {
+    let corner = |i: usize| [i >> 2 & 1, i >> 1 & 1, i & 1].map(|side| side as f32 * 10.0);
+    let mut stl = [&[b'x'; 80][..], &12u32.to_le_bytes()].concat();
+    for [a, b, c, d] in [
+        [0, 1, 3, 2],
+        [4, 6, 7, 5],
+        [0, 4, 5, 1],
+        [2, 3, 7, 6],
+        [0, 2, 6, 4],
+        [1, 5, 7, 3],
+    ] {
+        for triangle in [[a, b, c], [a, c, d]] {
+            stl.extend([0; 12]); // no normal
+            stl.extend(
+                triangle
+                    .map(corner)
+                    .as_flattened()
+                    .iter()
+                    .flat_map(|n| n.to_le_bytes()),
+            );
+            stl.extend([0; 2]);
+        }
+    }
+    let bench = Bench::new();
+    let store = FileStore::new(&bench.path("data"));
+    let path = bench.path("cube.stl");
+    fs::write(&path, stl).unwrap();
+    let sha256 = store.import(&path).unwrap().sha256;
+    let report = convert_file(
+        &bench.engine,
+        &store,
+        "robot",
+        &sha256,
+        "convert",
+        &mut |_| {},
+    )
+    .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+    assert_eq!((report.total_size, report.solids), ([10.0; 3], 1));
+    let model = file_model(&store, &sha256).unwrap();
+    let shown = String::from_utf8_lossy(split(&model).1);
+    assert!(
+        shown.contains(r#""meshes":[{"#),
+        "the 3D model is empty: {shown}"
+    );
 }
 
 /// An STL in millimetres, then read as inches, then in the exported robot: the way of a file

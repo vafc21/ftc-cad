@@ -914,7 +914,7 @@ mod fakes {
             written,
             json!({"kind": "step", "units": "mm", "units_from": "file", "total_size": [120.0, 60.0, 22.5], "solids": 3,
                    "parts": [{"name": "Base plate", "size": [100.0, 60.0, 5.0], "count": 1}],
-                   "parts_cut": 0, "mesh": {"triangles": 12, "left_out": "open"}})
+                   "parts_cut": 0, "mesh": {"triangles": 12, "left_out": "open"}, "beside": ["claw.step"]})
         );
     }
 
@@ -1361,7 +1361,7 @@ mod fakes {
         let bench = python_bench(
             "parts = [{'name': 'é' * 150, 'size': [1, 2, 3], 'count': 2}]\n\
              parts += [{'name': f'part {i}', 'size': [1, 2, 3], 'count': 1} for i in range(5000)]\n\
-             converted(request['out_dir'], parts)",
+             converted(request['out_dir'], parts, ['é' * 150] * 5001)",
         );
         let into = bench.new_folder("into");
         let report = bench.convert(&into, &mut Vec::new()).unwrap();
@@ -1370,6 +1370,8 @@ mod fakes {
         assert_eq!(name.chars().count(), 100);
         assert!(name.ends_with("é…"), "{name}");
         assert_eq!(report.parts[4999].name, "part 4998");
+        assert_eq!(report.beside.len(), 5000);
+        assert_eq!(report.beside[0].chars().count(), 100);
         let written: Value =
             serde_json::from_slice(&fs::read(into.join("report.json")).unwrap()).unwrap();
         assert_eq!(written, serde_json::to_value(&report).unwrap());
