@@ -18,9 +18,10 @@ import { EMPTY_ROBOT, writeRobot } from "./lib/robot";
 import * as robotFiles from "./lib/robotFiles";
 import { laptopNameFor } from "./lib/team";
 import { Updates, openReleasePage } from "./lib/updates";
+import { partsOf } from "./state/parts";
 import { RobotEditor, fileStem } from "./state/robot";
 import { type SessionState, isBusy, shownSource } from "./state/session";
-import { Workspace, openSession, whyNotHere } from "./state/workspace";
+import { Workspace, openSession, whyNoServer, whyNotHere } from "./state/workspace";
 
 /** Shown as long as no project is open. */
 const EXAMPLE = { id: "local", name: "Example plate", source: plate };
@@ -171,6 +172,8 @@ export function App() {
           onGotLatest={getLatest}
           exported={robotExports[robotId!] ?? null}
           onExported={robotExported}
+          parts={partsOf(robotId!, robot, { files: robotFiles, searchParts: workspace.searchParts, fetchPart: workspace.fetchPart })}
+          whyOffline={whyNoServer(state)}
         />
       ) : (
         <Design
