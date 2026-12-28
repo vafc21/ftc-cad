@@ -140,7 +140,7 @@ test("over an open dialog, a drop does nothing and says so", async () => {
   dialog.showModal();
   try {
     await enter(["/a/arm.step"]);
-    await expect.element(box).toHaveTextContent("Close the open window first, then drop the file.");
+    await expect.element(box).toHaveTextContent("Finish what is open in front first, then drop the file.");
     // In the top layer, where what was shown last is in front.
     expect(document.querySelector(".drop")!.matches(":popover-open")).toBe(true);
     await drop(["/a/arm.step"]);

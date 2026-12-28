@@ -20,7 +20,7 @@ interface Props {
   onRefused: (why: string) => void;
 }
 
-const DIALOG_OPEN = "Close the open window first, then drop the file.";
+const DIALOG_OPEN = "Finish what is open in front first, then drop the file.";
 
 const isDialogOpen = () => document.querySelector("dialog[open]") !== null;
 const whyRefused = (paths: string[]) => paths.map(whyUnreadable).find((why) => why !== null) ?? null;

@@ -121,7 +121,7 @@ So the laptop does all geometry and the Jetson stays light.
 
 | | Formats |
 |---|---|
-| Import | STEP, STL, 3MF, build123d `.py` (`.py` runs in the same locked-down process as AI code) |
+| Import | STEP, IGES, BREP, STL, OBJ, 3MF, glTF binary, also in a zip (see [any CAD file](docs/superpowers/specs/2026-12-27-any-cad-file-design.md)); build123d `.py` (`.py` runs in the same locked-down process as AI code) |
 | Export | STEP (Onshape and others), STL and 3MF (3D printing), DXF (flat plates for the CNC router), PNG picture |
 
 - DXF is included because the team cuts 1/8 in aluminium plate on a router. [Notes]

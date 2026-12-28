@@ -4,6 +4,9 @@ Date: 2026-12-20. Asked for by Vlad with the team's current robot (`Robot 12-20-
 can build off of, make sure you can import and export". Vlad left the choices to Claude ("anything you need"), so
 every choice here is a **[Call]** unless it quotes an earlier spec.
 
+Since 2026-12-27 other CAD files are taken too, and "New robot from a STEP file" is "Start from a CAD file": see
+[any CAD file](2026-12-27-any-cad-file-design.md), which goes before this where they differ.
+
 ## 1. Why
 
 The team builds its robot in Onshape. FTC CAD should take that robot in as the base, so that new subsystems (an
