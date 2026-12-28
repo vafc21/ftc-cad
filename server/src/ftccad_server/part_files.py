@@ -84,8 +84,10 @@ def _is_step(entry: zipfile.ZipInfo) -> bool:
 
 
 def _shown(filename: str) -> str:
-    """The end of an entry's name, to show; empty if that is only an ending. Never a path."""
-    stem, _, ending = clean_label(filename.replace("\\", "/").rpartition("/")[2]).rpartition(".")
+    """The end of an entry's name, to show; empty if that is only an ending. Never a path. A name can have 65535
+    characters, so it is cut before it is tidied."""
+    stem, _, ending = filename.replace("\\", "/").rpartition("/")[2].rpartition(".")
+    stem = clean_label(stem[:10 * MAX_SHOWN])
     return f"{stem[:MAX_SHOWN - 1 - len(ending)].strip()}.{ending}" if stem.strip(". ") else ""
 
 
@@ -121,7 +123,8 @@ def _directory_size(path: Path) -> int:
     than 65535 entries or 4 GB says 0xffffffff here, which is too long too."""
     with path.open("rb") as file:
         length = file.seek(0, 2)
-        file.seek(max(0, length - 22 - 65535))   # the record, and the longest comment after it
+        # The longer format's locator (20 bytes), the record (22), and the longest comment after it.
+        file.seek(max(0, length - 20 - 22 - 65535))
         tail = file.read()
     # As zipfile looks for it: at the very end, or else the last one before a comment.
     at = len(tail) - 22 if tail[-22:-18] == _END_OF_ZIP and tail.endswith(b"\0\0") else tail.rfind(_END_OF_ZIP)
