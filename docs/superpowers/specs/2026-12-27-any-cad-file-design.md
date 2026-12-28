@@ -9,11 +9,15 @@ locked-down convert, the same robot list. Every choice here is a **[Call]** unle
 - **Start from a CAD file** is in the project menu and on the first screen, when no project is open. Or a file is
   dropped on the window, at any time.
 - While a file is over the window, the app says what a drop will do. With a robot open there are two places, "Add to
-  <robot>" and "New project", which share the whole window. Otherwise a drop makes a new project.
+  <robot>" and "New project", which share the whole window. Otherwise a drop makes a new project. A drop that can't be
+  taken is always answered with a sentence: during another import, behind an open dialog, or with 200 items in the robot.
 - The robot's screen opens at once, named after the file, with the progress and Cancel. Several files dropped together
   become one project with an item for each.
 - The project is made on the server **only when every file is open**, because the server never removes a project. So
-  Cancel, a damaged file or a closed app leave nothing behind. Files are added together or not at all, and the one
+  Cancel, a damaged file or a closed app leave nothing behind. Only a lost answer leaves it open whether the project was
+  made, and then the app says just that. A file that was brought for nothing leaves the laptop too, unless any robot had
+  it in its list since the app started, or another import or a library part is working with it
+  (`app/src/state/laptopFiles.ts`). Files are added together or not at all, and the one
   that can't be read is named. If another project is opened meanwhile, the file goes on opening, and a line with
   **Open** says when it is ready.
 - As before, the new item waits for **Keep**. Who can't make a robot project reads why, also while dragging.
@@ -35,7 +39,13 @@ The content decides, not the ending: another laptop gets a robot's files from th
 
 Our own readers, because OpenCASCADE's are not dependable here (measured 2026-12-27, OCP 8.0.1.1.0): its STL reader
 takes a file cut in half without a word, its glTF reader leaves out compressed and striped triangles and still says it
-worked, and this build has no OBJ and no PLY reader. A mesh is read whole or refused.
+worked, and this build has no OBJ and no PLY reader. A mesh is read whole or refused: triangles without any area are left
+out, and the finished 3D model is read again and must have as many parts, and the overall size, as the report says. (Its
+parts go to OpenCASCADE as binary STL, whose reader took small cubes for a text without triangles.)
+
+**A face with a hole** is one polygon in an OBJ file, which runs to the hole over a bridge and back. `polygons.py` cuts
+it and checks the cut: no triangle turned over, and the outline goes once round each. A face that crosses itself, or has
+more than 5,000 corners, refuses the file and asks for triangles.
 
 **Left out:** PLY (no reader; people export STL from the same programs), `.gltf` with its shapes in other files,
 compressed glTF (Draco, meshopt), and every program's own format. For those, `app/src/lib/cadFiles.ts` says which menu
@@ -43,7 +53,8 @@ of that program makes a file the app reads.
 
 **Zips are hostile.** One CAD file must be in it. Its names are only shown, never used as paths. At most 1,000
 entries, 500 MB unpacked, and 200 times the packed size, counted while unpacking rather than believed. A zip in a zip
-stays closed; so does one with a password.
+stays closed; so does one with a password. Other CAD files in the zip, which the app can't read, are named after the
+import, because the robot would lack them. Drawings, links and texts are not.
 
 ## 3. Units
 
@@ -75,11 +86,13 @@ take 0.1 s or less, meshes 1.5 s.
 
 | Large files | Time | Memory |
 |---|---|---|
-| STL, 99 MB, 2.0 million triangles | 2.1 s | 0.75 GB |
-| OBJ, 77 MB, 2.0 million triangles | 4.8 s | 0.77 GB |
-| STL text, 283 MB, 1.9 million triangles | 7.1 s | 0.75 GB |
+| STL, 100 MB, 2.0 million triangles | 2.6 s | 1.2 GB |
+| OBJ, 78 MB, 2.0 million triangles | 6.5 s | 1.2 GB |
+| STL text, 306 MB, 1.9 million triangles | 9.1 s | 1.1 GB |
 | STL, 497 MB, 9.9 million triangles: refused | 0.1 s | 0.35 GB |
 | OBJ, 482 MB, 19.8 million triangles: refused | 24 s | 0.44 GB |
+
+About 1.5 s and 0.4 GB of the first three are the check of the finished model.
 
 A real X11 drag onto the built app (Linux, WebKitGTK, the strict CSP) shows the drop places and its answer. The window
 needs `core:event:allow-listen` for it.
