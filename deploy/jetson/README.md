@@ -165,17 +165,36 @@ learn it within 30 seconds.
 - To roll that update back (an older server refuses layout 3): stop the server, restore
   `data/ftccad-before-layout-3-*.db` over `ftccad.db` as in "To restore" below, then install the older server.
 
+## Part library
+
+The server keeps goBILDA's and REV's lists of parts so that the app can search them, and downloads a part's
+STEP file when someone asks for it ([design](../../docs/superpowers/specs/2026-12-27-parts-library-design.md)).
+There is nothing to set up: the running server does it all, without a timer of its own.
+
+- At its first start, and then weekly, it reads both lists (four requests, about half a minute). It needs the
+  internet for that and for new parts; search and the parts that are here work without.
+- Between 1:00 and 5:00 on the Jetson's clock (`timedatectl` shows its time zone) it reads REV's product pages
+  for the parts' names, one a minute, at most 150 a night: three nights for all 391. After that only new pages,
+  and each again after half a year.
+- It asks each vendor for one thing at a time, at least 10 s apart, and stops for as long as a vendor asks.
+- What it did is in the log: `journalctl -u ftccad-server | grep ftccad_server.parts`, and
+  `ftccad_server.vendor_web` for a vendor that didn't answer.
+- Its database is `data/parts/parts.db`. If it can't be read, the server puts it aside as
+  `parts-unreadable-*.db`, starts with a new one and reads the lists again; the STEP files stay.
+
 ## Backup
 
 Every night at 03:30 `ftccad-backup.timer` saves a checked copy of the database (`VACUUM INTO`) as
 `/var/lib/ftccad/backups/ftccad-YYYYMMDD-HHMMSS.db` (UTC); the last 14 are kept. A night when the
 Jetson was off is made up at the next start. `ftccad-server doctor` says when the last one was made.
 The same run copies each imported STEP file of `data/files/` that isn't in `backups/files/` yet (they
-are named by their SHA-256 and never change, so each is copied once and kept). By hand: `ftccad-server backup`.
+are named by their SHA-256 and never change, so each is copied once and kept), and the part library's
+`parts.db` in place of the last copy. By hand: `ftccad-server backup`.
 
 To restore: `sudo systemctl stop ftccad-server`, copy the backup over
 `/var/lib/ftccad/data/ftccad.db` (as `ftccad`, mode 0600; remove `ftccad.db-wal` and `ftccad.db-shm`),
-copy `backups/files/*.gz` into `/var/lib/ftccad/data/files/` (as `ftccad`, mode 0600), then start the
+copy `backups/files/*.gz` into `/var/lib/ftccad/data/files/` and `backups/parts.db` into
+`/var/lib/ftccad/data/parts/` (as `ftccad`, mode 0600), then start the
 server. Copying the backups off the Jetson waits for Vlad to choose the computer.
 
 The database says which layout it has (`PRAGMA user_version`). An older one is upgraded when the server
