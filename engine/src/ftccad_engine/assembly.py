@@ -1,4 +1,5 @@
-"""A STEP file read as an assembly (XCAF): names, colours, and repeated parts kept once with their placements."""
+"""STEP, IGES and BREP files read as an assembly (XCAF): names, colours, and repeated parts kept once with their
+placements. Mesh files are read in meshes.py."""
 from __future__ import annotations
 
 import errno
@@ -12,10 +13,15 @@ from array import array
 from collections.abc import Callable, Iterable, Iterator
 
 from build123d import Vector
+from OCP.BinTools import BinTools
 from OCP.BinXCAFDrivers import BinXCAFDrivers, BinXCAFDrivers_DocumentRetrievalDriver
 from OCP.Bnd import Bnd_Box
+from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform
+from OCP.BRepLib import BRepLib
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.BRepTools import BRepTools
 from OCP.collections import (
     IndexedDataMap_TCollection_AsciiString_TCollection_AsciiString,
     Sequence_TCollection_AsciiString,
@@ -23,6 +29,7 @@ from OCP.collections import (
 )
 from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.IFSelect import IFSelect_RetDone
+from OCP.IGESCAFControl import IGESCAFControl_Reader
 from OCP.Interface import Interface_Static
 from OCP.Message import Message_ProgressRange
 from OCP.PCDM import PCDM_ReaderStatus, PCDM_StoreStatus
@@ -34,12 +41,14 @@ from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDF import TDF_Label, TDF_Tool
 from OCP.TDocStd import TDocStd_Document
-from OCP.TopAbs import TopAbs_SOLID
+from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
+from OCP.TopoDS import TopoDS, TopoDS_Shape
 from OCP.XCAFApp import XCAFApp_Application
 from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
+from .kinds import MM_PER_UNIT, NAMES
 from .measure import _vec
 
 COPY_FILES: tuple[str, ...] = ("assembly.xbf",)
@@ -82,12 +91,17 @@ _OCCURRENCE = re.compile(r"\s+(<[0-9]+>|\([0-9]+\))$")  # "Roller Shim <3>", "Ro
 
 
 class ImportProblem(Exception):
-    """A STEP file that can't be used, or a copy that can't be written; kind and message go to the app."""
+    """A CAD file that can't be used, or a copy that can't be written; kind and message go to the app."""
 
     def __init__(self, kind: str, message: str):
         super().__init__(message)
         self.kind = kind
         self.message = message
+
+
+def damaged(what: str) -> ImportProblem:
+    """what: "STL file", "zip"."""
+    return ImportProblem("damaged", f"This {what} can't be read. It may be damaged or only half copied.")
 
 
 def is_out_of_space(error: OSError) -> bool:
@@ -120,6 +134,10 @@ def _app() -> XCAFApp_Application:
 
 def _labels(sequence: Sequence_TDF_Label) -> list[TDF_Label]:
     return [sequence.Value(i) for i in range(1, sequence.Length() + 1)]
+
+
+def set_name(label: TDF_Label, text: str) -> None:
+    TDataStd_Name.Set_s(label, TCollection_ExtendedString(text))
 
 
 def _free_labels(doc: TDocStd_Document) -> list[TDF_Label]:
@@ -165,10 +183,114 @@ def read_step(path: str) -> tuple[TDocStd_Document, str]:
     except Exception:
         is_read = False
     if not is_read:
-        raise ImportProblem("not_step", "This isn't a STEP file.")
-    if not any(TopExp_Explorer(shape, TopAbs_SOLID).More() for shape in _free_shapes(doc)):
+        raise damaged("STEP file")
+    if not _has_solid(doc):
         raise ImportProblem("no_solids", "This STEP file has no solid parts.")
     return doc, _units(reader)
+
+
+def _has_solid(doc: TDocStd_Document) -> bool:
+    return any(TopExp_Explorer(shape, TopAbs_SOLID).More() for shape in _free_shapes(doc))
+
+
+def read_solids(kind: str, path: str, unit: str | None) -> tuple[TDocStd_Document, str, str]:
+    """A STEP, IGES or BREP file as read_step gives it, with where its units are from: "file", or "assumed" and
+    "picked" (unit) for BREP, which has none."""
+    if kind == "step":
+        return *read_step(path), "file"
+    if kind == "iges":
+        return *_read_iges(path), "file"
+    return _read_brep(path, unit or "mm"), unit or "mm", "picked" if unit else "assumed"
+
+
+def _only_surfaces(name: str) -> ImportProblem:
+    return ImportProblem("no_solids", f"This {name} file has surfaces but no solid parts. Save it as STEP in the "
+                                      "program it comes from, then drop that here.")
+
+
+# As IGES numbers them. OCCT turns all of them into mm.
+_IGES_UNITS = {1: "in", 2: "mm", 4: "ft", 6: "m", 10: "cm"}
+# mm: how far apart the edges of two IGES surfaces may lie and still be one edge. The wider one only if gaps are left.
+_SEWING = (0.01, 0.1)
+
+
+def _read_iges(path: str) -> tuple[TDocStd_Document, str]:
+    doc = new_document()
+    reader = IGESCAFControl_Reader()
+    reader.SetNameMode(True)
+    reader.SetColorMode(True)
+    reader.SetLayerMode(False)
+    try:
+        is_read = reader.ReadFile(path) == IFSelect_RetDone and reader.Transfer(doc)
+    except Exception:
+        is_read = False
+    if not is_read or not _free_labels(doc):
+        raise damaged("IGES file")
+    units = _IGES_UNITS.get(reader.IGESModel().GlobalSection().UnitFlag(), "mm")
+    if not _has_solid(doc):
+        doc = _sewn(_free_shapes(doc))
+    if not _has_solid(doc):
+        raise _only_surfaces("IGES")
+    return doc, units
+
+
+def _sewn(shapes: list) -> TDocStd_Document:
+    """Solids of loose surfaces: most programs write IGES that way. What doesn't close stays a surface, so that
+    nothing of the file is missing."""
+    for tolerance in _SEWING:
+        sewing = BRepBuilderAPI_Sewing(tolerance)
+        for shape in shapes:
+            sewing.Add(shape)
+        sewing.Perform()
+        if sewing.NbFreeEdges() == 0:
+            break
+    doc = new_document()
+    tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    sewn = sewing.SewedShape()
+    if sewn.IsNull():
+        return doc
+    shells = TopExp_Explorer(sewn, TopAbs_SHELL)
+    while shells.More():
+        shell = TopoDS.Shell(shells.Current())
+        if BRep_Tool.IsClosed_s(shell):
+            solid = BRepBuilderAPI_MakeSolid(shell).Solid()
+            BRepLib.OrientClosedSolid_s(solid)
+            set_name(tool.AddShape(solid, False), "Part")
+        else:
+            set_name(tool.AddShape(shell, False), "Surface")
+        shells.Next()
+    faces = TopExp_Explorer(sewn, TopAbs_FACE, TopAbs_SHELL)  # those in no shell
+    while faces.More():
+        set_name(tool.AddShape(faces.Current(), False), "Surface")
+        faces.Next()
+    return doc
+
+
+# The last shape's "*", then the whole's number and place. OCCT looks for them forever in a text file cut before them.
+_BREP_END = re.compile(rb"\*\s+[+-]?\d+ \d+\s*$")
+
+
+def _read_brep(path: str, unit: str) -> TDocStd_Document:
+    shape = TopoDS_Shape()
+    with open(path, "rb") as file:
+        is_binary = b"Open CASCADE Topology" in file.read(100)
+        file.seek(-min(100, os.path.getsize(path)), os.SEEK_END)
+        is_whole = is_binary or _BREP_END.search(file.read())
+    try:
+        is_read = is_whole and (BinTools.Read_s(shape, path) if is_binary else BRepTools.Read_s(shape, path, BRep_Builder()))
+    except Exception:
+        is_read = False
+    if not is_read or shape.IsNull():
+        raise damaged(f"{NAMES['brep']} file")
+    if MM_PER_UNIT[unit] != 1:
+        scale = gp_Trsf()
+        scale.SetScaleFactor(MM_PER_UNIT[unit])
+        shape = BRepBuilderAPI_Transform(shape, scale, True).Shape()
+    doc = new_document()
+    set_name(XCAFDoc_DocumentTool.ShapeTool_s(doc.Main()).AddShape(shape, False), "Part")
+    if not _has_solid(doc):
+        raise _only_surfaces(NAMES["brep"])
+    return doc
 
 
 def save_copy(doc: TDocStd_Document, folder: str) -> None:
@@ -366,9 +488,11 @@ def _meshed_size(shape) -> list[float]:
 
 def _label_name(label: TDF_Label | None) -> str:
     """The label's name; "" when it has none, or only the "=>[0:1:1:2]" that XCAF makes up for an instance."""
-    name = TDataStd_Name()
-    if label is None or not label.FindAttribute(TDataStd_Name.GetID_s(), name):
+    # Asked first: in this binding FindAttribute crashes the process for an attribute that isn't there.
+    if label is None or not label.IsAttribute(TDataStd_Name.GetID_s()):
         return ""
+    name = TDataStd_Name()
+    label.FindAttribute(TDataStd_Name.GetID_s(), name)
     text = name.Get().ToExtString()
     return "" if text.startswith("=>[") else text
 

@@ -5,6 +5,7 @@ import { type Job, type SessionState, isFinal } from "../state/session";
 import {
   NOT_JOINED,
   REMOVED_HERE,
+  ROBOT_NO_AI,
   type Workspace,
   type WorkspaceState,
   openSession,
@@ -19,6 +20,7 @@ import { Chat } from "./Chat";
 import { Icon, PlateSketch } from "./Icons";
 import type { View } from "./Design";
 import { ModelPicker } from "./ModelPicker";
+import { START_HELP } from "./ProjectMenu";
 import { Strip, TROUBLE_WHY } from "./Strip";
 import { Trouble } from "./Trouble";
 import { UsageLine } from "./UsageLine";
@@ -33,11 +35,17 @@ interface Props {
   onJoin: () => void;
   /** Opens the list of projects. `isNew`: to make one. */
   onProjects?: (isNew: boolean) => void;
+  /** Asks for CAD files and starts a robot project from them. */
+  onStart?: () => void;
+  /** Why that can't be done now, or `null`. */
+  whyNotStart?: string | null;
+  /** A robot whose files are still being opened is on screen: there is no project yet. */
+  isStarting?: boolean;
 }
 
 /** A chat, and one block below it that holds all the user acts on. */
-export function AssistantPanel({ state, workspace, view = null, onJoin, onProjects }: Props) {
-  const session = openSession(state);
+export function AssistantPanel({ state, workspace, view = null, onJoin, onProjects, onStart, whyNotStart = null, isStarting = false }: Props) {
+  const session = isStarting ? null : openSession(state);
   const failure = (job: Job) => failureOf(job, state.models, state.usage, Date.now());
   const refused = (refusal: Refusal) => refusalText(refusal, state.models, Date.now());
   const { connection, isOpening, models, model, usage } = state;
@@ -64,7 +72,11 @@ export function AssistantPanel({ state, workspace, view = null, onJoin, onProjec
             }}
           />
         )}
-        {!session && !isOpening ? (
+        {isStarting ? (
+          <div className="intro">
+            <p>{ROBOT_NO_AI}</p>
+          </div>
+        ) : !session && !isOpening ? (
           <div className="intro">
             <PlateSketch />
             {connection === "on" ? (
@@ -88,6 +100,17 @@ export function AssistantPanel({ state, workspace, view = null, onJoin, onProjec
                     {whyNoProject}
                   </p>
                 )}
+                <button
+                  type="button"
+                  aria-disabled={whyNotStart !== null || undefined}
+                  aria-describedby="first-start"
+                  onClick={() => whyNotStart === null && onStart?.()}
+                >
+                  <Icon name="import" />Start from a CAD file
+                </button>
+                <p className="quiet" id="first-start">
+                  {whyNotStart ?? START_HELP}
+                </p>
               </>
             ) : connectionMessage}
             <p className="quiet">The plate is only an example.</p>

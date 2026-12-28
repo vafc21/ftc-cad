@@ -222,7 +222,7 @@ test("a new part is fetched, downloaded, converted, and stands beside the robot,
     "Getting it from goBILDA",
     "Getting it from the server: 0 %",
     "Getting it from the server: 45 %",
-    "Reading the STEP file",
+    "Reading the file",
     "Making the 3D model",
   ]);
   expect(fetchPart).toHaveBeenCalledExactlyOnceWith({ key: channel.key });
@@ -233,7 +233,7 @@ test("a new part is fetched, downloaded, converted, and stands beside the robot,
   expect(item.at[0] - 144).toBeGreaterThan(200); // the robot reaches to 200
   expect(item.at[2] - 24).toBeCloseTo(-100, 2); // on its ground
   expect(editor.getState().picked).toBe(item.id);
-  expect(editor.getState().views[item.id]).toMatchObject({ step: "shown", size: [288, 48, 48], isFile: true });
+  expect(editor.getState().views[item.id]).toMatchObject({ step: "shown", size: [288, 48, 48], isFile: true, report: { total_size: [288, 48, 48] } });
   expect(files.robotFileModel).toHaveBeenCalledTimes(2); // the robot's and the part's, each once
   expect(editor.isChanged()).toBe(true);
   expect(state()).toMatchObject({ jobs: [], placed: { id: item.id, name: channel.name, isBeside: true } });

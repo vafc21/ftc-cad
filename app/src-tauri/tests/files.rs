@@ -13,6 +13,7 @@ use ftccad_app::engine::{EngineError, Stage};
 use ftccad_app::files::{
     FileState, FileStore, MAX_IMPORT_BYTES, copy_hashing, engine_stamp, is_sha256,
 };
+use ftccad_app::kinds::Unit;
 use ftccad_app::robot::{
     RobotItem, convert_file, export, file_model, file_state, forget_file, placed_model_bytes,
 };
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-const NOT_STEP: &str = "This isn't a STEP file.";
+const NOT_CAD: &str = "This isn't a CAD file the app can read.";
 const TOO_BIG: &str = "This file is over 500 MB, the largest the app takes.";
 const NO_SPACE: &str = "There isn't enough space on this laptop for this file.";
 const CANT_READ: &str =
@@ -31,8 +32,8 @@ const DAMAGED: &str = "The file was damaged on the way. Try again.";
 const INTERNAL: &str = "Something went wrong in the app. Try again.";
 
 const PLATE_GLB: &[u8] = include_bytes!("../../src/view/fixtures/plate.glb");
-const FILE_REPORT: &str = r#"{"units": "mm", "total_size": [120.0, 60.0, 22.5], "solids": 3,
-    "parts": [{"name": "Base plate", "size": [100.0, 60.0, 5.0], "count": 1}], "parts_cut": 0}"#;
+const FILE_REPORT: &str = r#"{"kind": "step", "units": "mm", "units_from": "file", "total_size": [120.0, 60.0, 22.5], "solids": 3,
+    "parts": [{"name": "Base plate", "size": [100.0, 60.0, 5.0], "count": 1}], "parts_cut": 0, "mesh": null}"#;
 
 /// The three-part robot of `engine/tests/assemblies.py`.
 fn fixture() -> PathBuf {
@@ -129,13 +130,13 @@ fn import_hashes_while_copying_and_names_the_file() {
     assert_eq!(store.names(), [format!("{sha256}.step")]);
     let step = store.root().join(format!("{sha256}.step"));
     assert_eq!(fs::read(&step).unwrap(), bytes);
-    assert_eq!(store.store.step(&sha256), Some(step));
+    assert_eq!(store.store.original(&sha256), Some(step));
     assert_eq!(store.store.state(&sha256), FileState::Stored);
     assert_eq!(store.store.converted(&sha256), None);
 }
 
 #[test]
-fn a_file_that_is_not_step_is_refused_and_nothing_is_kept() {
+fn a_file_that_is_no_cad_file_is_refused_and_nothing_is_kept() {
     let store = Store::new();
     let folder = TempDir::new().unwrap();
     let picture = folder.path().join("picture.step");
@@ -146,7 +147,7 @@ fn a_file_that_is_not_step_is_refused_and_nothing_is_kept() {
         let error = store.store.import(&file).unwrap_err();
         assert_eq!(
             (error.kind.as_str(), error.message.as_str()),
-            ("not_step", NOT_STEP),
+            ("not_cad", NOT_CAD),
             "{file:?}"
         );
     }
@@ -177,7 +178,7 @@ fn a_file_over_500_mb_is_refused_before_copying() {
         .unwrap()
         .set_len(MAX_IMPORT_BYTES)
         .unwrap();
-    assert_eq!(message(store.store.import(&big)), NOT_STEP);
+    assert_eq!(message(store.store.import(&big)), NOT_CAD);
     assert_eq!(store.names(), Vec::<String>::new());
 }
 
@@ -235,7 +236,7 @@ fn copy_hashing_on_a_full_disk_says_so() {
 }
 
 #[test]
-fn only_absolute_step_paths_are_taken() {
+fn only_real_files_at_absolute_paths_are_taken() {
     let store = Store::new();
     let folder = TempDir::new().unwrap();
     // Relative, even where it leads to the right file: the tests run in app/src-tauri.
@@ -247,28 +248,83 @@ fn only_absolute_step_paths_are_taken() {
         ("internal", INTERNAL)
     );
 
-    let text = folder.path().join("three-parts.txt");
-    fs::copy(fixture(), &text).unwrap();
     let not_a_file = folder.path().join("folder.step");
     fs::create_dir(&not_a_file).unwrap();
-    let mut refused = vec![text, not_a_file];
+    assert_eq!(
+        message(store.store.import(&not_a_file)),
+        "This is a folder. Drop the CAD file that is in it."
+    );
+    let empty = folder.path().join("empty.stl");
+    fs::write(&empty, "").unwrap();
+    assert_eq!(message(store.store.import(&empty)), "This file is empty.");
     #[cfg(unix)]
     {
         let link = folder.path().join("link.step");
         std::os::unix::fs::symlink(fixture(), &link).unwrap();
-        refused.push(link);
-    }
-    for path in refused {
-        assert_eq!(message(store.store.import(&path)), NOT_STEP, "{path:?}");
+        assert_eq!(message(store.store.import(&link)), NOT_CAD);
     }
     let missing = folder.path().join("missing.step");
     assert_eq!(message(store.store.import(&missing)), CANT_READ);
     assert_eq!(store.names(), Vec::<String>::new());
+}
 
-    // Both endings, in any case.
-    let stp = folder.path().join("Robot.STP");
-    fs::copy(fixture(), &stp).unwrap();
-    assert_eq!(store.store.import(&stp).unwrap().name, "Robot");
+#[test]
+fn a_file_is_taken_for_its_content_whatever_its_ending() {
+    let store = Store::new();
+    let folder = TempDir::new().unwrap();
+    for (name, bytes) in [
+        ("Robot.STP", &b"ISO-10303-21;\nHEADER;"[..]),
+        ("renamed.txt", b"ISO-10303-21;\nDATA;"),
+        ("plate.stl", b"solid plate\nfacet normal 0 0 1\n"),
+        ("arm.obj", b"# arm\nv 0 0 0\n"),
+        ("vendor.zip", b"PK\x03\x04 what is in it shows later"),
+        ("part.glb", b"glTF\x02\0\0\0"),
+        // One that was sent on by a laptop where its units were picked.
+        (
+            "picked",
+            b"FTCCAD-UNITS in\nsolid plate\nfacet normal 0 0 1\n",
+        ),
+    ] {
+        let path = folder.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let imported = store.store.import(&path).unwrap();
+        assert_eq!(imported.name, name.split('.').next().unwrap());
+        assert_eq!(imported.sha256, sha256_hex(bytes), "{name}");
+        // One name for every kind: a store of the first versions needs no change.
+        let stored = store.root().join(format!("{}.step", imported.sha256));
+        assert_eq!(fs::read(stored).unwrap(), bytes, "{name}");
+    }
+}
+
+#[test]
+fn picked_units_make_a_new_file_and_going_back_gives_the_old_one() {
+    let store = Store::new();
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("plate.stl");
+    // More than the start that is looked at, so the rest must follow it.
+    let bytes = [&b"solid plate\nfacet normal 0 0 1\n"[..], &[b' '; 200_000]].concat();
+    fs::write(&path, &bytes).unwrap();
+    let old = store.store.import(&path).unwrap().sha256;
+
+    let read = |sha256: &str| fs::read(store.store.original(sha256).unwrap()).unwrap();
+    let inches = store.store.in_units(&old, Some(Unit::In)).unwrap();
+    assert!(inches.was_new);
+    let marked = [&b"FTCCAD-UNITS in\n"[..], &bytes].concat();
+    assert!(read(&inches.sha256) == marked);
+    assert_eq!(inches.sha256, sha256_hex(&marked));
+    assert_eq!(inches.bytes, marked.len() as u64);
+    assert!(read(&old) == bytes, "the old file stays as it was");
+
+    // Never two marks, and no mark is the file as the user gave it.
+    let metres = store.store.in_units(&inches.sha256, Some(Unit::M)).unwrap();
+    assert!(read(&metres.sha256) == [&b"FTCCAD-UNITS m\n"[..], &bytes].concat());
+    let back = store.store.in_units(&metres.sha256, None).unwrap();
+    assert_eq!((back.sha256.as_str(), back.was_new), (old.as_str(), false));
+
+    assert_eq!(
+        message(store.store.in_units(&"0".repeat(64), None)),
+        INTERNAL
+    );
 }
 
 #[test]
@@ -395,7 +451,10 @@ fn receive_checks_the_hash_and_keeps_nothing_on_a_mismatch() {
         .receive(&sha256, &mut &bytes[..], MAX_IMPORT_BYTES)
         .unwrap();
     assert_eq!(store.store.state(&sha256), FileState::Stored);
-    assert_eq!(fs::read(store.store.step(&sha256).unwrap()).unwrap(), bytes);
+    assert_eq!(
+        fs::read(store.store.original(&sha256).unwrap()).unwrap(),
+        bytes
+    );
     // Once is enough: a second copy is not read.
     let mut never = Failing(io::ErrorKind::Other);
     store
@@ -474,7 +533,7 @@ fn bad_sha256_strings_are_refused() {
             &what,
         );
         assert_eq!(store.state(sha256), FileState::Missing);
-        assert_eq!(store.step(sha256), None);
+        assert_eq!(store.original(sha256), None);
         assert_eq!(store.converted(sha256), None);
         assert!(store.start_convert(sha256).is_err());
         store.forget(sha256);
@@ -651,6 +710,79 @@ fn the_three_part_robot_converts_with_the_real_engine() {
     assert_eq!(store.state(&sha256), FileState::Ready);
     let model = file_model(&store, &sha256).unwrap();
     assert!(split(&model).1.starts_with(b"glTF"));
+}
+
+/// An STL in millimetres, then read as inches, then in the exported robot: the way of a file
+/// that says no units, through the real engine.
+#[test]
+fn a_mesh_converts_and_changes_its_units_with_the_real_engine() {
+    let bench = Bench::new();
+    let store = FileStore::new(&bench.path("data"));
+    let corners = [[0, 0, 0], [1, 0, 0], [0, 2, 0], [0, 0, 3]];
+    let text: String = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]
+        .map(|face| {
+            let corners = face.map(|at| {
+                let [x, y, z] = corners[at];
+                format!("vertex {x} {y} {z}\n")
+            });
+            format!(
+                "facet normal 0 0 0\nouter loop\n{}endloop\nendfacet\n",
+                corners.concat()
+            )
+        })
+        .concat();
+    let path = bench.path("tetra.stl");
+    fs::write(&path, format!("solid tetra\n{text}endsolid tetra\n")).unwrap();
+    let sha256 = store.import(&path).unwrap().sha256;
+    let convert = |sha256: &str| {
+        convert_file(
+            &bench.engine,
+            &store,
+            "robot",
+            sha256,
+            "convert",
+            &mut |_| {},
+        )
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()))
+    };
+    let report = convert(&sha256);
+    assert_eq!(
+        (report.kind.as_str(), report.units_from.as_str()),
+        ("stl", "assumed")
+    );
+    assert_eq!(report.total_size, [1.0, 2.0, 3.0]);
+    let mesh = report.mesh.unwrap();
+    assert_eq!((mesh.triangles, mesh.left_out), (4, None));
+
+    let inches = store.in_units(&sha256, Some(Unit::In)).unwrap().sha256;
+    let report = convert(&inches);
+    assert_eq!(
+        (report.units.as_str(), report.units_from.as_str()),
+        ("in", "picked")
+    );
+    assert_eq!(report.total_size, [25.4, 50.8, 76.2]);
+
+    let dest = bench.path("robot.step");
+    let item = RobotItem::File {
+        sha256: inches,
+        name: "Tetra".into(),
+        at: [0.0; 3],
+        turn: [0.0; 3],
+    };
+    export(
+        &bench.engine,
+        &store,
+        "robot",
+        "Robot",
+        &[item],
+        true,
+        &dest,
+        "export",
+        &mut |_| {},
+    )
+    .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+    let step = fs::read_to_string(dest).unwrap();
+    assert!(step.contains("MANIFOLD_SOLID_BREP"), "no body was written");
 }
 
 #[cfg(unix)]

@@ -5,11 +5,13 @@
  * Item work (getting, converting, loading, making a subsystem) and imports run strictly one at a time, as
  * the engine does: a big file can take minutes, and the next item waits rather than slowing it down.
  */
+import { type ImportNotice, noticeOf, projectNameOf, refusalOf, whyUnreadable } from "../lib/cadFiles";
 import { type EngineError, toEngineError } from "../lib/engine";
 import {
   EMPTY_ROBOT,
   LIMIT_DEG,
   LIMIT_MM,
+  MAX_ITEMS,
   type RobotDoc,
   type RobotItem,
   UNREADABLE,
@@ -19,7 +21,7 @@ import {
   subsystemItem,
   writeRobot,
 } from "../lib/robot";
-import type { Imported, Stage } from "../lib/robotFiles";
+import type { FileReport, Imported, Stage, Unit } from "../lib/robotFiles";
 import { type Project, type ProjectInfo, ServerError } from "../lib/serverClient";
 
 export type ItemView =
@@ -27,7 +29,8 @@ export type ItemView =
   | { step: "converting"; stage: Stage | "copying"; since: number }
   /** `name` is the subsystem project's current name, for "Making {name} v{n}". */
   | { step: "making"; name: string }
-  | { step: "shown"; glb: ArrayBuffer; size: Vec3; isFile: boolean }
+  /** `report`: of an imported file. */
+  | { step: "shown"; glb: ArrayBuffer; size: Vec3; isFile: boolean; report?: FileReport }
   | { step: "failed"; error: EngineError };
 
 export interface RobotState {
@@ -37,9 +40,11 @@ export interface RobotState {
   picked: string | null;
   /** By item id. An item without one waits for its turn. */
   views: Record<string, ItemView>;
-  importing: { name: string; stage: Stage | "copying"; since: number } | null;
+  /** `nth` and `of` only when several files are imported together. */
+  importing: { name: string; stage: Stage | "copying"; since: number; nth?: number; of?: number } | null;
   keeping: { step: "sending"; name: string; done: number; total: number } | { step: "keeping" } | null;
-  notice: { text: string; isProblem: boolean; canGetLatest?: boolean } | null;
+  /** `readIn`: one click reads that item in other units. */
+  notice: { text: string; isProblem: boolean; canGetLatest?: boolean; readIn?: ImportNotice["readIn"] } | null;
   /** False while the kept version can't be read: Keep would put a list this app knows over one it doesn't. */
   canKeep: boolean;
 }
@@ -51,7 +56,11 @@ export interface RobotDeps {
   now(): number;
 }
 
-export const INCHES = "This file was in inches, so the app turned it into millimetres.";
+/** How an import ended. After "failed", the notice says why. */
+export type ImportEnd = "added" | "cancelled" | "failed";
+
+const TOO_MANY = { text: `A robot can have at most ${MAX_ITEMS} items.`, isProblem: true };
+const UNIT_NAMES: Record<Unit, string> = { mm: "millimetres", in: "inches", m: "metres" };
 
 /** What a view shows: the same for two items of one file, or of one subsystem version. */
 const keyOf = (item: RobotItem) => (item.kind === "file" ? `file ${item.file}` : `subsystem ${item.project} ${item.version}`);
@@ -59,8 +68,7 @@ const keyOf = (item: RobotItem) => (item.kind === "file" ? `file ${item.file}` :
 const isPlace = (values: Vec3, limit: number) =>
   values.length === 3 && values.every((n) => Number.isFinite(n) && -limit <= n && n <= limit);
 
-/** "Robot 12-20-26" for "C:\robots\Robot 12-20-26.STEP". */
-export const fileStem = (path: string) => (path.split(/[\\/]/).pop() ?? path).replace(/\.(step|stp)$/i, "");
+const nameWithEnding = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
 /** Errors of the server's requests are told in its words. */
 const asEngineError = (error: unknown): EngineError =>
@@ -106,6 +114,11 @@ export class RobotEditor {
 
   getState = (): RobotState => this.#state;
 
+  /** This robot's project on the server, made after its files were opened (state/cadStart.ts). */
+  belongTo(projectId: string): void {
+    this.#projectId = projectId;
+  }
+
   /**
    * Shows this kept version, dropping an unkept change, and makes each item's view one after the other. The
    * version that is open, or an older one, changes nothing, so a change survives the screen opening it again.
@@ -131,47 +144,105 @@ export class RobotEditor {
     this.#set({ keptVersion: n, kept: doc, notice, canKeep, ...this.#withDoc(doc) });
   }
 
-  /** Copies a STEP file into this laptop's store, converts it and adds it at the origin, unkept. */
-  importFile(path: string): Promise<void> {
-    if (this.#import && !this.#import.isCancelled) return Promise.resolve(); // one at a time
-    const run: ImportRun = { isCancelled: false, stop: new AbortController() };
-    this.#import = run;
-    const name = fileStem(path);
-    const since = this.#deps.now();
-    this.#set({ importing: { name, stage: "copying", since }, notice: null });
-    return this.#inLine(() => this.#runImport(run, path, name, since));
+  importFile(path: string): Promise<ImportEnd> {
+    return this.importFiles([path]);
   }
 
-  async #runImport(run: ImportRun, path: string, name: string, since: number): Promise<void> {
+  /**
+   * Copies CAD files into this laptop's store, converts them and adds them at the origin, unkept: all of them, or
+   * none if one can't be read. One import at a time: a second one does nothing.
+   */
+  importFiles(paths: string[]): Promise<ImportEnd> {
+    if (paths.length === 0 || (this.#import && !this.#import.isCancelled)) return Promise.resolve("cancelled");
+    const refused = paths.find((path) => whyUnreadable(path) !== null);
+    if (refused !== undefined) return this.#refuse(paths, refused, whyUnreadable(refused)!);
+    if (this.#state.doc.items.length + paths.length > MAX_ITEMS) {
+      this.#set({ notice: TOO_MANY });
+      return Promise.resolve("failed");
+    }
+    const run: ImportRun = { isCancelled: false, stop: new AbortController() };
+    this.#import = run;
+    const since = this.#deps.now();
+    const tell = (nth: number, stage: Stage | "copying") => {
+      if (this.#import !== run || run.isCancelled) return;
+      const several = paths.length > 1 && { nth: nth + 1, of: paths.length };
+      this.#set({ importing: { name: projectNameOf(paths[nth]), stage, since, ...several } });
+    };
+    this.#set({ notice: null });
+    tell(0, "copying");
+    let end: ImportEnd = "cancelled";
+    return this.#inLine(async () => void (end = await this.#runImport(run, paths, tell))).then(() => end);
+  }
+
+  /** With the file's name, if it is one of several. */
+  async #refuse(paths: string[], path: string, why: string): Promise<ImportEnd> {
+    const text = paths.length === 1 ? why : `${nameWithEnding(path)}: ${why} Nothing was added.`;
+    this.#set({ notice: { text, isProblem: true } });
+    return "failed";
+  }
+
+  async #runImport(run: ImportRun, paths: string[], tell: (nth: number, stage: Stage | "copying") => void): Promise<ImportEnd> {
     const { files } = this.#deps;
-    let copied: Imported | null = null;
+    const copied: Imported[] = [];
+    let nth = 0;
+    let isAdded = false;
     try {
-      if (run.isCancelled) return;
-      copied = await files.importRobotFile(path);
-      if (run.isCancelled) return;
-      const report = await files.convertRobotFile(
-        this.#projectId,
-        copied.sha256,
-        (stage) => {
-          if (this.#import === run && !run.isCancelled) this.#set({ importing: { name, stage, since } });
-        },
-        run.stop.signal,
-      );
-      if (run.isCancelled) return;
-      const item = fileItem(copied.sha256, copied.name);
-      copied = null; // it is in the robot now
-      const notice = report.units === "in" ? { text: INCHES, isProblem: false } : null;
-      this.#set({ notice, ...this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, item] }) });
-    } catch (error) {
-      const { kind, message } = asEngineError(error);
-      if (!run.isCancelled && kind !== "cancelled") this.#set({ notice: { text: message, isProblem: true } });
+      // All are copied and looked at before the first one is converted, which can take minutes.
+      for (nth = 0; nth < paths.length; nth++) {
+        if (run.isCancelled) return "cancelled";
+        tell(nth, "copying");
+        copied.push(await files.importRobotFile(paths[nth]));
+      }
+      const added: [id: string, report: FileReport][] = [];
+      const items: RobotItem[] = [];
+      for (nth = 0; nth < paths.length; nth++) {
+        if (run.isCancelled) return "cancelled";
+        const { sha256 } = copied[nth];
+        if (paths.length > 1) tell(nth, "read"); // the next file's name, before the engine says something
+        const report = await files.convertRobotFile(this.#projectId, sha256, (stage) => tell(nth, stage), run.stop.signal);
+        const item = fileItem(sha256, projectNameOf(paths[nth]));
+        items.push(item);
+        added.push([item.id, report]);
+      }
+      if (run.isCancelled) return "cancelled";
+      if (this.#state.doc.items.length + items.length > MAX_ITEMS) { // parts came from the library meanwhile
+        this.#set({ notice: TOO_MANY });
+        return "failed";
+      }
+      isAdded = true;
+      this.#set({ notice: noticeOf(added), ...this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, ...items] }) });
+      return "added";
+    } catch (thrown) {
+      const error = asEngineError(thrown);
+      if (run.isCancelled || error.kind === "cancelled") return "cancelled";
+      return this.#refuse(paths, paths[nth], refusalOf(paths[nth], error));
     } finally {
-      // A file that this import brought and that isn't in the robot would only take space.
-      if (copied?.wasNew) await files.forgetRobotFile(copied.sha256).catch(() => {});
+      // Files that this import brought and that aren't in the robot would only take space.
+      for (const { sha256, wasNew } of isAdded ? [] : copied) if (wasNew) await files.forgetRobotFile(sha256).catch(() => {});
       if (this.#import === run) {
         this.#import = null;
         this.#set({ importing: null });
       }
+    }
+  }
+
+  /**
+   * Reads a file without units in others (`null`: as when it was imported), in the same place, unkept. That is a new
+   * file: the robot's list has no field for units, and other laptops get only the file.
+   */
+  async readIn(id: string, unit: Unit | null): Promise<void> {
+    const item = this.#state.doc.items.find((item) => item.id === id);
+    if (item?.kind !== "file") return;
+    this.#set({ notice: null });
+    try {
+      const { sha256 } = await this.#deps.files.robotFileInUnits(item.file, unit);
+      this.#change(id, (now) => (now.kind === "file" && now.file === item.file ? { ...now, file: sha256 } : now));
+      const text = unit
+        ? `"${item.name}" is read as ${UNIT_NAMES[unit]} now. The app made a new file for that, so every laptop reads it the same way.`
+        : `"${item.name}" is read with the units it had at first now.`;
+      this.#set({ notice: { text, isProblem: false } });
+    } catch (error) {
+      this.#set({ notice: { text: asEngineError(error).message, isProblem: true } });
     }
   }
 
@@ -238,7 +309,7 @@ export class RobotEditor {
   }
 
   /**
-   * Sends each new STEP file the server doesn't have yet, then keeps the list on top of the kept version.
+   * Sends each new file the server doesn't have yet, then keeps the list on top of the kept version.
    * Nothing is kept unless every file arrived.
    */
   async keep(): Promise<void> {
@@ -340,7 +411,7 @@ export class RobotEditor {
           if (!this.#wants(id, key)) return;
         }
         const { report, glb } = await files.robotFileModel(item.file);
-        show({ step: "shown", glb, size: report.total_size, isFile: true });
+        show({ step: "shown", glb, size: report.total_size, isFile: true, report });
       } else {
         const project = await projectVersion(item.project, item.version);
         if (!this.#wants(id, key)) return;

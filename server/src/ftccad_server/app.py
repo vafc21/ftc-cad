@@ -61,7 +61,7 @@ TOO_MUCH = "That is too much data for one request."
 NOT_VALID = "The request is not valid."
 AI_ON = "Only Vlad can switch the AI on, on the Jetson."   # the store's sentence: the app never switches it on
 NOT_THIS_JOB = "That job is not from this project and laptop."
-FILE_NOT_SENT = "The robot's STEP file isn't on the server yet. Press Keep again to send it."
+FILE_NOT_SENT = "A CAD file of this robot isn't on the server yet. Press Keep again to send it."
 NO_SUBSYSTEM = "A placed subsystem version isn't on the server."
 BRING_PARTS = "Builders and up can bring in parts. Your position: {}."
 

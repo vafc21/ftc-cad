@@ -4,6 +4,10 @@ import { Icon } from "./Icons";
 interface Props {
   /** The robot has a placed subsystem, so "Only my new parts" has something in it. */
   hasSubsystems: boolean;
+  /** Meshes of the robot that can't go into a STEP file, and why, as the end of a sentence. */
+  leftOut?: { id: string; name: string; why: string }[];
+  /** Meshes that can: as bodies of flat faces. */
+  faceted?: { id: string; name: string }[];
   /** `whole`: the whole robot with the new parts, else only the new parts. Told once the dialog has closed. */
   onExport: (whole: boolean) => void;
   /** Cancel or Escape. */
@@ -19,7 +23,7 @@ const CHOICES = [
  * Export STEP in a robot project: only the new parts (the default), or the whole robot with them. Moving
  * between the choices changes nothing until Export. Without a subsystem, "Only my new parts" is greyed.
  */
-export function ExportDialog({ hasSubsystems, onExport, onClose }: Props) {
+export function ExportDialog({ hasSubsystems, leftOut = [], faceted = [], onExport, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const id = useId();
   const [isWhole, setIsWhole] = useState(!hasSubsystems);
@@ -79,6 +83,30 @@ export function ExportDialog({ hasSubsystems, onExport, onClose }: Props) {
               );
             })}
           </fieldset>
+          {/* Before exporting, and only for the choice they matter to. Said as the choice changes. */}
+          <div className="left-out" role="status">
+            {isWhole && leftOut.length > 0 && (
+              <>
+                <p>
+                  <Icon name="alert" size={15} />
+                  {leftOut.length === 1 ? "This item will be missing from the STEP file:" : "These items will be missing from the STEP file:"}
+                </p>
+                <ul>
+                  {leftOut.map(({ id, name, why }) => (
+                    <li key={id}>
+                      <b>{name}</b>: {why}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+            {isWhole && faceted.length > 0 && (
+              <p className="quiet">
+                {faceted.map(({ name }) => name).join(", ")}: {faceted.length === 1 ? "a mesh, so it has" : "meshes, so they have"} flat
+                faces instead of round ones.
+              </p>
+            )}
+          </div>
         </div>
         <div className="buttons">
           <button type="button" onClick={() => dialog.current!.close()}>

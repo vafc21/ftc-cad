@@ -150,17 +150,33 @@ impl Stage {
     }
 }
 
-/// What `engine/src/ftccad_engine/assembly.py` says about a converted STEP file. Other fields
+/// What `engine/src/ftccad_engine/convert.py` says about a converted CAD file. Other fields
 /// are dropped. The app cuts it to its limits rather than refusing a big robot.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FileReport {
+    /// "step", "iges", "brep", "stl", "obj", "3mf" or "glb": what is in it, also from a zip.
+    #[serde(default)]
+    pub kind: String,
     pub units: String,
+    /// "file", "assumed", "standard" or "picked", see `meshes.py`.
+    #[serde(default)]
+    pub units_from: String,
     pub total_size: [f64; 3],
     pub solids: u64,
     pub parts: Vec<FilePart>,
     /// How many parts were left out of `parts`.
     #[serde(default)]
     pub parts_cut: u64,
+    /// Only for a mesh file.
+    #[serde(default)]
+    pub mesh: Option<MeshReport>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MeshReport {
+    pub triangles: u64,
+    /// Why it can't go into an exported STEP file: "open" or "big". `None`: it can.
+    pub left_out: Option<String>,
 }
 
 impl FileReport {
@@ -168,7 +184,16 @@ impl FileReport {
         let cut = self.parts.len().saturating_sub(MAX_LIST);
         self.parts.truncate(MAX_LIST);
         self.parts_cut = cut as u64;
-        shorten(&mut self.units, MAX_NAME_CHARS);
+        for text in [&mut self.kind, &mut self.units, &mut self.units_from] {
+            shorten(text, MAX_NAME_CHARS);
+        }
+        if let Some(MeshReport {
+            left_out: Some(why),
+            ..
+        }) = &mut self.mesh
+        {
+            shorten(why, MAX_NAME_CHARS);
+        }
         for part in &mut self.parts {
             shorten(&mut part.name, MAX_NAME_CHARS);
         }
@@ -189,7 +214,7 @@ pub const COPY_FILES: &[&str] = &["assembly.xbf"];
 /// One thing to put in an exported robot, at its place: millimetres, and degrees about the
 /// fixed X, then Y, then Z axes.
 pub enum ExportItem {
-    /// The robot's own STEP file. `copy` is its converted folder, with the `COPY_FILES`.
+    /// A CAD file of the robot. `copy` is its converted folder, with the `COPY_FILES`.
     File {
         name: String,
         copy: PathBuf,
@@ -488,12 +513,12 @@ impl Engine {
         })
     }
 
-    /// Copies `step` into the run folder, converts, checks and moves model.glb, the copy and
+    /// Copies the CAD file `original` into the run folder, converts, checks and moves model.glb, the copy and
     /// report.json into `into` (an existing empty folder).
     pub fn convert(
         &self,
         project_id: &str,
-        step: &Path,
+        original: &Path,
         into: &Path,
         cancel_id: &str,
         on_stage: &mut dyn FnMut(Stage),
@@ -505,9 +530,9 @@ impl Engine {
             cancel_id: Some(cancel_id),
         };
         let request = |out_dir: &Path| {
-            let input = out_dir.join("input.step");
-            copy_in(step, &input)?;
-            Ok(json!({"op": "convert", "step": input, "out_dir": out_dir}))
+            let input = out_dir.join("input.cad");
+            copy_in(original, &input)?;
+            Ok(json!({"op": "convert", "file": input, "out_dir": out_dir}))
         };
         self.handle(project_id, how, request, |reply, out_dir| {
             let mut report: FileReport = reply

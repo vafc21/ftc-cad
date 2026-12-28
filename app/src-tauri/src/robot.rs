@@ -1,4 +1,4 @@
-//! The commands of robot projects: import and convert STEP files, show them and the placed
+//! The commands of robot projects: import and convert CAD files, show them and the placed
 //! subsystems, and export the robot. Each command is a thin wrapper around a plain function
 //! that the tests call without Tauri.
 //!
@@ -21,6 +21,7 @@ use crate::engine::{
 use crate::files::{
     FileState, FileStore, Imported, SOURCE_FILE, is_file, is_sha256, sha256_of, store_error,
 };
+use crate::kinds::Unit;
 use crate::sandbox::is_project_id;
 
 /// The largest model file of a robot file or a placed subsystem that is shown.
@@ -61,7 +62,7 @@ pub fn forget_file(store: &FileStore, sha256: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
-/// Converts a stored STEP file in the project's worker, unless this engine did already.
+/// Converts a stored CAD file in the project's worker, unless this engine did already.
 pub fn convert_file(
     engine: &Engine,
     store: &FileStore,
@@ -77,9 +78,9 @@ pub fn convert_file(
     if let Some(report) = done {
         return Ok(report);
     }
-    let step = store.step(sha256).ok_or_else(EngineError::internal)?;
+    let file = store.original(sha256).ok_or_else(EngineError::internal)?;
     let part = store.start_convert(sha256).map_err(store_error)?;
-    let report = engine.convert(project_id, &step, part.path(), cancel_id, on_stage)?;
+    let report = engine.convert(project_id, &file, part.path(), cancel_id, on_stage)?;
     part.finish(&[]).map_err(store_error)?;
     Ok(report)
 }
@@ -225,6 +226,17 @@ pub async fn import_robot_file(
 ) -> Result<Imported, EngineError> {
     let store = store.inner().clone();
     background(move || store.import(&path)).await
+}
+
+/// Makes a new file of a stored one, to be read in `unit` (`None`: as if nobody had picked any).
+#[tauri::command]
+pub async fn robot_file_in_units(
+    store: State<'_, Arc<FileStore>>,
+    sha256: String,
+    unit: Option<Unit>,
+) -> Result<Imported, EngineError> {
+    let store = store.inner().clone();
+    background(move || store.in_units(&sha256, unit)).await
 }
 
 #[tauri::command]

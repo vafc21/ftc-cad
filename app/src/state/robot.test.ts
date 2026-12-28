@@ -4,7 +4,7 @@ import { type FileItem, type RobotDoc, type SubsystemItem, UNREADABLE, writeRobo
 import type { FileReport } from "../lib/robotFiles";
 import { type Project, ServerError, UNREACHABLE } from "../lib/serverClient";
 import { CONFLICT } from "./session";
-import { INCHES, type ItemView, RobotEditor, type RobotDeps, type RobotState } from "./robot";
+import { type ItemView, RobotEditor, type RobotDeps, type RobotState } from "./robot";
 
 const PROJECT = "5d1c7a3e-9b2f-4e8a-8c6d-1f0e3b7a9c24";
 const INTAKE = "c0a8e6f2-4b1d-4e3a-9f7c-2d5b8a1e6c40";
@@ -12,7 +12,10 @@ const SHA_A = "a".repeat(64);
 const SHA_B = "b".repeat(64);
 const NOW = 1_000_000;
 
-const REPORT: FileReport = { units: "mm", total_size: [570, 446, 376], solids: 3, parts: [], parts_cut: 0 };
+const REPORT: FileReport = {
+  kind: "step", units: "mm", units_from: "file", total_size: [570, 446, 376], solids: 3, parts: [], parts_cut: 0, mesh: null,
+};
+const STL: FileReport = { ...REPORT, kind: "stl", units_from: "assumed", mesh: { triangles: 12, left_out: null } };
 const DESIGN = { total_size: [120, 80, 40] } as Report;
 const GLB = new Uint8Array([1]).buffer;
 const PLACED_GLB = new Uint8Array([2]).buffer;
@@ -68,6 +71,7 @@ beforeEach(() => {
     };
   files = {
     importRobotFile: vi.fn(logged("import", async () => ({ sha256: SHA_A, name: "Robot 12-20-26", bytes: 1000, wasNew: true }))),
+    robotFileInUnits: vi.fn(async (_sha: string, unit: string | null) => ({ sha256: unit ? SHA_B : SHA_A, name: "", bytes: 1016, wasNew: true })),
     robotFileState: vi.fn(logged("state", async () => "ready")),
     downloadFile: vi.fn(logged("download", async () => {})),
     convertRobotFile: vi.fn(logged("convert", async () => REPORT, 1)),
@@ -127,7 +131,7 @@ test("opening gets a missing file, converts it, then shows it", async () => {
   expect(editor.isChanged()).toBe(false);
   await settle();
   expect(history(ID_1)).toEqual(["getting 0/0", "getting 50/100", "converting read", "converting save", "converting model", "shown"]);
-  expect(state().views[ID_1]).toEqual({ step: "shown", glb: GLB, size: [570, 446, 376], isFile: true });
+  expect(state().views[ID_1]).toEqual({ step: "shown", glb: GLB, size: [570, 446, 376], isFile: true, report: REPORT });
   expect(states.find(({ views }) => views[ID_1]?.step === "converting")?.views[ID_1]).toMatchObject({ since: NOW });
   // One item at a time: the second starts once the first is shown.
   const a = SHA_A.slice(0, 8);
@@ -289,24 +293,140 @@ test("Cancel while copying keeps nothing", async () => {
   expect(state()).toMatchObject({ doc: robot(), notice: null, importing: null });
 });
 
-test("an inch file says so after import", async () => {
+test("what to know about an imported file is said after import", async () => {
   editor.open(version(1, robot()));
   files.convertRobotFile.mockResolvedValue({ ...REPORT, units: "in" });
   await editor.importFile("/robots/Cube.step");
-  expect(INCHES).toBe("This file was in inches, so the app turned it into millimetres.");
-  expect(state().notice).toEqual({ text: INCHES, isProblem: false });
+  expect(state().notice).toEqual({ text: "This file was in inches, so the app turned it into millimetres.", isProblem: false });
+  files.convertRobotFile.mockResolvedValue(STL);
+  await editor.importFile("/robots/plate.stl");
+  const [, plate] = state().doc.items;
+  expect(state().notice).toEqual({
+    text: "An STL file says no units, so the app read it as millimetres. It is a mesh, so it is for looking at, measuring and placing.",
+    isProblem: false,
+    readIn: { id: plate.id, unit: "in", label: "Read it as inches" },
+  });
 });
 
 test("a refused file says why, adds nothing and leaves nothing it copied", async () => {
   editor.open(version(1, robot()));
-  const refusal: EngineError = { kind: "not_step", message: "This isn't a STEP file.", line: null };
-  files.convertRobotFile.mockRejectedValue(refusal);
-  await editor.importFile("/robots/picture.step");
-  expect(state()).toMatchObject({ doc: robot(), importing: null, notice: { text: "This isn't a STEP file.", isProblem: true } });
+  const damaged: EngineError = { kind: "damaged", message: "This STEP file can't be read. It may be damaged or only half copied.", line: null };
+  files.convertRobotFile.mockRejectedValue(damaged);
+  expect(await editor.importFile("/robots/picture.step")).toBe("failed");
+  expect(state()).toMatchObject({ doc: robot(), importing: null, notice: { text: damaged.message, isProblem: true } });
   expect(files.forgetRobotFile).toHaveBeenCalledWith(SHA_A);
   files.importRobotFile.mockRejectedValueOnce({ kind: "too_big", message: "This file is over 500 MB, the largest the app takes.", line: null });
   await editor.importFile("/robots/huge.step");
   expect(state().notice).toEqual({ text: "This file is over 500 MB, the largest the app takes.", isProblem: true });
+});
+
+test("another program's own file is refused at once, with where it makes a STEP file", async () => {
+  editor.open(version(1, robot()));
+  expect(await editor.importFile("C:\\robots\\arm.SLDPRT")).toBe("failed");
+  expect(state().notice?.text).toContain("The app can't read SolidWorks files.");
+  expect(files.importRobotFile).not.toHaveBeenCalled(); // also when it has 2 GB
+});
+
+test("several files are added together, at the origin, once all are open", async () => {
+  editor.open(version(1, robot()));
+  const second = deferred<{ sha256: string; name: string; bytes: number; wasNew: boolean }>();
+  files.importRobotFile.mockImplementation((path: string) =>
+    path.endsWith("arm.step") ? Promise.resolve({ sha256: SHA_A, name: "arm", bytes: 1, wasNew: true }) : second.promise,
+  );
+  const converting = deferred<FileReport>();
+  files.convertRobotFile.mockImplementation((_p: string, sha: string) => (log.push(`convert ${sha.slice(0, 1)}`), converting.promise));
+  const importing = editor.importFiles(["/robots/arm.step", "/robots/claw.stl"]);
+  await settle();
+  expect(state().importing).toEqual({ name: "claw", stage: "copying", since: NOW, nth: 2, of: 2 });
+  expect(log).toEqual([]); // all are looked at first: a wrong one is told before minutes of work
+  second.resolve({ sha256: SHA_B, name: "claw", bytes: 1, wasNew: true });
+  await settle();
+  expect(state().importing).toMatchObject({ name: "arm", nth: 1, of: 2 });
+  expect(state().doc.items).toEqual([]);
+  converting.resolve(REPORT);
+  expect(await importing).toBe("added");
+  expect(log.filter((line) => line.startsWith("convert"))).toEqual(["convert a", "convert b"]);
+  expect(state().doc.items.map((item) => [item.name, item.at])).toEqual([["arm", [0, 0, 0]], ["claw", [0, 0, 0]]]);
+});
+
+test("one bad file among several adds none and is named", async () => {
+  editor.open(version(1, robot()));
+  files.importRobotFile.mockImplementation(async (path: string) =>
+    path.endsWith("arm.step") ? { sha256: SHA_A, name: "arm", bytes: 1, wasNew: true } : { sha256: SHA_B, name: "claw", bytes: 1, wasNew: false },
+  );
+  files.convertRobotFile.mockImplementation(async (_p: string, sha: string) => {
+    if (sha === SHA_B) throw { kind: "empty", message: "There is no shape in this STL file.", line: null };
+    return REPORT;
+  });
+  expect(await editor.importFiles(["/robots/arm.step", "/robots/claw.stl"])).toBe("failed");
+  expect(state()).toMatchObject({ doc: robot(), notice: { text: "claw.stl: There is no shape in this STL file. Nothing was added.", isProblem: true } });
+  expect(files.forgetRobotFile).toHaveBeenCalledExactlyOnceWith(SHA_A); // the other was here before
+});
+
+test("Cancel stops all files of one import", async () => {
+  editor.open(version(1, robot()));
+  files.convertRobotFile.mockImplementation((_p: string, _s: string, _o: unknown, signal: AbortSignal) =>
+    new Promise((_, reject) => signal.addEventListener("abort", () => reject(STOPPED))),
+  );
+  const importing = editor.importFiles(["/a.step", "/b.step"]);
+  await settle();
+  editor.cancelImport();
+  expect(await importing).toBe("cancelled");
+  expect(files.convertRobotFile).toHaveBeenCalledOnce();
+  expect(state()).toMatchObject({ doc: robot(), notice: null, importing: null });
+});
+
+test("more files than a robot can hold are refused", async () => {
+  editor.open(version(1, robot(file(ID_1, SHA_A))));
+  expect(await editor.importFiles(Array.from({ length: 200 }, (_, i) => `/${i}.step`))).toBe("failed");
+  expect(state().notice?.text).toBe("A robot can have at most 200 items.");
+  expect(files.importRobotFile).not.toHaveBeenCalled();
+});
+
+test("an import that no longer fits, because parts came meanwhile, adds nothing", async () => {
+  const full = Array.from({ length: 199 }, (_, i) => file(`3f2b6c1e-8d4a-4e7b-9c2d-${String(i).padStart(12, "0")}`, SHA_B));
+  editor.open(version(1, robot(...full)));
+  await settle();
+  const converting = deferred<FileReport>();
+  files.convertRobotFile.mockImplementationOnce(() => converting.promise);
+  const importing = editor.importFile("/arm.step");
+  await settle();
+  editor.addShown(file(ID_1, SHA_B), { step: "shown", glb: GLB, size: [1, 1, 1], isFile: true });
+  converting.resolve(REPORT);
+  expect(await importing).toBe("failed");
+  expect(state().doc.items).toHaveLength(200);
+  expect(state().notice).toEqual({ text: "A robot can have at most 200 items.", isProblem: true });
+  expect(files.forgetRobotFile).toHaveBeenCalledExactlyOnceWith(SHA_A);
+});
+
+test("other units make a new file for the item, in the same place, and Undo goes back", async () => {
+  const placed = { ...file(ID_1, SHA_A, "plate"), at: [1, 2, 3] as [number, number, number] };
+  editor.open(version(1, robot(placed, file(ID_2, SHA_A, "other"))));
+  await settle();
+  await editor.readIn(ID_1, "in");
+  expect(files.robotFileInUnits).toHaveBeenCalledExactlyOnceWith(SHA_A, "in");
+  expect(state().doc.items).toEqual([{ ...placed, file: SHA_B }, file(ID_2, SHA_A, "other")]);
+  expect(state().notice).toEqual({
+    text: '"plate" is read as inches now. The app made a new file for that, so every laptop reads it the same way.', isProblem: false,
+  });
+  expect(editor.isChanged()).toBe(true);
+  await settle();
+  expect(files.robotFileModel).toHaveBeenLastCalledWith(SHA_B);
+  expect(state().views[ID_1]).toMatchObject({ step: "shown" });
+  editor.undo();
+  expect(state().doc.items[0]).toEqual(placed);
+
+  await editor.readIn(ID_1, null);
+  expect(state().notice?.text).toContain("is read with the units it had at first now");
+});
+
+test("units that can't be changed say why and change nothing", async () => {
+  editor.open(version(1, robot(file(ID_1, SHA_A))));
+  await settle();
+  files.robotFileInUnits.mockRejectedValue({ kind: "space", message: "There isn't enough space on this laptop for this file.", line: null });
+  await editor.readIn(ID_1, "in");
+  expect(state().notice).toEqual({ text: "There isn't enough space on this laptop for this file.", isProblem: true });
+  expect(editor.isChanged()).toBe(false);
 });
 
 // ---- changes ----

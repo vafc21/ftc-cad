@@ -325,7 +325,7 @@ export class PartsLibrary {
       });
     }
     const { report, glb } = await files.robotFileModel(file);
-    return { step: "shown", glb, size: report.total_size, isFile: true };
+    return { step: "shown", glb, size: report.total_size, isFile: true, report };
   }
 
   /** Into the robot, where it is seen, and picked, so that its place can be typed. */

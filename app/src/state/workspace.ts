@@ -177,6 +177,14 @@ export function whyNoServer({ connection, hasKey }: WorkspaceState): string | nu
   return connection === "no_tailscale" ? NO_TAILSCALE : UNREACHABLE;
 }
 
+/** Why no robot project can be made now, in words for the user, or `null`. */
+export function whyNotStart(state: WorkspaceState): string | null {
+  if (state.connection === "bad_key") return REMOVED_HERE;
+  if (!state.hasKey) return "Projects are on your team's server. Join your team with a code first.";
+  if (state.connection === "no_tailscale") return NO_TAILSCALE;
+  return whyNotHere(state, "make_robot") ?? (state.connection === "on" ? null : UNREACHABLE);
+}
+
 /** In words for the user. `null` if a message can be sent. */
 export function whyNotSend(state: WorkspaceState, now = Date.now()): string | null {
   const session = openSession(state);
@@ -747,13 +755,16 @@ export class Workspace {
     return "problem" in made ? made.problem : null;
   }
 
-  /** Makes and opens a robot project, whose first version is an empty robot list. */
-  createRobot(name: string): Promise<{ id: string } | { problem: string }> {
-    return this.#make(name, "robot");
+  /**
+   * Makes a robot project, whose first version is an empty robot list. `onMade` hears its id before the screen can
+   * show it. `opens`, asked then: whether it opens; else it is only in the list.
+   */
+  createRobot(name: string, onMade?: (id: string) => void, opens = () => true): Promise<{ id: string } | { problem: string }> {
+    return this.#make(name, "robot", onMade, opens);
   }
 
-  async #make(name: string, kind: ProjectKind): Promise<{ id: string } | { problem: string }> {
-    const opened = ++this.#opened;
+  async #make(name: string, kind: ProjectKind, onMade?: (id: string) => void, opens = () => true): Promise<{ id: string } | { problem: string }> {
+    const opened = opens() ? ++this.#opened : this.#opened;
     const client = this.#client;
     if (!client) return { problem: UNREACHABLE };
     let project: Project;
@@ -764,10 +775,11 @@ export class Workspace {
       void this.refreshProjects();
       return { problem: status === 0 ? MAYBE_MADE : message };
     }
+    onMade?.(project.id);
     if (this.#client !== client) return { id: project.id };
     this.#set({ projects: [...this.#state.projects.filter(({ id }) => id !== project.id), project] });
     this.#dispatch({ type: "opened", project, version: project.version });
-    if (this.#opened === opened) this.#show(project.id);
+    if (this.#opened === opened && opens()) this.#show(project.id);
     return { id: project.id };
   }
 

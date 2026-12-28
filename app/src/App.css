@@ -328,7 +328,7 @@ details[open] > summary .i-next { rotate: 90deg; }
 }
 .menu label { min-width: 0; flex: 1; }
 .menu form button { min-height: 33px; }
-.menu #projects-offline:not(:first-child), #new-project-why, #new-robot-why, #new-robot-making { margin-top: 8px; }
+.menu #projects-offline:not(:first-child), #new-project-why, #new-robot-why, #new-robot-making, #new-robot-help { margin-top: 8px; }
 .menu .new-robot { width: 100%; margin-top: 8px; }
 @supports (left: anchor(--project left)) {
   .top .menu#projects { left: anchor(--project left); }
@@ -484,11 +484,85 @@ details[open] > summary .i-next { rotate: 90deg; }
 .message summary { width: fit-content; list-style: revert; text-decoration: underline; text-underline-offset: 2px; }
 .message details p { max-height: 3lh; font: 12px/1.4 var(--mono); }
 .message .line { display: inline; font-weight: 600; }
-/* A STEP file being imported: under the 3D view, as messages are, so it covers neither the items nor At. */
+/* A CAD file being imported: under the 3D view, as messages are, so it covers neither the items nor At. */
 .message.importing { flex-wrap: wrap; gap: 4px 12px; }
-.importing p:first-child { font-weight: 600; font-variant-numeric: tabular-nums; }
+.importing p:first-child { flex: 1 0 auto; max-width: 100%; font-weight: 600; font-variant-numeric: tabular-nums; }
 .message.importing .quiet { flex: 1 1 200px; font-size: 12px; }
 .message.importing button { margin-left: auto; }
+/* In a narrow window its button goes under the words, which keeps them short and the view high. */
+.message:has(.read-in) { flex-wrap: wrap; row-gap: 6px; }
+.message:has(.read-in) > p { flex: 1 1 220px; }
+.message .read-in { margin-left: auto; }
+/* How a start from a CAD file ended: over the view, as no project may be open. */
+.start-said {
+  grid-area: middle;
+  z-index: 2;
+  align-self: end;
+  justify-self: center;
+  max-width: min(640px, calc(100% - 4 * var(--gap)));
+  margin-bottom: 14px;
+  box-shadow: var(--shadow);
+}
+
+/* Files dragged over the window. The places to drop them meet, so that no drop falls between them: the gap is
+   drawn inside each one. */
+.drop {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  color: var(--text);
+  background: var(--shade);
+}
+.drop:popover-open { display: flex; }
+.drop-target {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 40px;
+  text-align: center;
+  isolation: isolate;
+}
+.drop-target::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 18px;
+  border: 2px dashed var(--edge);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.drop-target + .drop-target::before { left: 9px; }
+.drop-target:has(+ .drop-target)::before { right: 9px; }
+.drop-target[data-over]::before { border: 3px solid var(--accent); background: var(--control); }
+.drop-target .icon { color: var(--accent); }
+.drop-target strong { font-size: 19px; letter-spacing: -.02em; }
+.drop-target :is(strong, span) { max-width: 46ch; overflow-wrap: anywhere; text-wrap: balance; }
+.drop-target span { color: var(--quiet); font-size: 14px; }
+.drop-target.refused .icon { color: var(--low); }
+.drop-target.refused span { color: var(--text); }
+
+/* In the export dialog: what the whole robot's STEP file won't have. */
+.left-out { display: grid; gap: 6px; }
+.left-out:empty { display: none; }
+.left-out:not(:empty) { margin-top: 12px; }
+.left-out p { display: flex; gap: 7px; }
+.left-out p:first-child:not(.quiet) { font-weight: 600; }
+.left-out .icon { margin-top: 2px; color: var(--low); }
+.left-out ul { padding-left: 22px; list-style: disc; overflow-wrap: anywhere; }
+/* In At: how a file's units were read. */
+.at .units { display: grid; justify-items: start; gap: 5px; padding-top: 6px; border-top: 1px solid var(--rule); }
+.at .units button { min-height: 28px; padding: 3px 10px; font-size: 12px; }
 
 /* Assistant. The log gives up space to the decisions first. Neither moves Send. */
 .assistant {
@@ -1259,7 +1333,9 @@ p.code-shown { text-align: center; }
   .parts[open] { min-width: 146px; }
   /* A single tab stop for scrolling the list. Reveal all measurements together. */
   .parts[open]:focus-within { max-width: min(46%, 300px); }
-  .parts:not(:focus-within) .dimensions {
+  /* In a robot's list only for the keyboard: a press moves the focus too, and rows that grow then would slide away
+     under the mouse before it is let go. */
+  .parts:not(:focus-within) .dimensions, .parts.items:not(:has(:focus-visible)) .dimensions {
     position: absolute;
     inset: 0;
     padding: 0;
@@ -1433,7 +1509,10 @@ p.code-shown { text-align: center; }
 .items .item:focus-visible { outline-offset: -2px; }
 .items .item[aria-pressed="true"] { background: var(--control); font-weight: 650; }
 .items .item .icon { color: var(--quiet); }
-.items .item .name { min-width: 0; overflow-wrap: anywhere; }
+/* The size goes under the name rather than break it in the middle of a word. */
+.items .item { flex-wrap: wrap; row-gap: 0; }
+.items .item .name { flex: 1 1 84px; min-width: 0; overflow-wrap: anywhere; }
+.items .item .mesh { white-space: nowrap; }
 .items .item .dimensions { font-weight: 400; }
 .item-state {
   display: flex;

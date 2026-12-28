@@ -6,7 +6,7 @@ import { ProjectMenu } from "./ProjectMenu";
 const open = vi.fn<(id: string) => Promise<string | null>>();
 const create = vi.fn<(name: string) => Promise<string | null>>();
 const refresh = vi.fn();
-const newRobot = vi.fn<() => Promise<string | null>>();
+const newRobot = vi.fn<() => Promise<void>>();
 const ODD = '<b>Arm</b> "é" 🤖';
 const props = {
   title: "Claw",
@@ -29,7 +29,7 @@ beforeEach(() => {
   open.mockReset().mockResolvedValue(null);
   create.mockReset().mockResolvedValue(null);
   refresh.mockReset();
-  newRobot.mockReset().mockResolvedValue(null);
+  newRobot.mockReset().mockResolvedValue();
 });
 
 const button = page.getByRole("button", { name: /^Claw/ }).first();
@@ -157,9 +157,9 @@ test("New project says why for No position yet", async () => {
   expect(open).toHaveBeenCalledExactlyOnceWith("b");
 });
 
-const newRobotButton = menu.getByRole("button", { name: "New robot from a STEP file" });
+const newRobotButton = menu.getByRole("button", { name: "Start from a CAD file" });
 
-test("New robot from a STEP file is greyed for builders with the make_robot reason", async () => {
+test("Start from a CAD file is greyed for builders with the make_robot reason", async () => {
   const why = "Mechanical leads and mentors can make a robot project. Your position: Builder.";
   await render(<ProjectMenu {...props} whyNotNewRobot={why} />);
   await button.click();
@@ -176,7 +176,7 @@ test("New robot from a STEP file is greyed for builders with the make_robot reas
   await expect.element(menu.getByRole("textbox", { name: "New project" })).not.toHaveAttribute("aria-disabled");
 });
 
-test("offline New robot from a STEP file says why as New project does", async () => {
+test("offline Start from a CAD file says why as New project does", async () => {
   const said = "The list of projects is on the server, which can't be reached.";
   await render(<ProjectMenu {...props} canUse={false} />);
   await button.click();
@@ -187,39 +187,40 @@ test("offline New robot from a STEP file says why as New project does", async ()
   expect(newRobot).not.toHaveBeenCalled();
 });
 
-test("New robot from a STEP file calls onNewRobot for a lead, and the menu closes once it is made", async () => {
+test("Start from a CAD file asks for the file for a lead, says what it takes, and the menu closes", async () => {
   await render(<ProjectMenu {...props} />);
   await button.click();
   await expect.element(newRobotButton).not.toHaveAttribute("aria-disabled");
+  await expect.element(newRobotButton).toHaveAccessibleDescription(/STEP, IGES, STL, OBJ, 3MF .* You can also drop the file on this window\.$/);
   await newRobotButton.click();
   expect(newRobot).toHaveBeenCalledOnce();
   await expect.element(menu).not.toBeInTheDocument();
 });
 
-test("a robot that can't be made says why, and the menu stays", async () => {
-  newRobot.mockResolvedValue("The server can't be reached.");
-  await render(<ProjectMenu {...props} />);
+test("a robot that is still opening is in the list, and no other can be started", async () => {
+  const why = 'Wait until "arm" is open.';
+  await render(<ProjectMenu {...props} projects={[{ id: "draft", name: "arm", note: "opening" }, ...props.projects]} whyNotNewRobot={why} />);
   await button.click();
-  await newRobotButton.click();
-  await expect.element(page.getByRole("alert")).toHaveTextContent("The server can't be reached.");
-  await expect.element(menu).toBeVisible();
+  await expect.element(newRobotButton).toHaveAccessibleDescription(why);
+  await menu.getByRole("button", { name: "arm opening" }).click();
+  expect(open).toHaveBeenCalledExactlyOnceWith("draft");
 });
 
-test("New robot from a STEP file waits for the robot it is making", async () => {
-  const made = Promise.withResolvers<string | null>();
+test("Start from a CAD file waits while the file dialog is open", async () => {
+  const made = Promise.withResolvers<void>();
   newRobot.mockReturnValue(made.promise);
   await render(<ProjectMenu {...props} />);
   await button.click();
   await newRobotButton.click();
   await expect.element(newRobotButton).toHaveAttribute("aria-disabled", "true");
-  // Greyed with a reason that is on screen: what is open now, in the words of the file dialog's title.
-  await expect.element(newRobotButton).toHaveAccessibleDescription("Import a STEP file");
-  await expect.element(menu.getByText("Import a STEP file", { exact: true })).toBeVisible();
+  // Greyed with a reason that is on screen: what is open now.
+  await expect.element(newRobotButton).toHaveAccessibleDescription("Pick a CAD file");
+  await expect.element(menu.getByText("Pick a CAD file", { exact: true })).toBeVisible();
   await newRobotButton.click({ force: true });
   expect(newRobot).toHaveBeenCalledOnce();
-  made.resolve(null);
+  made.resolve();
   await expect.element(menu).not.toBeInTheDocument();
   await button.click();
   await expect.element(newRobotButton).not.toHaveAttribute("aria-disabled");
-  expect(menu.getByText("Import a STEP file", { exact: true }).query()).toBeNull();
+  expect(menu.getByText("Pick a CAD file", { exact: true }).query()).toBeNull();
 });

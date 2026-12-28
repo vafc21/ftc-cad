@@ -5,6 +5,7 @@ import { commands, page, userEvent } from "vitest/browser";
 import { render as renderAlone } from "vitest-browser-react";
 import "../App.css";
 import { type FileItem, type RobotDoc, type SubsystemItem, writeRobot } from "../lib/robot";
+import type { FileReport } from "../lib/robotFiles";
 import type { ProjectInfo } from "../lib/serverClient";
 import type { ItemView, RobotEditor, RobotState } from "../state/robot";
 import { inWideFont, plateGlb } from "../testing";
@@ -42,8 +43,8 @@ const projects: ProjectInfo[] = [
 
 let plate: ArrayBuffer;
 let shown: Record<string, ItemView>;
-/** The file dialog of Import: the path chosen, or `null` when it is closed without one. */
-const openDialog = vi.fn<(args: unknown) => string | null>();
+/** The file dialog of Import: the paths chosen, or `null` when it is closed without one. */
+const openDialog = vi.fn<(args: unknown) => string[] | null>();
 
 beforeEach(async () => {
   await commands.setTheme("light");
@@ -101,7 +102,8 @@ function fakeEditor(state: Partial<RobotState> = {}) {
     retry: vi.fn(),
     addSubsystem: vi.fn(async () => {}),
     getLatest: vi.fn(async () => {}),
-    importFile: vi.fn(async () => {}),
+    importFiles: vi.fn(async () => {}),
+    readIn: vi.fn(async () => {}),
     cancelImport: vi.fn(),
   };
   return fake;
@@ -224,6 +226,20 @@ test("the progress bar shows until the 3D view has placed every item", async () 
   expect(document.querySelector(".progress")).toBeNull();
 });
 
+test("in a narrow window a press on an item picks it: no row moves under the mouse", async () => {
+  await page.viewport(720, 420);
+  const items = [robot, ...["Motor mount", "Scan of the claw"].map((name, i) => ({ ...robot, id: `cccccccc-cccc-4ccc-8ccc-cccccccccc0${i}0`.slice(0, 36), name }))];
+  const editor = fakeEditor({ doc: { robot: 1, items }, views: Object.fromEntries(items.map(({ id }) => [id, shown[robot.id]])) });
+  await render(editor);
+  for (const { id, name } of items) {
+    await page.getByRole("button", { name: `${name} · 570 x 446 x 376 mm` }).click();
+    expect(editor.pick).toHaveBeenLastCalledWith(id);
+  }
+  // With the keyboard, the sizes show: nothing is being pressed.
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByText("570 x 446 x 376 mm").first()).toBeVisible();
+});
+
 // ---- Import ----
 
 const STEP_PATH = "C:\\robots\\Robot 12-20-26.step";
@@ -236,21 +252,24 @@ const importing = (stage: NonNullable<RobotState["importing"]>["stage"], seconds
 const importBlock = () => page.getByText("The first open of a big file takes a few minutes.");
 
 test("Import opens the file dialog and imports the chosen file", async () => {
-  openDialog.mockReturnValue(STEP_PATH);
+  openDialog.mockReturnValue([STEP_PATH]);
   const editor = fakeEditor({ doc: EMPTY, kept: EMPTY, views: {} });
-  editor.importFile.mockImplementation(async () => editor.set({ importing: importing("copying", 3) }));
+  editor.importFiles.mockImplementation(async () => editor.set({ importing: importing("copying", 3) }));
   await render(editor);
   // The status is there, empty, before the import: its first stage is said too.
   const status = page.getByRole("status").element();
   expect(status.textContent).toBe("");
   await button("Import").click();
-  await vi.waitFor(() => expect(editor.importFile).toHaveBeenCalledExactlyOnceWith(STEP_PATH));
+  await vi.waitFor(() => expect(editor.importFiles).toHaveBeenCalledExactlyOnceWith([STEP_PATH]));
   expect(openDialog).toHaveBeenCalledExactlyOnceWith({
     options: {
-      title: "Import a STEP file",
-      multiple: false,
+      title: "Import CAD files",
+      multiple: true,
       directory: false,
-      filters: [{ name: "STEP file", extensions: ["step", "stp"] }],
+      filters: [
+        { name: "CAD files", extensions: ["step", "stp", "stpz", "iges", "igs", "brep", "brp", "stl", "obj", "3mf", "glb", "zip"] },
+        { name: "All files", extensions: ["*"] },
+      ],
     },
   });
 
@@ -261,11 +280,11 @@ test("Import opens the file dialog and imports the chosen file", async () => {
   expect(status.textContent).toBe("Copying the file");
   expect(document.querySelector(".progress")).not.toBeNull();
   editor.set({ importing: importing("read", 75) });
-  await expect.element(page.getByText("Reading the STEP file · 1:15")).toBeVisible();
+  await expect.element(page.getByText("Reading the file · 1:15")).toBeVisible();
 
   // One import at a time: Import says what is going on.
   await expect.element(button("Import")).toHaveAttribute("aria-disabled", "true");
-  await expect.element(button("Import")).toHaveAccessibleDescription("Reading the STEP file");
+  await expect.element(button("Import")).toHaveAccessibleDescription("Reading the file");
   press("Import");
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(openDialog).toHaveBeenCalledOnce();
@@ -277,7 +296,7 @@ test("closing the dialog without a file does nothing", async () => {
   await button("Import").click();
   await vi.waitFor(() => expect(openDialog).toHaveBeenCalledOnce());
   await new Promise((resolve) => setTimeout(resolve, 50));
-  expect(editor.importFile).not.toHaveBeenCalled();
+  expect(editor.importFiles).not.toHaveBeenCalled();
   expect(importBlock().query()).toBeNull();
   expect(page.getByRole("alert").query()).toBeNull();
   await expect.element(button("Import")).not.toHaveAttribute("aria-disabled");
@@ -300,9 +319,9 @@ test("Cancel during import keeps nothing and adds no item", async () => {
 });
 
 test("an inch file says so after import", async () => {
-  openDialog.mockReturnValue(STEP_PATH);
+  openDialog.mockReturnValue([STEP_PATH]);
   const editor = fakeEditor({ doc: EMPTY, kept: EMPTY, views: {} });
-  editor.importFile.mockImplementation(async () => {
+  editor.importFiles.mockImplementation(async () => {
     editor.set({ importing: importing("model", 40) });
     await new Promise((resolve) => setTimeout(resolve, 20));
     const inches = "This file was in inches, so the app turned it into millimetres.";
@@ -318,15 +337,69 @@ test("an inch file says so after import", async () => {
   await expect.element(notice).not.toBeInTheDocument();
 });
 
+test("several files say which one is being opened", async () => {
+  const editor = fakeEditor({ importing: { ...importing("read", 12)!, name: "claw", nth: 2, of: 3 } });
+  await render(editor);
+  await expect.element(page.getByText("Reading the file: claw, 2 of 3 · 0:12")).toBeVisible();
+});
+
+const MM = "An STL file says no units, so the app read it as millimetres.";
+/** The plate as an STL file that was imported. */
+const stl = (more: Partial<FileReport> = {}): ItemView => ({
+  step: "shown", glb: plate, size: [60, 40, 6], isFile: true,
+  report: {
+    kind: "stl", units: "mm", units_from: "assumed", total_size: [60, 40, 6], solids: 1, parts: [], parts_cut: 0,
+    mesh: { triangles: 124, left_out: null }, ...more,
+  },
+});
+
+test("a file without units can be read as inches with one click in the notice", async () => {
+  const notice = { text: MM, isProblem: false, readIn: { id: robot.id, unit: "in", label: "Read it as inches" } } as const;
+  const editor = fakeEditor({ views: { ...shown, [robot.id]: stl() }, notice });
+  const screen = await render(editor);
+  await expect.element(button("Robot 12-20-26 · 60 x 40 x 6 mm · mesh")).toBeVisible();
+  await button("Read it as inches").click();
+  expect(editor.readIn).toHaveBeenCalledExactlyOnceWith(robot.id, "in");
+  // Who may not change the robot reads the sentence, without the button.
+  await screen.unmount();
+  await render(fakeEditor({ views: { ...shown, [robot.id]: stl() }, notice }), { whyNotChange: WHY });
+  await expect.element(page.getByText(MM)).toBeVisible();
+  expect(button("Read it as inches").query()).toBeNull();
+});
+
+test("At says how a file's units were read, and changes them later too", async () => {
+  const editor = fakeEditor({ views: { ...shown, [robot.id]: stl() }, picked: robot.id });
+  await render(editor);
+  await expect.element(at.getByText(MM)).toBeVisible();
+  await at.getByRole("button", { name: "Read it as inches" }).click();
+  expect(editor.readIn).toHaveBeenLastCalledWith(robot.id, "in");
+  editor.set({ views: { ...shown, [robot.id]: stl({ units: "in", units_from: "picked" }) } });
+  await expect.element(at.getByText("This file is read as inches, as your team picked.")).toBeVisible();
+  await at.getByRole("button", { name: "Read it as millimetres" }).click();
+  expect(editor.readIn).toHaveBeenLastCalledWith(robot.id, null);
+  // A STEP file says its units itself, and a subsystem has none.
+  editor.set({ views: shown });
+  await expect.element(at.getByRole("button", { name: /^Read it/ })).not.toBeInTheDocument();
+});
+
+test("a builder sees the units in At, greyed with the reason", async () => {
+  const editor = fakeEditor({ views: { ...shown, [robot.id]: stl() }, picked: robot.id });
+  await render(editor, { whyNotChange: WHY });
+  const inches = at.getByRole("button", { name: "Read it as inches" });
+  await expect.element(inches).toHaveAccessibleDescription(WHY);
+  await inches.click({ force: true });
+  expect(editor.readIn).not.toHaveBeenCalled();
+});
+
 test.for([
-  "This isn't a STEP file.",
+  "This STEP file can't be read. It may be damaged or only half copied.",
   "This file is over 500 MB, the largest the app takes.",
   "This STEP file has no solid parts.",
   "Opening this file needs more memory than this laptop could give. Close other programs and try again.",
 ])("a refused file shows one sentence: %s", async (sentence) => {
-  openDialog.mockReturnValue(STEP_PATH);
+  openDialog.mockReturnValue([STEP_PATH]);
   const editor = fakeEditor({ doc: EMPTY, kept: EMPTY, views: {} });
-  editor.importFile.mockImplementation(async () => editor.set({ importing: null, notice: { text: sentence, isProblem: true } }));
+  editor.importFiles.mockImplementation(async () => editor.set({ importing: null, notice: { text: sentence, isProblem: true } }));
   await render(editor);
   await button("Import").click();
   await expect.element(page.getByRole("alert")).toHaveTextContent(sentence);
@@ -493,7 +566,7 @@ test("item progress is shown in words", async () => {
     },
   });
   await render(editor);
-  await expect.element(page.getByText("Reading the STEP file · 0:05")).toBeVisible();
+  await expect.element(page.getByText("Reading the file · 0:05")).toBeVisible();
   await expect.element(page.getByText("Making Intake v7")).toBeVisible();
   editor.set({ views: { [robot.id]: { step: "getting", done: 45, total: 100 } } });
   await expect.element(page.getByText("Getting Robot 12-20-26 from the server: 45 %")).toBeVisible();
@@ -803,6 +876,36 @@ test("Export STEP waits until every item is shown", async () => {
   editor.set({ doc: { robot: 1, items: [] }, kept: { robot: 1, items: [] }, views: {} });
   await expect.element(button("Export STEP")).toHaveAccessibleDescription("There is nothing to export.");
   await seen("There is nothing to export.");
+  press("Export STEP");
+  expect(exportDialog.query()).toBeNull();
+});
+
+test("a mesh that can't be a body is named before the export and left out of it", async () => {
+  mockRust();
+  const claw: FileItem = { ...robot, id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", name: "claw", file: "c".repeat(64) };
+  const cover: FileItem = { ...robot, id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", name: "cover", file: "d".repeat(64) };
+  const items = [robot, intake, claw, cover];
+  const views = { ...shown, [claw.id]: stl(), [cover.id]: stl({ mesh: { triangles: 12, left_out: "open" } }) };
+  await render(fakeEditor({ doc: { robot: 1, items }, views }));
+  await button("Export STEP").click();
+  expect(exportDialog.getByText(/will be missing/).query()).toBeNull(); // only the new parts: no file is in it
+  await page.getByRole("radio", { name: "The whole robot with my new parts" }).click();
+  await expect.element(exportDialog.getByRole("status")).toHaveTextContent(
+    "This item will be missing from the STEP file:cover: the mesh has gaps, so it isn't a solid part" +
+      "claw: a mesh, so it has flat faces instead of round ones.",
+  );
+  await button("Export").click();
+  await vi.waitFor(() => expect(exportRobot).toHaveBeenCalledOnce());
+  expect(exportRobot.mock.calls[0][0].items.map(({ name }: { name: string }) => name)).toEqual(["Robot 12-20-26", "Intake", "claw"]);
+});
+
+test("a robot of nothing but meshes that can't be bodies can't be exported, and says so", async () => {
+  mockRust();
+  const views = { [robot.id]: stl({ mesh: { triangles: 1_900_000, left_out: "big" } }) };
+  await render(fakeEditor({ doc: { robot: 1, items: [robot] }, views }));
+  const why = "There is nothing to export: these meshes can't go into a STEP file.";
+  await expect.element(button("Export STEP")).toHaveAccessibleDescription(why);
+  await seen(why);
   press("Export STEP");
   expect(exportDialog.query()).toBeNull();
 });

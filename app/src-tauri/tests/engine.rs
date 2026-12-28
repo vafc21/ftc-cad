@@ -912,16 +912,16 @@ mod fakes {
         assert_eq!(written, serde_json::to_value(&report).unwrap());
         assert_eq!(
             written,
-            json!({"units": "mm", "total_size": [120.0, 60.0, 22.5], "solids": 3,
+            json!({"kind": "step", "units": "mm", "units_from": "file", "total_size": [120.0, 60.0, 22.5], "solids": 3,
                    "parts": [{"name": "Base plate", "size": [100.0, 60.0, 5.0], "count": 1}],
-                   "parts_cut": 0})
+                   "parts_cut": 0, "mesh": {"triangles": 12, "left_out": "open"}})
         );
     }
 
     #[test]
-    fn the_input_step_is_in_the_run_folder() {
+    fn the_file_to_convert_is_in_the_run_folder() {
         let bench = python_bench(
-            "step, out_dir = request['step'], request['out_dir']\n\
+            "step, out_dir = request['file'], request['out_dir']\n\
              source = os.path.join(ROOT, 'robot.step')\n\
              inside = os.path.commonpath([step, out_dir]) == out_dir and step != out_dir\n\
              same = os.path.getsize(step) == os.path.getsize(source) and \

@@ -557,7 +557,7 @@ async def test_a_kept_version_names_only_a_job_of_this_project_and_laptop(server
 # ---- robot projects: a checked list, changed only by leads and mentors ----
 
 UNREADABLE = "The server can't read this robot list. Update the app."
-NOT_SENT = "The robot's STEP file isn't on the server yet. Press Keep again to send it."
+NOT_SENT = "A CAD file of this robot isn't on the server yet. Press Keep again to send it."
 NO_SUBSYSTEM = "A placed subsystem version isn't on the server."
 NOT_THIS_JOB = "That job is not from this project and laptop."
 ROBOT_STEP = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',(0.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n"
