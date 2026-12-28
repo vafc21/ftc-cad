@@ -4,6 +4,7 @@
  */
 import { type Report, runDesign } from "../lib/engine";
 import { NOT_STARTED, STILL_IN_BOX, isLimit, shareRefusalOf } from "../lib/failure";
+import type { Part, PartAsk, PartSearch, Vendor } from "../lib/parts";
 import type { Effort, ErrorMessage, MeMessage, ServerMessage, ToolCall, ToolResult } from "../lib/protocol";
 import {
   JoinError,
@@ -108,6 +109,7 @@ export const REMOVED_HERE = "This laptop was removed from the team. Ask a mentor
 export const NOT_JOINED = "The assistant runs on your team's server. Join with a code to use it.";
 /** The server refuses a job in a robot project with the same sentence: a robot's versions are lists, not designs. */
 export const ROBOT_NO_AI = "The assistant can't change a robot yet.";
+const NO_PARTS_YET = "Parts come from your team's server. Join with a code first.";
 const KEEP_AGAIN = "The server didn't answer. Your change is still here: press Keep again.";
 const MAYBE_KEPT = "The server may have kept this change already. Try again when it can be reached.";
 const MAYBE_MADE = `${UNREACHABLE} The project may have been made, so look at the list before you try again.`;
@@ -165,6 +167,14 @@ export function shareHint({ models, model, usage }: WorkspaceState, now = Date.n
  */
 export function whyNotHere(state: WorkspaceState, right: Right): string | null {
   return state.hasKey && state.connection !== "bad_key" ? whyNot(state.me, right) : null;
+}
+
+/** Why the server can't be asked for parts, in words for the user, or `null`. */
+export function whyNoServer({ connection, hasKey }: WorkspaceState): string | null {
+  if (connection === "on") return null;
+  if (connection === "bad_key") return REMOVED_HERE;
+  if (!hasKey) return NO_PARTS_YET;
+  return connection === "no_tailscale" ? NO_TAILSCALE : UNREACHABLE;
 }
 
 /** In words for the user. `null` if a message can be sent. */
@@ -764,6 +774,13 @@ export class Workspace {
   /** A project's newest version, or version `n`, without opening it. Rejects with a ServerError. */
   projectVersion = (id: string, n?: number): Promise<Project> =>
     this.#client ? this.#client.project(id, n) : Promise.reject(new ServerError(0, UNREACHABLE));
+
+  /** goBILDA's and REV's parts, for the parts library (parts.ts). They reject with a ServerError. */
+  searchParts = (typed: string, vendor: Vendor | null): Promise<PartSearch> =>
+    this.#client ? this.#client.searchParts(typed, vendor) : Promise.reject(new ServerError(0, UNREACHABLE));
+
+  fetchPart = (ask: PartAsk): Promise<Part> =>
+    this.#client ? this.#client.fetchPart(ask) : Promise.reject(new ServerError(0, UNREACHABLE));
 
   /**
    * Keeps a robot's list directly: a robot has no assistant's change. A 409 means another laptop kept a

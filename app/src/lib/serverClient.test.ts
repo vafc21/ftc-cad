@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { FakeServer, MODELS, json, plansNow } from "../testingServer";
+import { CHANNEL, CORE_HEX, FakeServer, MODELS, json, plansNow } from "../testingServer";
 import type { JobStart, ServerMessage, ToolResult } from "./protocol";
 import { JoinError, ServerClient, ServerError, checkCode, joinTeam } from "./serverClient";
 
@@ -22,6 +22,7 @@ const result: ToolResult = {
   ok: false,
   error: { kind: "build", message: ODD, line: 2 },
 };
+const CORE_HEX_FILES = CORE_HEX.offers;
 const running: ServerMessage = { type: "job.state", job_id: JOB, project_id: PROJECT, state: "running" };
 
 let server: FakeServer;
@@ -497,6 +498,57 @@ test("a request that nobody answers ends after 20 seconds", async () => {
   await seconds(19);
   expect(failed).not.toHaveBeenCalled();
   await seconds(2);
+  expect(failed).toHaveBeenCalledWith(expect.objectContaining({ status: 0 }));
+});
+
+// ---- the vendors' parts ----
+
+test("a search asks for the text and the vendor, and says how many parts there are", async () => {
+  const found = await client.searchParts("u-channel & more", "gobilda");
+  expect(server.requests).toEqual(["GET /parts/search?q=u-channel+%26+more&vendor=gobilda&limit=50"]);
+  expect(found.results).toEqual([]);
+  const { offers: _, ...channel } = CHANNEL;
+  expect((await client.searchParts("channel", null)).results).toEqual([channel]);
+  expect(server.requests[1]).toBe("GET /parts/search?q=channel&limit=50");
+  // Nothing typed: the parts the team has.
+  server.parts = [{ ...CORE_HEX, files: CORE_HEX_FILES }, CHANNEL];
+  const own = await client.searchParts("", null);
+  expect(own).toMatchObject({ results: [{ key: CORE_HEX.key, files: CORE_HEX_FILES }], total: 1 });
+  expect(own.catalogue).toMatchObject([
+    { vendor: "gobilda", label: "goBILDA", count: 2422 },
+    { vendor: "rev", label: "REV", count: 1090 },
+  ]);
+});
+
+test("a server from before the parts answers 404, and an answer of another shape is refused", async () => {
+  vi.spyOn(console, "error").mockReturnValue();
+  server.parts = null;
+  await expect(client.searchParts("channel", null)).rejects.toMatchObject({ status: 404 });
+  for (const broken of [
+    { results: [{ ...CHANNEL, files: [{ name: "x", file: "../../etc", bytes: 1 }] }], total: 1, catalogue: [] },
+    { results: [{ ...CHANNEL, vendor: "evil" }], total: 1, catalogue: [] },
+    { results: [], total: -1, catalogue: [] },
+  ]) {
+    server.intercept = () => json(200, broken);
+    await expect(client.searchParts("channel", null)).rejects.toMatchObject({ status: 200 });
+  }
+});
+
+test("a part is fetched by its key or by what was typed, and a refusal keeps its sentence", async () => {
+  expect(await client.fetchPart({ key: CORE_HEX.key })).toMatchObject({ key: CORE_HEX.key, files: CORE_HEX_FILES });
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ key: CORE_HEX.key });
+  expect(await client.fetchPart({ text: "REV-41-1300" })).toMatchObject({ key: CORE_HEX.key });
+  expect(JSON.parse(server.lastRequest!.body)).toEqual({ text: "REV-41-1300" });
+  await expect(client.fetchPart({ text: "9999-0000-0000" })).rejects.toMatchObject({ message: "No part has the number 9999-0000-0000." });
+});
+
+test("fetching a part may take 90 seconds, as the server asks the vendor", async () => {
+  server.intercept = () => "silent";
+  const failed = vi.fn();
+  client.fetchPart({ key: CORE_HEX.key }).catch(failed);
+  await seconds(95);
+  expect(failed).not.toHaveBeenCalled();
+  await seconds(15);
   expect(failed).toHaveBeenCalledWith(expect.objectContaining({ status: 0 }));
 });
 

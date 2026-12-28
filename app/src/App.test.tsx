@@ -1039,3 +1039,50 @@ test("a robot export goes on while another project is open, and says how it went
   await expect.element(exportButton).not.toHaveAttribute("aria-disabled");
   expect(exportRobot).toHaveBeenCalledOnce();
 });
+
+const addPart = page.getByRole("button", { name: "Add a part" });
+const partsWindow = page.getByRole("dialog", { name: "Parts library" });
+
+/** The laptop has no part's STEP file yet: it is downloaded and converted. */
+function withParts() {
+  const report = { units: "mm", total_size: [60, 40, 6], solids: 1, parts: [], parts_cut: 0 };
+  convertRobotFile.mockResolvedValue(report);
+  robotFileModel.mockImplementation(async () => answer(JSON.stringify(report), await plateGlb()));
+}
+
+test("a part from the library goes into the robot while another project is open, and is kept with it", async () => {
+  withParts();
+  serverHasFile.mockResolvedValue(true); // the server fetched it itself
+  const fetched = Promise.withResolvers<void>();
+  server.answerLater = () => (server.lastRequest?.url.endsWith("/parts/fetch") ? fetched.promise : Promise.resolve());
+  await robotOpened();
+  await addPart.click();
+  await partsWindow.getByRole("textbox", { name: "Search for a part" }).fill("core hex");
+  await partsWindow.getByRole("button", { name: "Add Core Hex Motor" }).click();
+  await expect.element(partsWindow.getByText(/^Getting it from REV/)).toBeVisible();
+  await openProject(/Arm/);
+  await expect.element(size("arm 1")).toBeVisible();
+  await expect.element(addPart).not.toBeInTheDocument(); // a subsystem is a design, not a list of parts
+  expect(partsWindow.query()).toBeNull();
+  fetched.resolve();
+  await vi.waitFor(() => expect(robotFileModel).toHaveBeenCalled());
+
+  await openProject(/Robot/);
+  await expect.element(robotMain.getByRole("button", { name: "Core Hex Motor REV-41-1300 · 60 x 40 x 6 mm" })).toBeVisible();
+  await robotMain.getByRole("button", { name: "Keep", exact: true }).click();
+  await vi.waitFor(() => expect(robotProject().versions).toHaveLength(2));
+  const { items } = JSON.parse(robotProject().versions[1]);
+  expect(items[1]).toMatchObject({ kind: "file", file: "c2".repeat(32), name: "Core Hex Motor REV-41-1300", turn: [0, 0, 0] });
+  expect(items[1].at[0]).toBeGreaterThan(30);
+});
+
+test("the library says why the server can't be reached, and searches once it is back", async () => {
+  withParts();
+  await robotOpened();
+  server.isUp = false;
+  server.drop();
+  await addPart.click();
+  await expect.element(partsWindow.getByText(/^The server can't be reached\. Only parts already on this laptop can be used/)).toBeVisible();
+  server.isUp = true;
+  await expect.element(partsWindow.getByText("2,422 goBILDA and 1,090 REV parts can be searched."), { timeout: 5000 }).toBeVisible();
+});

@@ -51,6 +51,12 @@ on grouped controls and 12 px on panels. Floating menus and sheets cast short sh
   summary stays visible during scrolling. Size, part and hole counts and current usage
   share the bottom line.
 
+- In a robot project the parts library takes the assistant's place while it is open, so the 3D
+  view shows each part as it comes and At stays usable. Search and vendor stay on top, only the
+  list scrolls, and parts on their way have a fixed place at the foot, so no row moves under the
+  pointer. While the library is closed, the same block stands under the 3D view. The list is one
+  Tab stop; the arrow keys go through it and up into the search.
+
 ## People and dialogs
 
 Team occupies the viewport while the surrounding workspace remains visible. Mentors see

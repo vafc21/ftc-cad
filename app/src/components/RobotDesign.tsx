@@ -2,9 +2,10 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { type ExportState, toEngineError } from "../lib/engine";
 import { count, fileName, sides } from "../lib/format";
-import { type RobotItem, UNREADABLE, itemName } from "../lib/robot";
+import { MAX_ITEMS, type RobotItem, UNREADABLE, itemName } from "../lib/robot";
 import { type ExportItem, STAGE_WORDS, type Stage, exportRobot } from "../lib/robotFiles";
 import type { ProjectInfo } from "../lib/serverClient";
+import type { PartsLibrary as Library } from "../state/parts";
 import type { RobotEditor, RobotState } from "../state/robot";
 import { ModelView } from "../view/ModelView";
 import type { Shown, ViewItem } from "../view/Viewer";
@@ -13,6 +14,7 @@ import { ExportDialog } from "./ExportDialog";
 import { FailedIcon } from "./FailedIcon";
 import { Icon } from "./Icons";
 import { IMPORT_STAGE_ID, ImportProgress, chooseStepFile } from "./ImportProgress";
+import { OnTheWay, PartsLibrary, PartsSaid, isWherePlaced, useParts } from "./PartsLibrary";
 import { AT_FIRST_FIELD, AtPanel, CloseButton, RobotItems, WHY_ID, greyed, itemButtonId, percent } from "./RobotItems";
 
 interface Props {
@@ -36,6 +38,9 @@ interface Props {
    */
   exported?: RobotExport | null;
   onExported?: (id: string, change: (now: RobotExport | null) => RobotExport | null) => void;
+  /** This robot's goBILDA and REV parts (state/parts.ts), and why the server can't be asked for them now. */
+  parts?: Library;
+  whyOffline?: string | null;
 }
 
 /** An export of the robot, with the stage the engine is at. */
@@ -71,6 +76,8 @@ export const RobotDesign = memo(function RobotDesign({
   onGotLatest,
   exported: keptExport,
   onExported,
+  parts,
+  whyOffline = null,
 }: Props) {
   const state = useSyncExternalStore(editor.subscribe, editor.getState);
   const { doc, views, picked, keeping, notice, canKeep, importing } = state;
@@ -81,6 +88,11 @@ export const RobotDesign = memo(function RobotDesign({
   const [isAskingExport, setIsAskingExport] = useState(false);
   const [ownExport, setOwnExport] = useState<RobotExport | null>(null);
   const exported = onExported ? (keptExport ?? null) : ownExport;
+
+  const partsState = useParts(parts);
+  const placed = partsState?.placed ?? null;
+  const [isPartsOpen, setIsPartsOpen] = useState(false);
+  const partsButton = useRef<HTMLButtonElement>(null);
 
   /** The same array while nothing in it changes, so the view only moves what moved. */
   const items = useMemo(
@@ -119,7 +131,7 @@ export const RobotDesign = memo(function RobotDesign({
         : null;
   const cannotExport = isExporting || whyNotExport !== null;
   const isWorking =
-    isKeeping || isExporting || isPlacing || isImporting || Object.values(views).some(({ step }) => step !== "shown" && step !== "failed");
+    isKeeping || isExporting || isPlacing || isImporting || partsState?.jobs.some(({ step }) => !["failed", "choosing"].includes(step.at)) || Object.values(views).some(({ step }) => step !== "shown" && step !== "failed");
   /** Said in the toolbar, as it greys out Keep, for as long as it does: the notice can be closed. */
   const tellsUnreadable = !canKeep && mayChange;
   const pickedItem = doc.items.find(({ id }) => id === picked);
@@ -147,10 +159,28 @@ export const RobotDesign = memo(function RobotDesign({
     onGotLatest?.();
   }
 
+  // A part that came while the library was closed: its place can be typed at once, unless the user is elsewhere by now.
+  const lastPlaced = useRef(placed?.id);
+  useEffect(() => {
+    const isNew = placed !== null && placed.id !== lastPlaced.current;
+    lastPlaced.current = placed?.id;
+    const isFree = document.activeElement === document.body || document.activeElement === partsButton.current;
+    if (isNew && !isPartsOpen && isFree && placed.id === editor.getState().picked) focusAt();
+  }, [placed]);
+
+  function closeParts() {
+    setIsPartsOpen(false);
+    if (isWherePlaced(placed, doc.items) && placed.id === picked) focusAt();
+    else partsButton.current?.focus();
+  }
+
   /** At gets the focus when an item is picked, so its numbers are one key away. */
   function pick(id: string | null) {
     editor.pick(id);
-    if (id === null) return;
+    if (id !== null) focusAt();
+  }
+
+  function focusAt() {
     requestAnimationFrame(() => {
       const first = document.getElementById(AT_FIRST_FIELD) as HTMLInputElement | null;
       first?.focus();
@@ -229,6 +259,12 @@ export const RobotDesign = memo(function RobotDesign({
             <Icon name="import" />Import
           </button>
           <AddSubsystem projects={projects} why={why} onAdd={(project) => void editor.addSubsystem(project).catch(report)} />
+          {parts && (
+            <button type="button" ref={partsButton} aria-haspopup="dialog" aria-expanded={isPartsOpen} {...greyed(!mayChange, WHY_ID)}
+              onClick={() => mayChange && (isPartsOpen ? closeParts() : setIsPartsOpen(true))}>
+              <Icon name="plus" />Add a part
+            </button>
+          )}
           {why !== null && (
             <p className="why" id={WHY_ID}>
               {why}
@@ -259,7 +295,7 @@ export const RobotDesign = memo(function RobotDesign({
         </div>
 
         <div className="robot-view">
-          <ModelView items={items} onPlaced={setShown} hasHelp={hasViewHelp} onTurned={onViewTurned} />
+          <ModelView items={items} onPlaced={setShown} reveal={placed?.id} hasHelp={hasViewHelp} onTurned={onViewTurned} />
           {doc.items.length > 0 && (
             <RobotItems
               name={name}
@@ -288,6 +324,8 @@ export const RobotDesign = memo(function RobotDesign({
         </div>
 
         <ImportProgress importing={importing} onCancel={() => editor.cancelImport()} />
+        {parts && !isPartsOpen && <OnTheWay library={parts} items={doc.items} picked={picked} />}
+        {parts && <PartsSaid library={parts} items={doc.items} picked={picked} />}
         {shownNotice && (
           <div className="message" role={shownNotice.isProblem ? "alert" : "status"}>
             {shownNotice.isProblem ? <FailedIcon /> : <Icon name="check" />}
@@ -318,6 +356,10 @@ export const RobotDesign = memo(function RobotDesign({
           </div>
         )}
       </main>
+      {parts && isPartsOpen && (
+        <PartsLibrary library={parts} why={why} whyOffline={whyOffline} isFull={doc.items.length >= MAX_ITEMS} items={doc.items}
+          picked={picked} onClose={closeParts} />
+      )}
 
       <footer className="bottom">
         {shown?.box && (

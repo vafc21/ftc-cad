@@ -1490,3 +1490,118 @@ p.code-shown { text-align: center; }
   .robot-bar button { min-height: 28px; padding: 3px 10px; }
   .at { gap: 4px; padding: 6px 8px 8px; }
 }
+
+.robot-bar button[aria-expanded="true"]:not([aria-disabled="true"]) { background: var(--control); border-color: var(--accent); }
+/* A part's name is long, with its number: then its size goes below it, in one line. */
+.items .item { flex-wrap: wrap; gap: 0 6px; }
+.items .item .name { max-width: calc(100% - 21px); }
+.items .item .dimensions { white-space: nowrap; }
+
+/* Parts library: in the assistant's place, so the 3D view shows each part as it comes. Only the list scrolls, and
+   what is on its way keeps its own place below it, so no row moves under the pointer. */
+.app:has(> .library) > .assistant { visibility: hidden; }
+.library {
+  grid-area: assistant;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  margin-right: var(--gap);
+  border: 1px solid var(--frame);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.library > * { flex: none; }
+.library .head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 7px 7px var(--pad);
+  border-bottom: 1px solid var(--rule);
+}
+.library h2 { display: flex; align-items: center; gap: 9px; font-size: 14px; letter-spacing: -.015em; }
+.library h2 .icon { color: var(--accent); }
+.library .find { position: relative; display: grid; gap: 8px; padding: 10px var(--pad); border-bottom: 1px solid var(--rule); }
+.library .find .progress { inset: auto 0 -1px; }
+.library .search { position: relative; }
+.library .search .icon { position: absolute; left: 10px; top: calc(50% - 8px); color: var(--quiet); pointer-events: none; }
+.library .search input { padding-left: 33px; }
+.library .found {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+}
+.library .found > :not(.results) { flex: none; margin-inline: var(--pad); }
+.library .found > .quiet { font-size: 12px; }
+.library .found > p:empty { display: contents; }
+.library .found .item-state { padding-left: 20px; }
+.library .get { align-self: start; text-align: left; }
+.library .results {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+  border-top: 1px solid var(--rule);
+}
+.library .results li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 10px;
+  padding: 8px var(--pad);
+  border-bottom: 1px solid var(--rule);
+}
+.library .results li:hover { background: var(--wash); }
+.library .results .name { font-weight: 550; line-height: 1.35; }
+.library .results .add { grid-area: 1 / 2 / 3; gap: 4px; min-height: 28px; padding: 3px 9px; font-size: 12px; }
+.facts-of-part { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; color: var(--quiet); font-size: 12px; }
+.facts-of-part .number { font: 12px/1.4 var(--mono); }
+.facts-of-part .link { font-size: 12px; font-weight: 400; }
+.facts-of-part .has { display: inline-flex; align-items: center; gap: 4px; }
+.library .note { display: flex; align-items: center; gap: 7px; padding: 7px var(--pad); border-top: 1px solid var(--rule); font-size: 12px; }
+
+/* The parts on their way: at the library's foot, or as a message under the 3D view while it is closed. */
+.on-the-way { min-width: 0; font-size: 12px; overflow: auto; }
+.library .on-the-way { max-height: 34%; border-top: 1px solid var(--frame); background: var(--wash); }
+.middle > .on-the-way { flex: none; max-height: 26vh; margin-top: 6px; border: 1px solid var(--frame); border-radius: 9px; background: var(--surface); }
+.on-the-way li, .on-the-way .placed { position: relative; display: grid; gap: 1px; padding: 7px 40px 7px var(--pad); }
+.on-the-way li:not(:has(> .close)) { padding-right: var(--pad); }
+.on-the-way li + li, .on-the-way ul + .placed { border-top: 1px solid var(--rule); }
+.on-the-way .name, .on-the-way .placed strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.on-the-way .placed { grid-template-columns: auto minmax(0, 1fr); gap: 7px; padding-right: var(--pad); }
+.on-the-way .placed p { display: grid; }
+.on-the-way .placed .icon { margin-top: 2px; }
+.on-the-way .state { font-variant-numeric: tabular-nums; }
+/* Under the 3D view there is width: what happens stands beside the name. */
+.middle > .on-the-way li:has(> .state) { grid-template-columns: minmax(0, 1fr) auto; gap: 1px 12px; }
+.on-the-way :is(.patience, .files) { grid-column: 1 / -1; }
+.on-the-way .item-state { padding: 0 0 0 20px; }
+.on-the-way .files { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 5px; }
+.on-the-way .files button { min-height: 28px; padding: 3px 9px; font-size: 12px; text-align: left; }
+.on-the-way .close { position: absolute; top: 4px; right: 6px; width: 28px; min-height: 28px; }
+@media (max-height: 639px) {
+  .library { font-size: 12px; }
+  .library .head { padding-block: 2px; }
+  .library h2 { font-size: 13px; gap: 7px; }
+  .library .find { gap: 5px; padding-block: 6px; }
+  .library .search input { min-height: 28px; }
+  .library .speed { gap: 2px; padding: 2px; }
+  .library .speed label { padding: 1px 0; }
+  .library .found { gap: 4px; padding-top: 5px; }
+  .library .results li { padding-block: 5px; }
+  /* Two lines of a long name; its number is below, and all of it in the tooltip and for screen readers. */
+  .library .results .name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .library .on-the-way { max-height: 26%; }
+  .on-the-way .patience { display: none; }
+  .on-the-way ul + .placed { display: none; } /* until the others are there too */
+  .library .note { padding-block: 4px; }
+  .on-the-way li, .on-the-way .placed { padding-block: 4px; }
+}

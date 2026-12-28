@@ -190,6 +190,18 @@ export class RobotEditor {
     return this.#queue;
   }
 
+  /** Adds an item whose view is made already, as the parts library does (parts.ts), unkept. */
+  addShown(item: RobotItem, view: ItemView): void {
+    this.#viewOf.set(item.id, keyOf(item)); // so that it isn't made again
+    const { doc, views } = this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, item] });
+    this.#set({ doc, views: { ...views, [item.id]: view } });
+  }
+
+  /** Runs work for the engine after everything in line before it, and passes on how it ends. */
+  whenFree<T>(work: () => Promise<T>): Promise<T> {
+    return new Promise((resolve, reject) => void this.#inLine(() => work().then(resolve, reject)));
+  }
+
   /** A place outside the limits, which the server would refuse, is not taken. */
   move(id: string, at: Vec3, turn: Vec3): void {
     if (!isPlace(at, LIMIT_MM) || !isPlace(turn, LIMIT_DEG)) return;
