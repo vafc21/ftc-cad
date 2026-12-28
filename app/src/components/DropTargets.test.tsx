@@ -133,7 +133,7 @@ test("another program's file is told before it is dropped", async () => {
   expect(onAdd).not.toHaveBeenCalled();
 });
 
-test("over an open dialog, a drop does nothing and says so", async () => {
+test("over an open dialog, a drop opens nothing and says so, also once the dialog is closed", async () => {
   await shown();
   const dialog = document.createElement("dialog");
   document.body.append(dialog);
@@ -145,7 +145,7 @@ test("over an open dialog, a drop does nothing and says so", async () => {
     expect(document.querySelector(".drop")!.matches(":popover-open")).toBe(true);
     await drop(["/a/arm.step"]);
     expect(onNew).not.toHaveBeenCalled();
-    expect(onRefused).not.toHaveBeenCalled();
+    expect(onRefused).toHaveBeenCalledExactlyOnceWith("Nothing was opened, because something else was open in front. Drop the file again.");
   } finally {
     dialog.remove();
   }

@@ -18,13 +18,13 @@ def convert(file: str, out_dir: str, stage: Callable[[str], None]) -> dict:
     stage("read")
     source = open_source(file, out_dir)
     if source.kind in MESHES:
-        return _convert_mesh(source, out_dir, stage)
+        return {**_convert_mesh(source, out_dir, stage), "beside": source.beside}
     doc, units, units_from = assembly.read_solids(source.kind, source.path, source.unit)
     stage("save")
     assembly.save_copy(doc, out_dir)  # before any meshing, so the copy has no triangles
     stage("model")
     assembly.write_glb(doc, _model(out_dir))
-    return {"kind": source.kind, "units_from": units_from, "mesh": None, **assembly.report(doc, units)}
+    return {"kind": source.kind, "units_from": units_from, "mesh": None, "beside": source.beside, **assembly.report(doc, units)}
 
 
 def _convert_mesh(source: Source, out_dir: str, stage: Callable[[str], None]) -> dict:
@@ -36,7 +36,9 @@ def _convert_mesh(source: Source, out_dir: str, stage: Callable[[str], None]) ->
     assembly.save_copy(copy, out_dir)
     stage("model")
     assembly.write_glb(meshes.document_of(mesh.parts, out_dir), _model(out_dir))
-    return {"kind": source.kind, **meshes.report(mesh, sum(len(body.solids) for body in bodies or []), left_out)}
+    report = meshes.report(mesh, sum(len(body.solids) for body in bodies or []), left_out)
+    meshes.check_model(_model(out_dir), mesh, report["total_size"])
+    return {"kind": source.kind, **report}
 
 
 def _model(out_dir: str) -> str:

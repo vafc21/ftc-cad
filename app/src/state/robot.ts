@@ -11,7 +11,6 @@ import {
   EMPTY_ROBOT,
   LIMIT_DEG,
   LIMIT_MM,
-  MAX_ITEMS,
   type RobotDoc,
   type RobotItem,
   UNREADABLE,
@@ -19,10 +18,12 @@ import {
   fileItem,
   parseRobot,
   subsystemItem,
+  whyNoRoom,
   writeRobot,
 } from "../lib/robot";
 import type { FileReport, Imported, Stage, Unit } from "../lib/robotFiles";
 import { type Project, type ProjectInfo, ServerError } from "../lib/serverClient";
+import { type LaptopFiles, laptopFilesOf } from "./laptopFiles";
 
 export type ItemView =
   | { step: "getting"; done: number; total: number }
@@ -59,7 +60,6 @@ export interface RobotDeps {
 /** How an import ended. After "failed", the notice says why. */
 export type ImportEnd = "added" | "cancelled" | "failed";
 
-const TOO_MANY = { text: `A robot can have at most ${MAX_ITEMS} items.`, isProblem: true };
 const UNIT_NAMES: Record<Unit, string> = { mm: "millimetres", in: "inches", m: "metres" };
 
 /** What a view shows: the same for two items of one file, or of one subsystem version. */
@@ -69,6 +69,9 @@ const isPlace = (values: Vec3, limit: number) =>
   values.length === 3 && values.every((n) => Number.isFinite(n) && -limit <= n && n <= limit);
 
 const nameWithEnding = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+/** Why nothing else can be added while a file of this name is imported. */
+export const waitFor = (name: string) => `Wait until "${name}" is added.`;
 
 /** Errors of the server's requests are told in its words. */
 const asEngineError = (error: unknown): EngineError =>
@@ -96,6 +99,7 @@ export class RobotEditor {
   #listeners = new Set<() => void>();
   #projectId: string;
   #deps: RobotDeps;
+  #laptop: LaptopFiles;
   /** The work in line; each piece starts when the one before has ended. */
   #queue: Promise<void> = Promise.resolve();
   /** What each item's view is of (`keyOf`), shown or still being made. */
@@ -105,6 +109,7 @@ export class RobotEditor {
   constructor(projectId: string, deps: RobotDeps) {
     this.#projectId = projectId;
     this.#deps = deps;
+    this.#laptop = laptopFilesOf(deps.files);
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -150,14 +155,16 @@ export class RobotEditor {
 
   /**
    * Copies CAD files into this laptop's store, converts them and adds them at the origin, unkept: all of them, or
-   * none if one can't be read. One import at a time: a second one does nothing.
+   * none if one can't be read. One import at a time: a second one is told to wait.
    */
   importFiles(paths: string[]): Promise<ImportEnd> {
-    if (paths.length === 0 || (this.#import && !this.#import.isCancelled)) return Promise.resolve("cancelled");
+    if (paths.length === 0) return Promise.resolve("cancelled");
     const refused = paths.find((path) => whyUnreadable(path) !== null);
     if (refused !== undefined) return this.#refuse(paths, refused, whyUnreadable(refused)!);
-    if (this.#state.doc.items.length + paths.length > MAX_ITEMS) {
-      this.#set({ notice: TOO_MANY });
+    const { importing, doc } = this.#state;
+    const why = importing ? waitFor(importing.name) : whyNoRoom(doc.items, paths.length);
+    if (why !== null) {
+      this.#set({ notice: { text: why, isProblem: true } });
       return Promise.resolve("failed");
     }
     const run: ImportRun = { isCancelled: false, stop: new AbortController() };
@@ -185,13 +192,12 @@ export class RobotEditor {
     const { files } = this.#deps;
     const copied: Imported[] = [];
     let nth = 0;
-    let isAdded = false;
     try {
       // All are copied and looked at before the first one is converted, which can take minutes.
       for (nth = 0; nth < paths.length; nth++) {
         if (run.isCancelled) return "cancelled";
         tell(nth, "copying");
-        copied.push(await files.importRobotFile(paths[nth]));
+        copied.push(await this.#laptop.copy(() => files.importRobotFile(paths[nth])));
       }
       const added: [id: string, report: FileReport][] = [];
       const items: RobotItem[] = [];
@@ -205,11 +211,11 @@ export class RobotEditor {
         added.push([item.id, report]);
       }
       if (run.isCancelled) return "cancelled";
-      if (this.#state.doc.items.length + items.length > MAX_ITEMS) { // parts came from the library meanwhile
-        this.#set({ notice: TOO_MANY });
+      const why = whyNoRoom(this.#state.doc.items, items.length); // parts came from the library meanwhile
+      if (why !== null) {
+        this.#set({ notice: { text: why, isProblem: true } });
         return "failed";
       }
-      isAdded = true;
       this.#set({ notice: noticeOf(added), ...this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, ...items] }) });
       return "added";
     } catch (thrown) {
@@ -217,8 +223,8 @@ export class RobotEditor {
       if (run.isCancelled || error.kind === "cancelled") return "cancelled";
       return this.#refuse(paths, paths[nth], refusalOf(paths[nth], error));
     } finally {
-      // Files that this import brought and that aren't in the robot would only take space.
-      for (const { sha256, wasNew } of isAdded ? [] : copied) if (wasNew) await files.forgetRobotFile(sha256).catch(() => {});
+      // Those that aren't in a robot now would only take space.
+      await Promise.all(copied.map(({ sha256 }) => this.#laptop.letGo(sha256)));
       if (this.#import === run) {
         this.#import = null;
         this.#set({ importing: null });
@@ -235,8 +241,9 @@ export class RobotEditor {
     if (item?.kind !== "file") return;
     this.#set({ notice: null });
     try {
-      const { sha256 } = await this.#deps.files.robotFileInUnits(item.file, unit);
+      const { sha256 } = await this.#laptop.copy(() => this.#deps.files.robotFileInUnits(item.file, unit));
       this.#change(id, (now) => (now.kind === "file" && now.file === item.file ? { ...now, file: sha256 } : now));
+      void this.#laptop.letGo(sha256); // it goes if the item went meanwhile
       const text = unit
         ? `"${item.name}" is read as ${UNIT_NAMES[unit]} now. The app made a new file for that, so every laptop reads it the same way.`
         : `"${item.name}" is read with the units it had at first now.`;
@@ -257,7 +264,9 @@ export class RobotEditor {
 
   /** At the origin, with the project's latest kept version. */
   addSubsystem(project: ProjectInfo): Promise<void> {
-    this.#set(this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, subsystemItem(project)] }));
+    const why = whyNoRoom(this.#state.doc.items);
+    if (why !== null) this.#set({ notice: { text: why, isProblem: true } });
+    else this.#set(this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, subsystemItem(project)] }));
     return this.#queue;
   }
 
@@ -369,6 +378,7 @@ export class RobotEditor {
     const views = Object.fromEntries(Object.entries(this.#state.views).filter(([id]) => ids.has(id)));
     for (const id of [...this.#viewOf.keys()]) if (!ids.has(id)) this.#viewOf.delete(id);
     for (const item of doc.items) {
+      if (item.kind === "file") this.#laptop.list(item.file);
       const key = keyOf(item);
       if (this.#viewOf.get(item.id) === key) continue;
       this.#viewOf.set(item.id, key);
@@ -397,6 +407,7 @@ export class RobotEditor {
     }
     try {
       if (item.kind === "file") {
+        await this.#laptop.settled();
         const state = await files.robotFileState(item.file);
         if (!this.#wants(id, key)) return;
         if (state === "missing") {

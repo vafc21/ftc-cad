@@ -66,6 +66,15 @@ def test_a_zip_with_one_cad_file_beside_others(opened, tmp_path):
     assert os.listdir(tmp_path / "out") == ["unpacked"]  # its own name, not the zip's
 
 
+def test_the_other_files_of_a_zip_are_named(opened, tmp_path):
+    """The app says which of them it knows as CAD files: a robot that lacks a part must not look complete."""
+    data = _zip(tmp_path, [("cad/arm.step", STEP), ("claw.step", b"\xef\xbb\xbf" + STEP), ("a/plate.STL", b"\0" * 85), ("read me.txt", "x"),
+                           ("__MACOSX/._arm.step", b"x"), (".hidden.stl", b"x"), ("folder/", ""), ("bad\nname" + "x" * 99 + ".stl", b"x")])
+    source = opened(data)
+    assert (source.kind, source.beside) == ("step", ["claw.step", "plate.STL", "read me.txt", "bad?name" + "x" * 41 + "…" + "x" * 6 + ".stl"])
+    assert opened(STEP).beside == [] and opened(gzip.compress(STEP)).beside == []
+
+
 def test_a_marked_zip_keeps_the_units(opened, tmp_path):
     source = opened(b"FTCCAD-UNITS in\n" + _zip(tmp_path, [("a.stl", STL)]))
     assert (source.kind, source.unit, _read(source)) == ("stl", "in", STL)

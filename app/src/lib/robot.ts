@@ -34,6 +34,10 @@ export interface RobotDoc {
 export const LIMIT_MM = 10_000,
   LIMIT_DEG = 360,
   MAX_ITEMS = 200;
+/** Why `more` items can't be added to a robot's list, or `null`. The server refuses a longer one. */
+export const whyNoRoom = (items: RobotItem[], more = 1): string | null =>
+  items.length + more > MAX_ITEMS ? `A robot can have at most ${MAX_ITEMS} items.` : null;
+
 /** Characters as Python counts them: code points. */
 const MAX_NAME = 100;
 

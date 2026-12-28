@@ -170,6 +170,9 @@ pub struct FileReport {
     /// Only for a mesh file.
     #[serde(default)]
     pub mesh: Option<MeshReport>,
+    /// The names of the other files in its zip, of which the window names the CAD files.
+    #[serde(default)]
+    pub beside: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -196,6 +199,10 @@ impl FileReport {
         }
         for part in &mut self.parts {
             shorten(&mut part.name, MAX_NAME_CHARS);
+        }
+        self.beside.truncate(MAX_LIST);
+        for name in &mut self.beside {
+            shorten(name, MAX_NAME_CHARS);
         }
     }
 }

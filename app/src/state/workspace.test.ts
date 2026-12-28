@@ -307,6 +307,23 @@ test("if the answer to a new project gets lost, the list shows whether it was ma
   expect(workspace.getState().openId).toBe(CLAW);
 });
 
+test("createRobot tells whether the project may have been made all the same", async () => {
+  await started();
+  const maybe = "The project may have been made, so look at the list before you try again.";
+  for (const [answer, told] of [
+    ["lost", { problem: `The server can't be reached. ${maybe}`, mayBeMade: true }],
+    [json(200, { id: 5 }), { problem: `The server's answer makes no sense to this app. ${maybe}`, mayBeMade: true }],
+    [json(500, {}), { problem: "The server had a problem. Try again.", mayBeMade: true }],
+    [json(403, { error: "Only leads can." }), { problem: "Only leads can." }],
+  ] as const) {
+    server.intercept = (request) => (request === "POST /projects" ? answer : null);
+    expect(await workspace.createRobot("Robot")).toEqual(told);
+  }
+  server.intercept = () => null;
+  server.hasTailscale = false;
+  expect(await workspace.createRobot("Robot")).toEqual({ problem: "Turn on Tailscale to reach the server." }); // nothing was sent
+});
+
 test("createRobot asks for kind robot", async () => {
   await started();
   const made = await workspace.createRobot("Robot 12-20-26");

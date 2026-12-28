@@ -969,10 +969,10 @@ const shownItem = page.getByRole("button", { name: "Robot 12-20-26 · 60 x 40 x 
 const madeRobot = () => server.projects.find(({ name }) => name === "Robot 12-20-26");
 
 /** The file dialog gives the file, and Rust copies it at once and converts it when `converted` says so. */
-function cadFile() {
+function cadFile(sha256 = "ab".repeat(32)) {
   const converted = Promise.withResolvers<unknown>();
   openDialog.mockResolvedValue([ROBOT_PATH]);
-  importRobotFile.mockResolvedValue({ sha256: "ab".repeat(32), name: "Robot 12-20-26", bytes: 1000, wasNew: true });
+  importRobotFile.mockResolvedValue({ sha256, name: "Robot 12-20-26", bytes: 1000, wasNew: true });
   convertRobotFile.mockReturnValue(converted.promise);
   robotFileModel.mockImplementation(async () => answer(JSON.stringify(FILE_REPORT), await plateGlb()));
   return converted;
@@ -1033,7 +1033,7 @@ test("Start from a CAD file does nothing when the dialog is closed without a fil
 });
 
 test("Cancel goes back to the project before, and leaves nothing on the server or on the laptop", async () => {
-  const converted = cadFile();
+  const converted = cadFile("cd".repeat(32)); // one that no robot of the other tests had in its list
   await opened();
   const before = server.projects.length;
   await projectButton.click();
@@ -1045,6 +1045,31 @@ test("Cancel goes back to the project before, and leaves nothing on the server o
   await vi.waitFor(() => expect(forgetRobotFile).toHaveBeenCalledOnce());
   expect(server.projects).toHaveLength(before);
   expect(page.getByRole("alert").query()).toBeNull();
+});
+
+test("a file dropped on a robot that is importing is told to wait, and one dropped after that is taken", async () => {
+  const converted = cadFile();
+  await robotOpened();
+  await vi.waitFor(() => expect(Object.keys(dragListeners)).toHaveLength(4));
+  const drops = document.getElementsByClassName("drop");
+  const next = "C:\\robots\\claw arm.step";
+  dragged("drop");
+  await expect.element(page.getByText(/^(Copying|Reading) the file/)).toBeVisible();
+  dragged("enter", [next]);
+  await vi.waitFor(() => expect(drops[0]).toHaveTextContent('Add to RobotWait until "Robot 12-20-26" is added.'));
+  dragged("drop", [next]);
+  await expect.element(page.getByRole("alert")).toHaveTextContent('Wait until "Robot 12-20-26" is added.');
+  expect(importRobotFile).toHaveBeenCalledOnce();
+
+  // The whole window is drawn again while it goes on, and not when it ends.
+  await page.getByRole("button", { name: "Settings" }).click();
+  await userEvent.keyboard("{Escape}");
+  converted.resolve(FILE_REPORT);
+  await expect.element(shownItem).toBeVisible();
+  dragged("enter", [next]);
+  await vi.waitFor(() => expect(drops[0]).toHaveTextContent("Add to Robotclaw arm"));
+  dragged("drop", [next]);
+  await vi.waitFor(() => expect(importRobotFile).toHaveBeenLastCalledWith({ path: next }));
 });
 
 test("a file that can't be read leaves no project and says why where the user was", async () => {

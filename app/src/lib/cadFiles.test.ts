@@ -125,6 +125,26 @@ test("the notice after several files has one sentence for each thing to know", (
   expect(noticeOf([["a", report({})], ["b", report({})]])).toBeNull();
 });
 
+test("CAD files in a zip that were left out are named first, and other files are not", () => {
+  const zip = (...beside: string[]) => report({ beside });
+  const said = (...beside: string[]) => noticeOf([["a", zip(...beside)]])?.text;
+  expect(noticeOf([["a", zip("claw.step", "read me.txt", "photo.png")]])).toEqual({
+    text: 'The app can\'t read "claw.step" in the zip, so it was left out.', isProblem: false,
+  });
+  expect(said("claw.STL", "arm.sldprt")).toBe("The app can't read 2 files in the zip, so they were left out: claw.STL and arm.sldprt.");
+  expect(said("a.step", "b.x_t", "c.zip", "d.3mf", "e.stl")).toBe(
+    "The app can't read 5 files in the zip, so they were left out: a.step, b.x_t, c.zip and 2 more.",
+  );
+  // No part is in a drawing or a link, and vendors put them beside the part.
+  expect(said("read me.txt", "drawing.pdf", "plate.dwg", "plate.dxf", "Shop.url", "noending")).toBeUndefined();
+  const stl = report({ kind: "stl", units_from: "assumed", mesh, beside: ["claw.stl"] });
+  expect(noticeOf([["a", stl]])?.text).toMatch(/^The app can't read "claw.stl" in the zip, so it was left out. An STL file says no units/);
+  expect(noticeOf([["a", stl], ["b", zip("d.step")], ["c", report({})]])?.text).toMatch(
+    /^The app can't read 2 files in the zips, so they were left out: claw.stl and d.step. 1 file says no units/,
+  );
+  expect(noticeOf([["a", zip("d.step")], ["b", report({})]])?.text).toBe('The app can\'t read "d.step" in the zip, so it was left out.');
+});
+
 test("why a mesh stays out of a STEP file", () => {
   expect(leftOutWhy(report({ kind: "stl", mesh: { triangles: 12, left_out: "open" } }))).toBe("the mesh has gaps, so it isn't a solid part");
   expect(leftOutWhy(report({ kind: "stl", mesh: { triangles: 20_000, left_out: "big" } }))).toBe(

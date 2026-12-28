@@ -167,18 +167,38 @@ export interface ImportNotice {
   readIn?: { id: string; unit: Unit | null; label: string };
 }
 
+/** Vendors put these beside the part: there is no part in them that could be missing. */
+const NO_PART = /\.(dwg|dxf|url|webloc|desktop)$/i;
+const NAMES_SHOWN = 3;
+
+/** The CAD files that stayed in a zip because the app can't read them. `null`: there are none. */
+function leftInZip(reports: FileReport[]): string | null {
+  const names = reports.map(({ beside = [] }) =>
+    beside.filter((name) => (KNOWN.test(name) || whyUnreadable(name) !== null) && !NO_PART.test(name)),
+  );
+  const all = names.flat();
+  if (all.length === 0) return null;
+  const where = names.filter(({ length }) => length > 0).length === 1 ? "in the zip" : "in the zips";
+  if (all.length === 1) return `The app can't read "${all[0]}" ${where}, so it was left out.`;
+  const more = all.length > NAMES_SHOWN ? `${all.length - NAMES_SHOWN} more` : all[all.length - 1];
+  const first = all.slice(0, Math.min(NAMES_SHOWN, all.length - 1)).join(", ");
+  return `The app can't read ${all.length} files ${where}, so they were left out: ${first} and ${more}.`;
+}
+
 /** What to know about the files that were just added, by the ids of their items. `null`: nothing. */
 export function noticeOf(added: [id: string, report: FileReport][]): ImportNotice | null {
   const meshes = added.filter(([, report]) => isMesh(report)).length;
+  const left = leftInZip(added.map(([, report]) => report));
   if (added.length === 1) {
     const [id, report] = added[0];
     const units = unitsOf(report);
-    const text = [units?.said, meshes && "It is a mesh, so it is for looking at, measuring and placing."].filter(Boolean).join(" ");
+    const text = [left, units?.said, meshes && "It is a mesh, so it is for looking at, measuring and placing."].filter(Boolean).join(" ");
     if (!text) return null;
     return { text, isProblem: false, ...(units?.other && { readIn: { id, ...units.other } }) };
   }
   const assumed = added.filter(([, { units_from }]) => units_from === "assumed").length;
   const text = [
+    left,
     assumed &&
       `${count(assumed, "file")} ${assumed === 1 ? "says" : "say"} no units, so the app read ${assumed === 1 ? "it" : "them"} as millimetres. ` +
         "Pick one in the list to read it as inches.",

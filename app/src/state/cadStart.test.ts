@@ -76,6 +76,17 @@ test("Cancel leaves no project and no file", async () => {
   expect(files.forgetRobotFile).toHaveBeenCalledExactlyOnceWith(SHA);
 });
 
+test("the engine knows all starts by one id, so that they leave one job folder and one lock-down profile", async () => {
+  for (const path of ["/robots/arm.step", "/robots/claw.step"]) {
+    const starting = start.from([path]);
+    await settle();
+    state().draft!.editor.cancelImport();
+    await starting;
+    converted = Promise.withResolvers();
+  }
+  expect(files.convertRobotFile.mock.calls.map(([projectId]) => projectId)).toEqual(["start", "start"]);
+});
+
 test("a file that can't be read leaves no project and says why", async () => {
   const starting = start.from(["/robots/arm.step"]);
   await settle();
@@ -115,6 +126,15 @@ test("a server that can't make the project says so, and the opened file is kept 
     said: { text: "The server can't be reached. No project was made. The file opens fast when you try again.", isProblem: true },
   });
   expect(files.forgetRobotFile).not.toHaveBeenCalled();
+});
+
+test("when nobody knows whether the project was made, that is all that is said", async () => {
+  const problem = "The server can't be reached. The project may have been made, so look at the list before you try again.";
+  createRobot.mockResolvedValue({ problem, mayBeMade: true });
+  const starting = start.from(["/robots/arm.step"]);
+  converted.resolve(REPORT);
+  await starting;
+  expect(state()).toEqual({ draft: null, said: { text: problem, isProblem: true } });
 });
 
 test("while another project is on screen the file goes on opening, and it is told when it is ready", async () => {

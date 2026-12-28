@@ -371,7 +371,7 @@ test("a part without a file, and a full robot, are told", async () => {
   library.add(fetched(CHANNEL));
   await settle();
   expect(items()).toHaveLength(MAX_ITEMS);
-  expect(state().jobs[0].step).toEqual({ at: "failed", message: "This robot has 200 items, the most it can have. Remove one first." });
+  expect(state().jobs[0].step).toEqual({ at: "failed", message: "A robot can have at most 200 items." });
 });
 
 test("a part that arrives while a place is typed is not picked over it", async () => {

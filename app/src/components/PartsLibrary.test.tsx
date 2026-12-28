@@ -413,7 +413,7 @@ test("a full robot greys Add with the reason", async () => {
   const many = Array.from({ length: MAX_ITEMS }, () => ({ ...robot, id: crypto.randomUUID(), file: "ee".repeat(32) }));
   editor.open({ n: 2, source: writeRobot({ robot: 1, items: many }) });
   await opened();
-  const full = "This robot has 200 items, the most it can have. Remove one first.";
+  const full = "A robot can have at most 200 items.";
   await expect.element(parts.getByText(full)).toBeVisible();
   await expect.element(button("Add Smart Robot Servo")).toHaveAccessibleDescription(full);
 });

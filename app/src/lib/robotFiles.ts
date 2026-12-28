@@ -37,6 +37,8 @@ export interface FileReport {
   parts_cut: number;
   /** Only for a file of triangles. `left_out`: why it can't go into an exported STEP file, "open" or "big". */
   mesh: { triangles: number; left_out: string | null } | null;
+  /** The names of the other files in its zip. */
+  beside?: string[];
 }
 
 /** A file copied into this laptop's store. `wasNew`: it was not there before this import. */

@@ -1,14 +1,13 @@
 import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { openPartPage } from "../lib/partPage";
 import { type Asked, type Part, VENDORS, VENDOR_LABELS, asked, countLine, fileSize, isAsked, pageOf } from "../lib/parts";
-import type { RobotItem } from "../lib/robot";
+import { type RobotItem, whyNoRoom } from "../lib/robot";
 import { count } from "../lib/format";
 import {
   type PartJob,
   type PartsLibrary as Library,
   type PartsState,
   type PlacedPart,
-  ROBOT_FULL,
   partWords,
 } from "../state/parts";
 import { Icon } from "./Icons";
@@ -36,8 +35,6 @@ interface Props {
   why: string | null;
   /** Why the server can't be reached, or `null`. */
   whyOffline: string | null;
-  /** The robot takes no more items. */
-  isFull: boolean;
   items: RobotItem[];
   picked: string | null;
   onClose: () => void;
@@ -48,7 +45,7 @@ interface Props {
  * open for the next one. The list is one stop for Tab: the arrow keys go through it, and up from its first part
  * is the search. Escape closes it, which stops no part.
  */
-export function PartsLibrary({ library, why, whyOffline, isFull, items, picked, onClose }: Props) {
+export function PartsLibrary({ library, why, whyOffline, items, picked, onClose }: Props) {
   const state = useParts(library)!;
   const { text, vendor, list, isAsking } = state;
   const id = useId();
@@ -60,7 +57,8 @@ export function PartsLibrary({ library, why, whyOffline, isFull, items, picked, 
   const by = asked(text);
   const isAnswered = !isAsking && list.step === "found" && list.text === text.trim();
   const isOffered = isAnswered && "is" in by && !parts.some((part) => isAsked(part, by));
-  const cannotAdd = why !== null ? WHY_ID : isFull ? FULL_ID : null;
+  const full = whyNoRoom(items);
+  const cannotAdd = why !== null ? WHY_ID : full !== null ? FULL_ID : null;
 
   useEffect(() => library.open(whyOffline), [library, whyOffline]);
   useEffect(() => {
@@ -164,9 +162,9 @@ export function PartsLibrary({ library, why, whyOffline, isFull, items, picked, 
         <p className="quiet" role="status">
           {statusWords(state, by, isOffered)}
         </p>
-        {isFull && why === null && (
+        {full !== null && why === null && (
           <p className="quiet" id={FULL_ID}>
-            {ROBOT_FULL}
+            {full}
           </p>
         )}
         {list.step === "failed" && (
