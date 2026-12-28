@@ -19,6 +19,7 @@ import {
   isPart,
   matchesWords,
   partItemName,
+  searchText,
 } from "../lib/parts";
 import { MAX_ITEMS, type Vec3, fileItem } from "../lib/robot";
 import { STAGE_WORDS, type Stage } from "../lib/robotFiles";
@@ -188,7 +189,7 @@ export class PartsLibrary {
     // The server fetches from two shops only; the screen says so.
     if (asked(text).kind === "other_link") return this.#set({ isAsking: false, list: { step: "found", text, vendor, parts: [], total: 0 } });
     this.#set({ isAsking: true });
-    this.#deps.searchParts(text, vendor).then(
+    this.#deps.searchParts(searchText(text), vendor).then(
       ({ results, total, catalogue }) => {
         if (search === this.#searches) this.#set({ isAsking: false, list: { step: "found", text, vendor, parts: results, total }, catalogue });
       },

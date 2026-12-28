@@ -11,6 +11,7 @@ import { type PartsLibrary, partsOf } from "../state/parts";
 import { RobotEditor } from "../state/robot";
 import { answer, inWideFont, plateGlb } from "../testing";
 import { CHANNEL, CORE_HEX, type FakePart, FakeServer, json } from "../testingServer";
+import { Viewer } from "../view/Viewer";
 import { RobotDesign } from "./RobotDesign";
 
 const WHY = "Mechanical leads and mentors can change the robot. Your position: Builder.";
@@ -197,6 +198,16 @@ test("one press brings a new part into the robot, picked, and the library stays 
   await expect.element(atX).toHaveFocus();
   await userEvent.keyboard("7{Enter}");
   expect(items()[2].at[0]).toBe(7);
+});
+
+test("the 3D view makes sure that a new part is seen, once", async () => {
+  const reveal = vi.spyOn(Viewer.prototype, "reveal");
+  await opened();
+  await button("Add Smart Robot Servo").click();
+  await vi.waitFor(() => expect(reveal).toHaveBeenCalledExactlyOnceWith(items()[1].id));
+  editor.move(items()[1].id, [500, 0, 0], [0, 0, 0]); // the user's own move leaves the view alone
+  await later();
+  expect(reveal).toHaveBeenCalledTimes(1);
 });
 
 test("the words about where it stands go once it is moved", async () => {
@@ -398,7 +409,8 @@ test("who may not change the robot sees why, before and after the library opened
 });
 
 test("a full robot greys Add with the reason", async () => {
-  const many = Array.from({ length: MAX_ITEMS }, (_, i) => ({ ...robot, id: crypto.randomUUID(), at: [i, 0, 0] as FileItem["at"] }));
+  converting = new Promise(() => {}); // nothing is drawn: 200 models take the test browser many seconds
+  const many = Array.from({ length: MAX_ITEMS }, () => ({ ...robot, id: crypto.randomUUID(), file: "ee".repeat(32) }));
   editor.open({ n: 2, source: writeRobot({ robot: 1, items: many }) });
   await opened();
   const full = "This robot has 200 items, the most it can have. Remove one first.";

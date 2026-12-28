@@ -169,6 +169,15 @@ test("an older server is told apart from a problem", async () => {
   expect(state().list).toMatchObject({ step: "found" });
 });
 
+test("a pasted link finds its part in the list, as the server knows it by its words", async () => {
+  library.open(null);
+  await settle();
+  library.type(channel.url);
+  await vi.advanceTimersByTimeAsync(SEARCH_WAIT_MS);
+  expect(searchParts).toHaveBeenLastCalledWith("1120 series u channel 11 hole 288mm length", null);
+  expect(state().list).toMatchObject({ text: channel.url, parts: [channel, hex] });
+});
+
 test("another shop's link is not sent to the server", async () => {
   library.open(null);
   await settle();

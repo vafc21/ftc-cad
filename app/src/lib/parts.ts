@@ -103,6 +103,16 @@ export function asked(typed: string): Asked {
   return of ? { kind: "link", vendor: of, text: trimmed, is: plainPage(page!) } : { kind: "other_link" };
 }
 
+/** As many characters as the server searches for. */
+const MAX_SEARCH = 200;
+
+/** What the server searches for. Its search knows words, so a link is searched by the name in its address. */
+export function searchText(typed: string): string {
+  const by = asked(typed);
+  const words = by.kind === "link" ? (by.is.split("/").slice(1).pop() ?? "").replace(/-/g, " ") : typed;
+  return words.slice(0, MAX_SEARCH).trim();
+}
+
 /** Whether this is the one part that was asked for by number or link. */
 export function isAsked(part: Part, by: Asked): boolean {
   if (by.kind === "number") return part.vendor === by.vendor && part.sku !== null && plainNumber(part.vendor, part.sku) === by.is;

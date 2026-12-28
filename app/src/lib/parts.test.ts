@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { type Box, type Part, asked, beside, countLine, fileSize, isAsked, matchesWords, pageOf, partItemName } from "./parts";
+import { type Box, type Part, asked, beside, countLine, fileSize, isAsked, matchesWords, pageOf, partItemName, searchText } from "./parts";
 import { LIMIT_MM } from "./robot";
 
 const SHA = "a".repeat(64);
@@ -65,6 +65,14 @@ test("a part is found again by its number, however it is written, and by its lin
   }
   expect(isAsked(motor, asked("41-1301"))).toBe(false);
   expect(isAsked(channel, asked("u channel"))).toBe(false);
+});
+
+test("a link is searched by the words of its page, and no text is longer than the server takes", () => {
+  expect(searchText("https://www.gobilda.com/1120-series-u-channel-11-hole-288mm-length/?x=1")).toBe("1120 series u channel 11 hole 288mm length");
+  expect(searchText("www.revrobotics.com/rev-41-1300")).toBe("rev 41 1300");
+  expect(searchText("https://www.gobilda.com/")).toBe("");
+  expect(searchText("  u-channel 288 ")).toBe("u-channel 288");
+  expect(searchText("motor ".repeat(80)).length).toBeLessThanOrEqual(200);
 });
 
 test("every word has to be in the name, the number or the vendor", () => {
