@@ -144,12 +144,13 @@ async def job_of(app):
 
 
 @contextlib.asynccontextmanager
-async def serving(tmp_path, host="127.0.0.1", before=None, share: int | None = 100):
+async def serving(tmp_path, host="127.0.0.1", before=None, share: int | None = 100, vendors=None):
     """A server; with `before` it is that one, started again on the same data. `share`: of both plans, 100 (no
-    share of its own, as before shares; the tests that need one set it), or None for the default, DEFAULT_SHARE."""
+    share of its own, as before shares; the tests that need one set it), or None for the default, DEFAULT_SHARE.
+    `vendors`: a stand-in for goBILDA's and REV's websites; without one the part library asks nobody."""
     settings = Settings(tmp_path / "data", host, free_port(host), free_port())
     adapters, launches = fake_adapters("plate", settings.mcp_port), Launches()
-    app = create_app(settings, adapters, launches)
+    app = create_app(settings, adapters, launches, vendors)
     if before is None and share is not None:
         for cli in ("claude", "codex"):
             app.state.store.set_share(cli, share)
@@ -185,6 +186,7 @@ ROUTES = {
     ("POST", "/team/laptops/{laptop_id}/remove"),
     # test_files.py
     ("PUT", "/files/{sha256}"), ("GET", "/files/{sha256}"), ("HEAD", "/files/{sha256}"),
+    ("GET", "/parts/search"), ("POST", "/parts/fetch"),   # test_parts_api.py
 }
 NOT_VALID_KEY = {"error": "This laptop's key is not valid."}
 

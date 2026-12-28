@@ -111,7 +111,7 @@ def interface(s):      # mm. Origin: middle of the mounting face. +X front, +Y l
 - "Overlap in every pose" becomes "through the whole motion": 30 sampled angles missed a rod; the sweep found it in 0.24 s.
 - "Attached" means a named connection plus its proof (bolt proof for bolts); touching alone passes a loose block or an unscrewed motor.
 - A version also stores the agreed list; the robot list stores joined mounts.
-- goBILDA doesn't "block automated search": robots.txt bars site search only and allows product pages and STEP files, 10 s apart. Paste-a-number stays; a full index (2,422 pages, about 7 hours) stays out. AndyMark: import by hand, as now; it bars AI crawlers and allows only personal non-commercial downloads.
+- goBILDA doesn't "block automated search": robots.txt bars site search only and allows product pages and STEP files, 10 s apart. Paste-a-number stays; a full index (2,422 pages, about 7 hours) stays out. (Changed 2026-12-27: search covers both catalogues, from the sitemaps and without reading goBILDA's pages; see the [part library design](2026-12-27-parts-library-design.md).) AndyMark: import by hand, as now; it bars AI crawlers and allows only personal non-commercial downloads.
 - **Vendor files and other people:** any paired laptop now gets every project, part file and combined STEP, but our design says "own use, never republish". REV allows non-commercial use (CC BY-NC-SA); AndyMark forbids passing files on; goBILDA has no terms. Decision 3.
 - python-fcl (BSD) and manifold3d (Apache-2.0) have Windows wheels; pin numpy.
 
