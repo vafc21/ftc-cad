@@ -35,6 +35,7 @@ log = logging.getLogger(__name__)
 
 WAIT_S = 85                             # how long a laptop waits for a part; the download goes on after that
 MAX_FILES = 6                           # of one page at once: 10 s apart, they fit in that time
+MAX_IN_LINE = 10                        # parts being brought in or waiting for it, of all laptops
 NO_STEP_FOR = timedelta(days=1)         # a part without a STEP file is not asked for again
 LIST_EVERY = timedelta(days=7)
 LIST_RETRY = timedelta(hours=1)         # after a failed list; twice as long each time, up to a day
@@ -107,6 +108,8 @@ class PartLibrary:
             raise _silent(vendor)
         name = part.key.casefold() if part else f"{vendor.id} {sku or slug}".casefold()
         task = self._bringing.get(name)
+        if task is None and len(self._bringing) >= MAX_IN_LINE:
+            raise PartRefused(503, "The server is bringing in other parts. Try again in a minute.")
         if task is None:   # its own task: it goes on if this laptop leaves, and the next one to ask joins it
             task = self._bringing[name] = asyncio.create_task(self._bring(vendor, part, sku, slug))
             task.add_done_callback(lambda done: self._brought(name, done))
@@ -152,7 +155,10 @@ class PartLibrary:
         async with self._one_at_a_time[vendor.id]:
             try:
                 # Looked up again: the one before in line may have brought it.
-                part = self.db.part(part.key) if part else self.db.with_number(vendor.id, sku) if sku else None
+                known = part is not None
+                part = self.db.part(part.key) if known else self.db.with_number(vendor.id, sku) if sku else None
+                if known and part is None:   # a new list came meanwhile
+                    raise NotThere
                 if part is None or not part.files:
                     part = await self._bring_files(vendor, part, sku, slug)
                 await self._reload()

@@ -226,6 +226,25 @@ async def test_one_laptop_leaving_does_not_stop_the_download_for_the_other(libra
     assert await staying == CHANNEL_PART
 
 
+async def test_only_so_many_parts_wait_in_line(library, site, monkeypatch):
+    """Downloads go on when the laptop leaves, so without a limit a script could have the whole catalogue brought in."""
+    monkeypatch.setattr(parts_module, "MAX_IN_LINE", 2)
+    first = [asyncio.create_task(library.fetch(text=text)) for text in (KEY.replace("gobilda:", G + "/"), "REV-31-1595")]
+    await asyncio.sleep(0)
+    assert await refusal(library.fetch(text="REV-41-1717")) == (
+        503, "The server is bringing in other parts. Try again in a minute.")
+    assert (await library.fetch(text="REV-31-1595"))["name"] == "Control Hub"   # one of those in line: no new one
+    await asyncio.gather(*first)
+    assert (await library.fetch(text="REV-41-1717"))["sku"] == "REV-41-1717"
+
+
+async def test_a_part_that_goes_from_the_list_while_it_waits_is_no_such_part(library, site):
+    asking = asyncio.create_task(library.fetch(key="rev:rev-21-2807"))
+    await asyncio.sleep(0)
+    library.db.drop("rev:rev-21-2807")
+    assert await refusal(asking) == (404, "REV has no such part.")
+
+
 async def test_an_unknown_number_goes_straight_to_the_file(library, site):
     by_number = await library.fetch(text="1120-0011-0288")
     assert urls(site) == [ZIP]

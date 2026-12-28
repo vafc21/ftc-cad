@@ -77,7 +77,8 @@ number, then numbers as typed (3 holes before 33), then parts that are here, the
 
 `POST /parts/fetch` with exactly one of `{"key": ...}` and `{"text": ...}` answers with that part and its files. It
 needs the right to keep a version (`keep`: Builders and up). It usually takes 10 to 25 s; a laptop waits at most 85 s,
-and the download goes on after that. Laptops that ask for the same part share one download.
+and the download goes on after that. Laptops that ask for the same part share one download. At most 10 parts are in
+line at once, so that nobody can have the whole catalogue downloaded.
 
 | Status | Sentence |
 |---|---|
@@ -88,7 +89,7 @@ and the download goes on after that. Laptops that ask for the same part share on
 | 404 | goBILDA has no STEP file for this part. (remembered for a day) / REV has no STEP file for a part REV-99-9999. |
 | 413 | goBILDA's file for this part is over 500 MB, the largest the server takes. |
 | 502 | goBILDA did not answer. Try again in a few minutes. / What goBILDA sent for this part is not a STEP file. |
-| 503 | goBILDA asked the server to wait. Try again in 10 minutes. / The server is restarting. Try again in a minute. |
+| 503 | goBILDA asked the server to wait. Try again in 10 minutes. / The server is bringing in other parts. Try again in a minute. / The server is restarting. Try again in a minute. |
 | 504 | goBILDA is slow right now. The server goes on with this part: try again in a minute. |
 | 507 | The server is almost full, so it can't take new files. Ask Vlad to make room. |
 

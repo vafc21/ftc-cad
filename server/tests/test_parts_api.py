@@ -22,6 +22,7 @@ KEYS = {"key", "vendor", "name", "sku", "url", "files"}
 async def api(tmp_path, site, monkeypatch):   # noqa: F811
     """The server with a builder's laptop and one of someone without a position. The vendors are the stand-in."""
     monkeypatch.setattr(vendor_web, "SPACING_S", 0)
+    monkeypatch.setattr(parts_module, "NIGHT", (0, 0))   # this server has the real clock, and tests run at night too
     async with serving(tmp_path, vendors=httpx2.MockTransport(site.answer)) as server:
         person(server, "Ben", "builder", laptop="builder")
         person(server, "Noa", "none", laptop="none")
