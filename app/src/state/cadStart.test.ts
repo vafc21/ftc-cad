@@ -76,6 +76,17 @@ test("Cancel leaves no project and no file", async () => {
   expect(files.forgetRobotFile).toHaveBeenCalledExactlyOnceWith(SHA);
 });
 
+test("the engine knows all starts by one id, so that they leave one job folder and one lock-down profile", async () => {
+  for (const path of ["/robots/arm.step", "/robots/claw.step"]) {
+    const starting = start.from([path]);
+    await settle();
+    state().draft!.editor.cancelImport();
+    await starting;
+    converted = Promise.withResolvers();
+  }
+  expect(files.convertRobotFile.mock.calls.map(([projectId]) => projectId)).toEqual(["start", "start"]);
+});
+
 test("a file that can't be read leaves no project and says why", async () => {
   const starting = start.from(["/robots/arm.step"]);
   await settle();

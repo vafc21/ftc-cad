@@ -8,6 +8,13 @@ import { EMPTY_ROBOT, writeRobot } from "../lib/robot";
 import type { RobotEditor } from "./robot";
 import type { NotMade } from "./workspace";
 
+/**
+ * The id of every robot until its project is made. Only this laptop's engine sees it, which keeps a job folder, and on
+ * Windows a lock-down profile, for each id it ever saw. Starts can share one: there is one at a time, and the engine
+ * empties the folder between requests.
+ */
+const STARTING = "start";
+
 /** Why nothing can be changed in a project that isn't made yet. */
 export const OPENING = "You can change and export the robot once its file is open.";
 
@@ -61,13 +68,12 @@ export class CadStart {
       : (this.#deps.whyNot() ?? (refused === undefined ? null : named(paths, refused, whyUnreadable(refused)!)));
     if (why !== null) return this.tell(why);
 
-    const id = crypto.randomUUID(); // only this laptop's engine sees it
-    const editor = this.#deps.editor(id);
+    const editor = this.#deps.editor(STARTING);
     // A new robot's version 1 is the empty list. Opened here, not when the project is on screen: another project
     // opened meanwhile would leave the editor without a kept version, and Keep would do nothing.
     editor.open({ n: 1, source: writeRobot(EMPTY_ROBOT) });
     const name = projectNameOf(paths[0]);
-    this.#set({ draft: { id, name, editor, isShown: true }, said: null });
+    this.#set({ draft: { id: STARTING, name, editor, isShown: true }, said: null });
     const end = await editor.importFiles(paths);
     if (end !== "added") {
       const why = editor.getState().notice?.text;
