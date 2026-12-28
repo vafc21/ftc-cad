@@ -213,12 +213,18 @@ check_sha256() { # FILE PUBLISHED PINNED: both must be the file's SHA-256
     say "          SHA-256 checked: $got"
 }
 
+# URL FILE [MB]: every download of this script. It ends at the limit (20 MB if none is given) while the data comes:
+# before 8.4.0 curl keeps none of its own if the size is not told first, and Ubuntu 22.04 has 7.81.
+download() {
+    curl -fsSL "$1" | head -c "$((${3:-20} * 1000000))" >"$2"
+}
+
 uv_ok() { [ -x "$UV" ] && [[ "$("$UV" --version 2>/dev/null)" == "uv $UV_VERSION "* ]]; }
 get_uv() {
     local tmp=$WORK/uv
     mkdir "$tmp"
-    curl -fsSL -o "$tmp/uv.tar.gz" "$UV_URL"
-    curl -fsSL -o "$tmp/uv.sha256" "$UV_URL.sha256"
+    download "$UV_URL" "$tmp/uv.tar.gz" 200
+    download "$UV_URL.sha256" "$tmp/uv.sha256"
     check_sha256 "$tmp/uv.tar.gz" "$(cut -d' ' -f1 "$tmp/uv.sha256")" "$UV_SHA256"
     tar -xzf "$tmp/uv.tar.gz" -C "$tmp"
     install -D -m 0755 -o root -g root "$tmp/$UV_ASSET/uv" "$UV"
@@ -263,7 +269,7 @@ codex_ok() { [ -x "$CODEX_DIR/codex" ] && [ -x "$CODEX_DIR/codex-code-mode-host"
 # unpacked in $WORK/codex; the program in it must be a plain file of the asset's name.
 get_codex_file() {
     local tmp=$WORK/codex want
-    curl -fsSL -o "$tmp/$1.tar.gz" "$2"
+    download "$2" "$tmp/$1.tar.gz" 1000
     want=$("$VENV/bin/python" -c '
 import json, sys
 name = sys.argv[1]
@@ -280,7 +286,7 @@ for asset in json.load(open(sys.argv[2])).get("assets", []):
 get_codex() {
     mkdir "$WORK/codex"
     # GitHub keeps a digest for each file of a release.
-    curl -fsSL -o "$WORK/codex/release.json" "$CODEX_RELEASE" || die "GitHub did not say what Codex $CODEX_VERSION's files are: not installed."
+    download "$CODEX_RELEASE" "$WORK/codex/release.json" || die "GitHub did not say what Codex $CODEX_VERSION's files are: not installed."
     # Both files are checked before either is installed.
     get_codex_file "$CODEX_ASSET" "$CODEX_URL" "$CODEX_SHA256"
     get_codex_file "$CODEX_HOST_ASSET" "$CODEX_HOST_URL" "$CODEX_HOST_SHA256"
@@ -318,12 +324,12 @@ claude_ok() { [ -x "$CLAUDE_DIR/claude" ] && links_to "$CLAUDE_CURRENT" "$CLAUDE
 get_claude() {
     local tmp=$WORK/claude want
     mkdir "$tmp"
-    curl -fsSL -o "$tmp/manifest.json" "$CLAUDE_BASE/manifest.json"
+    download "$CLAUDE_BASE/manifest.json" "$tmp/manifest.json"
     want=$("$VENV/bin/python" -c '
 import json, sys
 print(json.load(open(sys.argv[1]))["platforms"]["linux-arm64"]["checksum"])' "$tmp/manifest.json") ||
         die "the manifest of Claude Code $CLAUDE_VERSION has no SHA-256 for linux-arm64: not installed."
-    curl -fsSL -o "$tmp/claude" "$CLAUDE_URL"
+    download "$CLAUDE_URL" "$tmp/claude" 2000
     check_sha256 "$tmp/claude" "$want" "$CLAUDE_SHA256"
     install -D -m 0755 -o root -g root "$tmp/claude" "$CLAUDE_DIR/claude"
     ln -sfn "$CLAUDE_VERSION" "$CLAUDE_CURRENT"

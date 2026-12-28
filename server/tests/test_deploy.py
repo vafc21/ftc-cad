@@ -659,6 +659,17 @@ if codex_ok; then echo "ok after"; fi
     return result, calls
 
 
+def test_every_download_of_install_sh_stops_at_its_limit(release, jetson):
+    script = text("install.sh")
+    assert re.findall(r"(?m)^(?!#).*\bcurl -.*$", script) == [re.search(r"(?m)^ +curl -fsSL .*$", script).group()]
+    (jetson["stubs"] / "curl").write_text("#!/bin/bash\nhead -c 9000000 /dev/zero\n")
+    file = release["tmp"] / "file"
+    harness = f"set -euo pipefail\n{install_functions()}\ndownload https://example.com/x '{file}' "
+    for limit, code in ((2, 23), (9, 0), ("", 0)):
+        result = subprocess.run(["bash", "-c", harness + str(limit)], env={"PATH": jetson["path"], "LANG": "C"})
+        assert (result.returncode == 0) is (code == 0) and file.stat().st_size == (2_000_000 if code else 9_000_000)
+
+
 def test_codex_and_its_tool_host_come_from_the_release_checked_and_owned_by_root(release, jetson):
     result, calls = get_codex(release, jetson)
     assert result.returncode == 0, result.stdout + result.stderr

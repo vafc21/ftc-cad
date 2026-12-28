@@ -4,10 +4,11 @@ import json
 import shutil
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from ftccad_server import claude_release
+from ftccad_server import claude_release, files
 from ftccad_server.claude_release import NotGenuine, fetch, latest, remove, signed_by_anthropic
 from ftccad_server.download import NotDownloaded
 
@@ -97,6 +98,8 @@ def test_a_genuine_release_is_put_in_a_folder_of_its_own(releases):
     ({"signature": "signed by someone else"}, "The manifest of Claude Code 2.1.360 is not signed with Anthropic's key"),
     ({"sent": b"#!/bin/sh\nevil\n"}, "Claude Code 2.1.360 is not the file that its manifest names (SHA-256)"),
     ({"size": 7}, "Claude Code 2.1.360 is not the file that its manifest names (SHA-256)"),
+    ({"size": 700}, "Claude Code 2.1.360 is not the file that its manifest names (SHA-256)"),
+    ({"size": "large"}, "The manifest of Claude Code 2.1.360 names no file for this computer"),
     ({"named": "2.1.300"}, "The manifest of Claude Code 2.1.360 is that of another version"),
     ({"platform": "win32-x64"}, "The manifest of Claude Code 2.1.360 names no file for this computer"),
 ])
@@ -116,6 +119,21 @@ def test_a_program_that_waits_already_is_not_downloaded_again(releases):
     program.write_bytes(b"half of it")   # not the manifest's file any more: it is fetched again
     with pytest.raises(NotDownloaded, match="^Claude Code 2.1.360 could not be downloaded"):
         releases.fetch("2.1.360")
+
+
+def test_a_program_keeps_as_much_room_free_as_the_file_store(releases, monkeypatch):
+    releases("2.1.360", b"x" * 1000)
+    free = files.MIN_FREE_BYTES + 999
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=free))
+    with pytest.raises(NotDownloaded) as error:
+        releases.fetch("2.1.360")
+    assert str(error.value) == ("Claude Code 2.1.360 needs 1 MB, and 5 GB of the disk must stay free, so it was "
+                                "not downloaded")
+    assert list(releases.opt.iterdir()) == [] and not (releases.work / "claude").exists()
+    free += 1
+    assert releases.fetch("2.1.360").is_file()
+    free = 0
+    assert releases.fetch("2.1.360").is_file()   # it is here already
 
 
 @pytest.mark.parametrize("said", ["", "<html>", "2.1", "2.1.360; rm -rf /", "../../etc"])

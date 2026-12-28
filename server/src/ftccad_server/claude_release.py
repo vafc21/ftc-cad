@@ -14,16 +14,17 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
-from .download import download
+from .download import NotDownloaded, TooMuch, download
+from .files import MIN_FREE_BYTES
 
 RELEASES_URL = "https://downloads.claude.ai/claude-code-releases"
 PLATFORM = "linux-arm64"
 KEY_FILE = Path(__file__).with_name("claude-code-release-key.asc")
 KEY_FINGERPRINT = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
-BIGGEST = 2 * 2**30        # bytes; 2.1.358 has 351 million
 DOWNLOAD_S = 1800          # each try
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 
@@ -47,7 +48,8 @@ def latest(work: Path, url: str = RELEASES_URL) -> str:
 
 def fetch(version: str, folder: Path, work: Path, url: str = RELEASES_URL) -> Path:
     """The program of this version, as `folder`/VERSION/claude. It is there only once its manifest's signature, the
-    manifest's version, and the file's size and SHA-256 are right. Raises NotDownloaded or NotGenuine."""
+    manifest's version, and the file's size and SHA-256 are right. Raises NotDownloaded, also if it would leave less
+    room on the disk than the file store keeps free, or NotGenuine."""
     name = f"Claude Code {version}"
     manifest = download(f"{url}/{version}/manifest.json", work / "manifest.json", f"The manifest of {name}")
     signature = download(f"{url}/{version}/manifest.json.sig", work / "manifest.json.sig", f"The signature of {name}")
@@ -56,7 +58,7 @@ def fetch(version: str, folder: Path, work: Path, url: str = RELEASES_URL) -> Pa
     try:
         said = json.loads(manifest.read_bytes())
         file = said["platforms"][PLATFORM]
-        named, sha256, size = said["version"], file["checksum"], file["size"]
+        named, sha256, size = said["version"], file["checksum"], int(file["size"])
     except (ValueError, KeyError, TypeError):
         raise NotGenuine(f"The manifest of {name} names no file for this computer") from None
     if named != version:   # a manifest that is genuine, but of another release
@@ -64,9 +66,16 @@ def fetch(version: str, folder: Path, work: Path, url: str = RELEASES_URL) -> Pa
     program = folder / version / "claude"
     if program.is_file() and _sha256(program) == sha256:   # it waited for a night without a job
         return program
-    fresh = download(f"{url}/{version}/{PLATFORM}/claude", work / "claude", name, DOWNLOAD_S, BIGGEST)
+    if shutil.disk_usage(folder).free - size < MIN_FREE_BYTES:   # `work` is on the same disk
+        raise NotDownloaded(f"{name} needs {max(1, round(size / 1e6))} MB, and {MIN_FREE_BYTES / 1e9:.0f} GB of the disk must stay "
+                            "free, so it was not downloaded")
+    other = NotGenuine(f"{name} is not the file that its manifest names (SHA-256)")
+    try:
+        fresh = download(f"{url}/{version}/{PLATFORM}/claude", work / "claude", name, DOWNLOAD_S, size)
+    except TooMuch:
+        raise other from None
     if fresh.stat().st_size != size or _sha256(fresh) != sha256:
-        raise NotGenuine(f"{name} is not the file that its manifest names (SHA-256)")
+        raise other
     fresh.chmod(0o755)
     program.parent.mkdir(mode=0o755, exist_ok=True)
     program.parent.chmod(0o755)

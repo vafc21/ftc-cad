@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -358,6 +359,19 @@ def test_what_keeps_failing_is_tried_less_and_less_often_but_by_hand_at_once(jet
     jetson.file("doctor-fails").unlink()
     assert jetson.update(by_hand=True) == 0 and jetson.version == NEW
     assert "failed" not in jetson.last.state or not jetson.last.state["failed"]
+
+
+def test_a_disk_without_enough_room_is_one_line_and_the_next_night_tries_again(jetson, monkeypatch):
+    jetson.publish(NEW, **OPUS)
+    real = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: real(path)._replace(free=4_900_000_000))
+    assert jetson.update() == 0
+    assert jetson.said.startswith(f"Claude Code {NEW} needs ") and jetson.said.endswith(
+        " and 5 GB of the disk must stay free, so it was not downloaded.")
+    assert jetson.as_before() and not jetson.calls(f"claude {NEW}") and not jetson.calls(STOPPED)
+    monkeypatch.setattr(shutil, "disk_usage", real)
+    jetson.today += timedelta(days=1)
+    assert jetson.update() == 0 and jetson.version == NEW
 
 
 # ---- the server: never stopped under a job, and as it was before ----
