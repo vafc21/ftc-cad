@@ -1,6 +1,6 @@
 """parts.db, a small database of its own beside the server's: the vendors' lists of parts, what their pages said, which
 STEP files came from where and when, and when each vendor was last asked. The lists can be made again, so a file that
-can't be read is put aside and never keeps the server from starting."""
+can't be read is put aside. One that can't be opened stays, and the server runs without the library (parts.open_library)."""
 from __future__ import annotations
 
 import json
@@ -99,7 +99,7 @@ class PartsDb:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             self._prepare()
-        except sqlite3.OperationalError:   # locked or no room: not a broken file
+        except sqlite3.OperationalError:   # locked, no room, or another user's: not a broken file
             raise
         except sqlite3.DatabaseError:
             aside = self.path.with_name(f"parts-unreadable-{datetime.now(UTC):%Y%m%d-%H%M%S}.db")

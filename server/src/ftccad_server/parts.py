@@ -50,6 +50,7 @@ PAGE_OLD = timedelta(days=180)
 LOOK_EVERY_S = 60                       # for what is due: so one REV page a minute
 
 NOT_A_PART = "That is not a goBILDA or REV part number, or a link to one of their parts."
+OFF = "The part library can't be used right now. Ask Vlad to look at the server's log."
 
 _DISK_FULL = (errno.ENOSPC, errno.EDQUOT)
 
@@ -375,6 +376,34 @@ class PartLibrary:
 
     def _iso(self) -> str:
         return _iso(datetime.fromtimestamp(self._now(), UTC))
+
+
+class NoPartLibrary:
+    """In the library's place while its database can't be used. Nothing else on the server needs it."""
+
+    def search(self, *args, **options) -> dict:
+        raise PartRefused(503, OFF)
+
+    async def fetch(self, *args, **options) -> dict:
+        raise PartRefused(503, OFF)
+
+    async def run(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        pass
+
+
+def open_library(folder: Path, files: FileStore,
+                 transport: httpx2.AsyncBaseTransport | None) -> PartLibrary | NoPartLibrary:
+    """The library; never an error, because the server must start whatever is wrong with parts.db: another user's
+    file, locked, no room, or broken in a way that parts_db.py does not see."""
+    try:
+        return PartLibrary(folder, files, transport)
+    except Exception as error:
+        log.error("The part library is off, because %s can't be used. Everything else works. When the file is in order, "
+                  "restart the server.", Path(folder) / PARTS_DB_NAME, exc_info=error)
+        return NoPartLibrary()
 
 
 def _iso(at: datetime) -> str:
