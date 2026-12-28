@@ -12,6 +12,7 @@ from datetime import date
 from html.parser import HTMLParser
 
 from .models import ModelList, Score
+from .pages import read_html
 
 BOARD_URL = "https://benchcad.com/leaderboard"
 SPEEDS = ("high", "max")   # the ones the design ranks by (section 8); the app says there are no scores for Quick
@@ -28,13 +29,15 @@ class BoardNotRead(Exception):
 
 
 class _Tables(HTMLParser):
-    """Every table that is closed again, as rows of cells. A cell is its bold text, or all of it without any."""
+    """Every table that is closed again, as rows of cells. A cell is its bold text, or all of it without any. Texts
+    are kept as their pieces until a cell ends: joined piece by piece, a long one would take ever longer."""
 
     def __init__(self):
         super().__init__()
         self.tables: list[list[list[str]]] = []
         self._rows: list[list[str]] | None = None
-        self._all = self._bold = None   # the open cell's texts
+        self._all: list[str] | None = None   # the open cell's texts
+        self._bold: list[str] = []
         self._in_bold = False
 
     def handle_starttag(self, tag, attrs):
@@ -43,21 +46,22 @@ class _Tables(HTMLParser):
         elif tag == "tr" and self._rows is not None:
             self._rows.append([])
         elif tag in ("td", "th"):
-            self._all, self._bold = "", ""
+            self._all, self._bold = [], []
         elif tag == "b":
             self._in_bold = True
 
     def handle_data(self, data):
         if self._all is not None:
-            self._all += data
-            self._bold += data if self._in_bold else ""
+            self._all.append(data)
+            if self._in_bold:
+                self._bold.append(data)
 
     def handle_endtag(self, tag):
         if tag == "b":
             self._in_bold = False
         elif tag in ("td", "th") and self._all is not None and self._rows:
-            self._rows[-1].append(" ".join((self._bold or self._all).split()))
-            self._all = self._bold = None
+            self._rows[-1].append(" ".join(("".join(self._bold) or "".join(self._all)).split()))
+            self._all = None
         elif tag == "table" and self._rows is not None:
             self.tables.append(self._rows)
             self._rows = None
@@ -66,8 +70,7 @@ class _Tables(HTMLParser):
 def read_board(page: str) -> Board:
     """Raises BoardNotRead."""
     parser = _Tables()
-    parser.feed(page)
-    parser.close()
+    read_html(parser, page)
     found = [rows for rows in parser.tables if rows and "Harness" in rows[0]]
     if len(found) != 1:
         raise BoardNotRead("the page has no table with a Harness column" if not found

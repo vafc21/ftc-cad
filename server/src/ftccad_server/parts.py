@@ -3,13 +3,13 @@ file into the file store, once for all laptops.
 
 The lists come from the vendors' sitemaps, at the first start and then weekly. A file is downloaded only when someone
 asks for its part. REV's addresses are part numbers, so its product pages are read for names: one a minute, in the
-small hours. Searching never waits for any of it: it works in memory."""
+small hours. Searching never waits for any of it: it works in memory. What a vendor sent is read in a thread, so that
+the server goes on with everything else meanwhile."""
 from __future__ import annotations
 
 import asyncio
 import errno
 import logging
-import re
 import time
 import uuid
 from collections import Counter
@@ -42,6 +42,7 @@ LIST_RETRY = timedelta(hours=1)         # after a failed list; twice as long eac
 LEAST_PARTS = {"gobilda": 1000, "rev": 150}   # a first list shorter than this is not the whole catalogue
 LEAST_SHARE = 0.6                       # nor is one with so much less than the last
 MAX_LISTS = 20
+MAX_PARTS = 20_000                      # of one vendor's list (2,104 and 391 on 2026-12-27): every search reads them all
 NIGHT = (1, 5)                          # from 1:00 to 5:00 on the Jetson's clock
 PAGES_A_NIGHT = 150
 PAGE_OLD = timedelta(days=180)
@@ -203,7 +204,7 @@ class PartLibrary:
                 part = self.db.part(part.key)
             if len(part.steps) > MAX_FILES:
                 await self._reload()   # each of them can be found now
-                first = next((step.sku for step in map(self._one_of, part.steps) if step and step.sku), None)
+                first = self._first_of(part.steps)
                 raise PartRefused(400, f"This {vendor.label} page has {len(part.steps)} parts. Search for the one you "
                                        f"need{f', such as {first}' if first else ''}.")
             sku = part.sku
@@ -228,8 +229,10 @@ class PartLibrary:
         log.info("brought in %s: %d file(s)", part.key, len(kept))
         return part
 
-    def _one_of(self, url: str) -> Part | None:
-        return next((part for part in self._parts.values() if part.on_page and part.steps == [url]), None)
+    def _first_of(self, urls: list[str]) -> str | None:
+        """The number of the first of these files that is a part of its own, on a page with others."""
+        numbers = {part.steps[0]: part.sku for part in self._parts.values() if part.on_page and len(part.steps) == 1}
+        return next((numbers[url] for url in urls if numbers.get(url)), None)
 
     async def _page(self, vendor: Vendor, url: str) -> Page:
         return await to_thread.run_sync(read_page, vendor, await self._web.page(vendor, url))
@@ -302,12 +305,14 @@ class PartLibrary:
         return at is not None and 0 <= self._now() - _time_of(at) < time_.total_seconds()
 
     async def _read_list(self, vendor: Vendor) -> None:
-        index = read_sitemap(await self._web.page(vendor, f"{vendor.home}/xmlsitemap.php"))
+        lists = await to_thread.run_sync(_product_lists, await self._web.page(vendor, f"{vendor.home}/xmlsitemap.php"))
         found: dict[str, Listed] = {}
-        for url in [url for url in index if "type=products" in url][:MAX_LISTS]:   # half a list is none: any may raise
-            for address in read_sitemap(await self._web.page(vendor, url)):
-                if (part := listed(vendor, address)) is not None:
-                    found.setdefault(part.key.casefold(), part)
+        for url in lists:   # half a list is none: any may raise
+            await to_thread.run_sync(_read_parts, vendor, await self._web.page(vendor, url), found)
+            if len(found) > MAX_PARTS:
+                log.warning("%s's list has over %d parts, so it was not taken.", vendor.label, MAX_PARTS)
+                self.db.list_failed(vendor.id, self._iso())
+                return
         before = self.db.listed(vendor.id)
         if len(found) < (before * LEAST_SHARE if before else LEAST_PARTS[vendor.id]):
             log.warning("%s's list has only %d parts (before: %d), so it was not taken.", vendor.label, len(found), before)
@@ -393,9 +398,27 @@ def _time(seconds: float) -> str:
     return f"{-(-minutes // 60)} hours"
 
 
+def _product_lists(index: bytes) -> list[str]:
+    return [url for url in read_sitemap(index) if "type=products" in url][:MAX_LISTS]
+
+
+def _read_parts(vendor: Vendor, xml: bytes, found: dict[str, Listed]) -> None:
+    """Adds the parts of one list to `found`, by key without capitals; a little over MAX_PARTS it stops."""
+    for address in read_sitemap(xml):
+        if (part := listed(vendor, address)) is not None:
+            found.setdefault(part.key.casefold(), part)
+            if len(found) > MAX_PARTS:
+                return
+
+
 def _is_web_page(path: Path) -> bool:
+    """Whether it starts as one, after any comments. Comment by comment and not with one pattern for all of them: that
+    can group 40 comments in 2**40 ways, and tries them all while it holds Python's lock."""
     with path.open("rb") as file:
-        return re.match(rb"\s*(<!--.*?-->\s*)*<(!doctype html|html)", file.read(2000), re.I | re.S) is not None
+        start = file.read(2000).lstrip().lower()
+    while start.startswith(b"<!--"):
+        start = start.partition(b"-->")[2].lstrip()
+    return start.startswith((b"<!doctype html", b"<html"))
 
 
 async def _threaded(chunks: Callable) -> AsyncIterator[bytes]:

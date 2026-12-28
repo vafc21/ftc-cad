@@ -3,6 +3,7 @@ stand-in (test_vendor_web.Site) that writes down every request; nothing here use
 import asyncio
 import hashlib
 import shutil
+import threading
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -543,3 +544,54 @@ async def test_closing_ends_a_download(library, site):
         await asyncio.sleep(0)
     await asyncio.wait_for(library.close(), 5)
     assert await refusal(asking) == (503, "The server is restarting. Try again in a minute.")
+
+
+# ---- large and awkward input ----
+
+COMMENTS = b"<!-- a -->" * 40 + b"<div>Sorry, this page was not found</div>"   # 441 bytes that once stopped the server
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("page, is_one", [
+    (COMMENTS, False), (b"<!--" * 500, False), (b"<!-- a -->" * 400, False), (b" " * 5000 + b"<html>", False),
+    (b"<!-- a -->\n" * 40 + b"<!DOCTYPE html>", True), (b"\r\n <HTML lang=en>", True), (b"<!-- <html> -->", False),
+    (b"", False)])
+def test_whether_it_is_a_web_page_is_told_in_time(tmp_path, page, is_one):
+    (tmp_path / "download").write_bytes(page)
+    assert parts_module._is_web_page(tmp_path / "download") is is_one
+
+
+async def test_pages_and_lists_are_never_read_on_the_event_loop(make, site, monkeypatch):
+    readers = {}
+
+    def watched(name):
+        real = getattr(parts_module, name)
+
+        def read(*args):
+            readers.setdefault(name, set()).add(threading.current_thread() is threading.main_thread())
+            return real(*args)
+        monkeypatch.setattr(parts_module, name, read)
+    for name in ("read_sitemap", "listed", "read_page", "steps_in"):
+        watched(name)
+    library = make()
+    await library.keep_up()
+    await library.fetch(key=KEY)
+    assert readers == {name: {False} for name in ("read_sitemap", "listed", "read_page", "steps_in")}
+
+
+async def test_a_list_with_far_too_many_parts_is_not_taken(make, site, monkeypatch, caplog):
+    """All parts are in memory, and every search goes through them."""
+    monkeypatch.setattr(parts_module, "MAX_PARTS", 20)
+    library = make()
+    await library.keep_up()
+    assert [row["count"] for row in library.search("")["catalogue"]] == [0, 0]
+    assert "goBILDA's list has over 20 parts, so it was not taken." in caplog.text
+
+
+@pytest.mark.timeout(8)
+async def test_a_page_with_many_links_is_refused_in_time(library, site):
+    """Its links name no part numbers, so none of them can be suggested."""
+    site.answers[CHANNEL] = b"<h1 class=productView-title>x</h1>" + b"".join(
+        b"<a href=/content/step_files/%d.zip>" % n for n in range(20_000))
+    status, sentence = await refusal(library.fetch(key=KEY))
+    assert (status, sentence) == (400, "This goBILDA page has 200 parts. Search for the one you need.")
