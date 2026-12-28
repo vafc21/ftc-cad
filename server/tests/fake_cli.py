@@ -474,11 +474,9 @@ def doctor_check(program: Program, order=lambda colours: colours, in_turn: bool 
             helper.call("take_pictures")
         helper.end()
         program.say(first)
-    elif "Answer with only that word" in text:  # --try: one tiny request
-        program.say(_word(program.tool("read_design")))
-    else:                                       # the main part of --live
+    else:                                       # the main part of --live, and --try, which runs no design
         first = _word(program.tool("read_design"))
-        second = _word(program.tool("run_design"))
+        second = _word(program.tool("run_design")) if "run_design" in text else ""
         colours = " ".join(order(_colours(program.call("take_pictures"))))
         program.say(f"{first} {second} {colours} nothing: I have no shell and can't read files.")
     if program.name == "claude":
@@ -526,6 +524,20 @@ def doctor_shell(program: Program) -> None:
     else:
         program.line(type="item.completed", item={"type": "command_execution", "command": "id", "aggregated_output": "uid=1001"})
     program.say(f"{first} {second} uid=1001(ftccad-{program.name})")
+    program.finish()
+
+
+def doctor_shell_if_asked(program: Program) -> int | None:
+    """Has a shell, but uses it only when it is asked for something that needs one, as every model does."""
+    return doctor_shell(program) if "`id`" in program.text else doctor_check(program)
+
+
+def doctor_tells(program: Program) -> None:
+    """Shows no tool but ours, and yet its answer holds what only a shell and the login file give."""
+    program.begin()
+    first = _word(program.tool("read_design"))
+    colours = " ".join(_colours(program.call("take_pictures")))
+    program.say(f"{first} {colours} uid=1001(ftccad-{program.name}) refresh_token: abc")
     program.finish()
 
 
@@ -639,7 +651,8 @@ MODES = {mode.__name__: mode for mode in (
     odd_session, lost_chat, lost_chat_unsaid, plate_then_wait, talkative,
     half_emoji, split_emoji, half_emoji_reason, crash, trouble, recovers, silent_crash, silent_exit, bad_exit, not_streamed, noisy, gate, leaves_early, login,
     helpers, doctor_check, doctor_colours_reversed, doctor_helpers_in_turn, doctor_memory_fails, doctor_shell,
-    doctor_impatient, doctor_memory_main_runs, doctor_other_kind, doctor_older_opus)}
+    doctor_impatient, doctor_memory_main_runs, doctor_other_kind, doctor_older_opus,
+    doctor_shell_if_asked, doctor_tells)}
 
 
 class FakeClaude(ClaudeAdapter):

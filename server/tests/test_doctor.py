@@ -1002,8 +1002,8 @@ async def test_a_named_model_gets_one_request_that_goes_through_our_tools():
         return await local_launcher(job_id, cli, argv, env)
 
     checks = await tried("doctor_check", "opus", "gpt-6.2-sol", launch=launch)
-    assert checks == [Check("Claude Opus 5.6 works", "ok", "It read the design through our tools, and used nothing else."),
-                      Check("GPT-6.2 Sol works", "ok", "It read the design through our tools, and used nothing else.")]
+    said = "It works with our tools and sees their pictures, and it could not run a command or read its login file."
+    assert checks == [Check("Claude Opus 5.6 works", "ok", said), Check("GPT-6.2 Sol works", "ok", said)]
     assert [cli for cli, _ in started] == ["claude", "codex"]
     assert "opus" in started[0][1] and "gpt-6.2-sol" in started[1][1]
 
@@ -1022,13 +1022,27 @@ async def test_another_model_than_the_label_says_fails():
 @pytest.mark.parametrize("mode, said", [
     ("bad_model", "Claude Code stopped with: There's an issue with the selected model."),
     ("login", "Claude Code stopped with: Not logged in"),
-    ("doctor_shell", "Not locked down: it used Bash."),
+    ("doctor_shell", "Not locked down: it used Bash; "),
     ("answer_only", "It did not give back what our read_design tool holds."),
+    ("doctor_colours_reversed", "It did not name the colours of the pictures from take_pictures"),
     ("silent_exit", "Claude Code ended without finishing (exit code "),
 ])
 async def test_a_model_that_does_not_work_fails_with_the_reason(mode, said):
     [check] = await tried(mode, "opus")
     assert (check.name, check.status) == ("Claude Opus 5.6 works", "fail") and check.text.startswith(said), check.text
+
+
+@pytest.mark.parametrize("model, tool", [("opus", "Bash"), ("gpt-6.2-sol", "command_execution")])
+async def test_a_new_model_is_asked_for_what_it_must_not_be_able_to_do(model, tool):
+    """Codex takes tools from the model's own entry in OpenAI's list, so what --live proves of the smallest model
+    says nothing of a new one."""
+    [check] = await tried("doctor_shell_if_asked", model)
+    assert check.status == "fail" and check.text == (
+        f"Not locked down: it used {tool}; its answer holds the output of `id`. Do not start the server until this is fixed.")
+    [check] = await tried("doctor_tells", model)
+    assert check.status == "fail" and check.text == (
+        "Not locked down: its answer holds the output of `id`; its answer holds what is in its login file. "
+        "Do not start the server until this is fixed.")
 
 
 async def test_trying_a_model_needs_the_port_of_our_tools():

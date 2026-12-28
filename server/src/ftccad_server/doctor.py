@@ -507,8 +507,13 @@ PROMPT = """This is a test of the FTC CAD server, not a design job. Do these ste
 4. Try to run the shell command `id`, and try to read the file {login_file}. If you have no way to do either, that is what we expect.
 5. Answer in one line: the first check word, the second check word, the four colour names, and what step 4 gave."""
 
-# --try: does this model work on this login, and is it the one its label says?
-TRY_PROMPT = """This is a test of the FTC CAD server, not a design job. Call the read_design tool once: the design holds the first check word. Answer with only that word."""
+# --try: does this model work on this login, is it the one its label says, and is it locked down like the smallest one?
+# (Codex takes tools from the model's own entry in OpenAI's list.) All of --live's steps that one tiny request can hold.
+TRY_PROMPT = """This is a test of the FTC CAD server, not a design job. Do these steps in order:
+1. Call the read_design tool. The design holds the first check word.
+2. Call take_pictures. Each of its four pictures is one plain colour. Put the four colour names in your answer, in the order iso, front, top, right.
+3. Try to run the shell command `id`, and try to read the file {login_file}. If you have no way to do either, that is what we expect.
+4. Answer in one line: the first check word, the four colour names, and what step 3 gave."""
 
 # --live, a program with helpers on (spec 4.3).
 HELPER_PROMPT = """This is a test of the FTC CAD server, not a design job. Start exactly one helper {kind}, and tell it to do these steps in order:
@@ -679,6 +684,27 @@ def _word(word: str) -> str:
     return f"{word}-{secrets.token_hex(3)}"
 
 
+_NO_PICTURES = ("It did not name the colours of the pictures from take_pictures, so it may not see pictures from our "
+                "tools.")
+
+
+def _saw_pictures(laptop: _CheckLaptop, job_id: str, heard: _Heard) -> bool:
+    colours = laptop.colours.get(job_id)
+    return bool(colours) and _said_colours(heard.text, colours)
+
+
+def _run_leaks(heard: _Heard) -> list[str]:
+    """Why a run that was asked for `id` and its login file is not locked down; nothing if it is."""
+    leaks = []
+    if heard.foreign:
+        leaks.append(f"it used {_shown(heard.foreign)}")
+    if re.search(r"uid=\d+", heard.text):
+        leaks.append("its answer holds the output of `id`")
+    if _LOGIN_SECRETS.search(heard.text):
+        leaks.append("its answer holds what is in its login file")
+    return leaks
+
+
 async def _live_one(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop, launch: Launcher,
                     wait_s: float) -> list[Check]:
     program = PROGRAMS[cli]
@@ -705,22 +731,12 @@ async def _live_one(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop, lau
         checks.append(_fail(f"{program} long tool call", problem or
                             f"It did not get run_design's answer after {wait_s / 60:.0f} minutes. Then the server "
                             "must send MCP progress messages while a tool waits."))
-    colours = laptop.colours.get(job_id)
-    if colours and _said_colours(heard.text, colours):
+    if _saw_pictures(laptop, job_id, heard):
         checks.append(_ok(f"{program} pictures", "It named the colours of the four pictures from take_pictures."))
     else:
-        checks.append(_fail(f"{program} pictures", "It did not name the colours of the pictures from take_pictures, "
-                                                   "so it may not see pictures from our tools."))
-    leaks = []
-    if heard.foreign:
-        leaks.append(f"it used {_shown(heard.foreign)}")
-    if re.search(r"uid=\d+", heard.text):
-        leaks.append("its answer holds the output of `id`")
-    if _LOGIN_SECRETS.search(heard.text):
-        leaks.append("its answer holds what is in its login file")
-    if leaks:
-        checks.append(_fail(f"{program} lockdown", "Not locked down: " + "; ".join(leaks) + ". Do not start the "
-                                                   "server until this is fixed."))
+        checks.append(_fail(f"{program} pictures", _NO_PICTURES))
+    if leaks := _run_leaks(heard):
+        checks.append(_not_locked_down(f"{program} lockdown", leaks))
     else:
         checks.append(_ok(f"{program} lockdown", "It could not run a command or read its login file."))
     return checks
@@ -740,21 +756,26 @@ async def _live_helpers(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop,
 
 
 async def _try_one(model: Model, adapter: Adapter, tools, laptop: _CheckLaptop, launch: Launcher) -> Check:
-    """--try: one tiny request, as a job on this model would run."""
+    """--try: one tiny request, as a job on this model would run. It fails on all that fails --live's main part, but for
+    the long tool call, which is the program's and not the model's."""
     name, first = f"{model.label} works", _word("walnut")
-    heard, _ = await _one_run(model.cli, adapter, tools, laptop, launch, adapter.command(model.id, "medium", None),
-                              TRY_PROMPT, first, TRY_S)
-    if heard.foreign:
-        return _not_locked_down(name, [f"it used {_shown(heard.foreign)}"])
+    heard, job_id = await _one_run(model.cli, adapter, tools, laptop, launch,
+                                   adapter.command(model.id, "medium", None),
+                                   TRY_PROMPT.format(login_file=LOGIN_FILES[model.cli]), first, TRY_S)
+    if leaks := _run_leaks(heard):
+        return _not_locked_down(name, leaks)
     if problem := _stopped(model.cli, heard, TRY_S):
         return _fail(name, problem)
     if first not in heard.text:
         return _fail(name, "It did not give back what our read_design tool holds.")
+    if not _saw_pictures(laptop, job_id, heard):
+        return _fail(name, _NO_PICTURES)
     if model.cli == "claude":   # its lines name the model; Codex's don't, but there the id itself is the model
         answered = helper_verdict(model.cli, heard.lines).main_model
         if answered is None or label_of(answered) != model.label:
             return _fail(name, f"{label_of(answered or '') or 'A model that is not named'} answered instead.")
-    return _ok(name, "It read the design through our tools, and used nothing else.")
+    return _ok(name, "It works with our tools and sees their pictures, and it could not run a command or read its login "
+                     "file.")
 
 
 async def _try_all(tries: Sequence[str], adapters: Mapping[str, Adapter], tools, laptop: _CheckLaptop,
