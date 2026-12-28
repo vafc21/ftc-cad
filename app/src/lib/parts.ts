@@ -138,6 +138,10 @@ export function partItemName({ name, sku, files }: Part, file: PartFile): string
   return `${all.length > room ? `${all.slice(0, room - 1).join("")}…` : all.join("")}${number}`;
 }
 
+/** "1.2 MB" or "34 kB", as Windows and the vendors count: rounded, never 0. */
+export const fileSize = (bytes: number) =>
+  bytes >= 1_000_000 ? `${Number((bytes / 1_000_000).toFixed(1))} MB` : `${Math.max(1, Math.round(bytes / 1000))} kB`;
+
 const whole1000 = new Intl.NumberFormat("en");
 
 /** "2,422 goBILDA and 1,090 REV parts can be searched." */

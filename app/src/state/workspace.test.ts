@@ -21,7 +21,7 @@ import {
   savedSettings,
 } from "../testingServer";
 import { CONFLICT, shownSource } from "./session";
-import { type JoinProblem, REMOVED_HERE, ROBOT_NO_AI, Workspace, openSession, whyNotSend } from "./workspace";
+import { type JoinProblem, REMOVED_HERE, ROBOT_NO_AI, Workspace, openSession, whyNoServer, whyNotSend } from "./workspace";
 
 const CALL = "a91c3e7d-6b24-4c58-8f10-5d2e7a9b4c36";
 const ODD = 'Say "hi"\nto the café 🤖 </script>';
@@ -348,6 +348,29 @@ test("a robot is kept directly, and a 409 says so and offers the newer version",
   expect(session()).toMatchObject({ version: 2, newer: { n: 3, source: "from another laptop" } });
   server.intercept = (request) => (request.startsWith("POST") ? "unreachable" : null);
   expect(await workspace.keepRobot(id, 3, doc)).toEqual({ problem: "The server can't be reached.", isConflict: false });
+});
+
+test("parts are asked of the server this laptop is joined to, and it is said why it can't be asked", async () => {
+  await expect(workspace.searchParts("motor", null)).rejects.toMatchObject({ status: 0, message: "The server can't be reached." });
+  await expect(workspace.fetchPart({ key: "rev:rev-41-1300" })).rejects.toMatchObject({ status: 0 });
+  await started();
+  expect(whyNoServer(workspace.getState())).toBeNull();
+  expect(await workspace.searchParts("motor", "rev")).toMatchObject({ total: 1, results: [{ sku: "REV-41-1300" }] });
+  expect(await workspace.fetchPart({ text: "REV-41-1300" })).toMatchObject({ files: [{ bytes: 988_000 }] });
+
+  server.hasTailscale = false;
+  server.drop();
+  await seconds(2);
+  expect(whyNoServer(workspace.getState())).toBe("Turn on Tailscale to reach the server.");
+  server.hasTailscale = true;
+  server.isUp = false;
+  await seconds(20);
+  expect(whyNoServer(workspace.getState())).toBe("The server can't be reached.");
+  server.isUp = true;
+  server.isRemoved = true;
+  await seconds(20);
+  expect(whyNoServer(workspace.getState())).toBe(REMOVED_HERE);
+  expect(whyNoServer({ ...workspace.getState(), hasKey: false, connection: "none" })).toBe("Parts come from your team's server. Join with a code first.");
 });
 
 test("projectVersion gets a project's newest version or version n", async () => {

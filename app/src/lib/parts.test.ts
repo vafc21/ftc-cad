@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { type Box, type Part, asked, beside, countLine, isAsked, matchesWords, pageOf, partItemName } from "./parts";
+import { type Box, type Part, asked, beside, countLine, fileSize, isAsked, matchesWords, pageOf, partItemName } from "./parts";
 import { LIMIT_MM } from "./robot";
 
 const SHA = "a".repeat(64);
@@ -115,6 +115,10 @@ test("only https pages on the vendor's own hosts are linked", () => {
   ]) {
     expect(pageOf({ ...channel, url }), url).toBeNull();
   }
+});
+
+test("a file's size is short to read", () => {
+  expect([1_234_567, 34_000, 12, 9_960_000].map(fileSize)).toEqual(["1.2 MB", "34 kB", "1 kB", "10 MB"]);
 });
 
 // ---- how many can be searched ----
