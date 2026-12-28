@@ -23,6 +23,7 @@ import {
 } from "../lib/robot";
 import type { FileReport, Imported, Stage, Unit } from "../lib/robotFiles";
 import { type Project, type ProjectInfo, ServerError } from "../lib/serverClient";
+import { type LaptopFiles, laptopFilesOf } from "./laptopFiles";
 
 export type ItemView =
   | { step: "getting"; done: number; total: number }
@@ -96,6 +97,7 @@ export class RobotEditor {
   #listeners = new Set<() => void>();
   #projectId: string;
   #deps: RobotDeps;
+  #laptop: LaptopFiles;
   /** The work in line; each piece starts when the one before has ended. */
   #queue: Promise<void> = Promise.resolve();
   /** What each item's view is of (`keyOf`), shown or still being made. */
@@ -105,6 +107,7 @@ export class RobotEditor {
   constructor(projectId: string, deps: RobotDeps) {
     this.#projectId = projectId;
     this.#deps = deps;
+    this.#laptop = laptopFilesOf(deps.files);
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -185,13 +188,12 @@ export class RobotEditor {
     const { files } = this.#deps;
     const copied: Imported[] = [];
     let nth = 0;
-    let isAdded = false;
     try {
       // All are copied and looked at before the first one is converted, which can take minutes.
       for (nth = 0; nth < paths.length; nth++) {
         if (run.isCancelled) return "cancelled";
         tell(nth, "copying");
-        copied.push(await files.importRobotFile(paths[nth]));
+        copied.push(await this.#laptop.copy(() => files.importRobotFile(paths[nth])));
       }
       const added: [id: string, report: FileReport][] = [];
       const items: RobotItem[] = [];
@@ -209,7 +211,6 @@ export class RobotEditor {
         this.#set({ notice: TOO_MANY });
         return "failed";
       }
-      isAdded = true;
       this.#set({ notice: noticeOf(added), ...this.#withDoc({ ...this.#state.doc, items: [...this.#state.doc.items, ...items] }) });
       return "added";
     } catch (thrown) {
@@ -217,8 +218,8 @@ export class RobotEditor {
       if (run.isCancelled || error.kind === "cancelled") return "cancelled";
       return this.#refuse(paths, paths[nth], refusalOf(paths[nth], error));
     } finally {
-      // Files that this import brought and that aren't in the robot would only take space.
-      for (const { sha256, wasNew } of isAdded ? [] : copied) if (wasNew) await files.forgetRobotFile(sha256).catch(() => {});
+      // Those that aren't in a robot now would only take space.
+      await Promise.all(copied.map(({ sha256 }) => this.#laptop.letGo(sha256)));
       if (this.#import === run) {
         this.#import = null;
         this.#set({ importing: null });
@@ -235,8 +236,9 @@ export class RobotEditor {
     if (item?.kind !== "file") return;
     this.#set({ notice: null });
     try {
-      const { sha256 } = await this.#deps.files.robotFileInUnits(item.file, unit);
+      const { sha256 } = await this.#laptop.copy(() => this.#deps.files.robotFileInUnits(item.file, unit));
       this.#change(id, (now) => (now.kind === "file" && now.file === item.file ? { ...now, file: sha256 } : now));
+      void this.#laptop.letGo(sha256); // it goes if the item went meanwhile
       const text = unit
         ? `"${item.name}" is read as ${UNIT_NAMES[unit]} now. The app made a new file for that, so every laptop reads it the same way.`
         : `"${item.name}" is read with the units it had at first now.`;
@@ -369,6 +371,7 @@ export class RobotEditor {
     const views = Object.fromEntries(Object.entries(this.#state.views).filter(([id]) => ids.has(id)));
     for (const id of [...this.#viewOf.keys()]) if (!ids.has(id)) this.#viewOf.delete(id);
     for (const item of doc.items) {
+      if (item.kind === "file") this.#laptop.list(item.file);
       const key = keyOf(item);
       if (this.#viewOf.get(item.id) === key) continue;
       this.#viewOf.set(item.id, key);
@@ -397,6 +400,7 @@ export class RobotEditor {
     }
     try {
       if (item.kind === "file") {
+        await this.#laptop.settled();
         const state = await files.robotFileState(item.file);
         if (!this.#wants(id, key)) return;
         if (state === "missing") {

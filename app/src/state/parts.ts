@@ -27,6 +27,7 @@ import { ServerError } from "../lib/serverClient";
 import { list } from "../lib/shape";
 import { boxOf } from "../view/glb";
 import { placement } from "../view/placement";
+import { type LaptopFiles, laptopFilesOf } from "./laptopFiles";
 import type { ItemView, RobotEditor, RobotDeps } from "./robot";
 
 /** What the list shows. */
@@ -137,6 +138,7 @@ export class PartsLibrary {
   #projectId: string;
   #editor: RobotEditor;
   #deps: PartsDeps;
+  #laptop: LaptopFiles;
   /** Why the server can't be reached, as far as the app knows. */
   #whyOffline: string | null = null;
   #timer: ReturnType<typeof setTimeout> | undefined;
@@ -151,6 +153,7 @@ export class PartsLibrary {
     this.#projectId = projectId;
     this.#editor = editor;
     this.#deps = deps;
+    this.#laptop = laptopFilesOf(deps.files);
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -267,8 +270,12 @@ export class PartsLibrary {
       if (part.files.length === 0) throw new ServerError(404, NO_FILE);
       if (!chosen && part.files.length > 1) return this.#step(id, { at: "choosing", files: part.files });
       const file = chosen ?? part.files[0];
-      const view = await this.#view(id, file);
-      this.#place(part, file, view);
+      try {
+        await this.#laptop.hold(file.file);
+        this.#place(part, file, await this.#view(id, file));
+      } finally {
+        void this.#laptop.letGo(file.file);
+      }
       this.#deps.own.add(part);
       this.#set({ jobs: this.#state.jobs.filter((job) => job.id !== id) });
     } catch (error) {

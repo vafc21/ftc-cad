@@ -969,10 +969,10 @@ const shownItem = page.getByRole("button", { name: "Robot 12-20-26 · 60 x 40 x 
 const madeRobot = () => server.projects.find(({ name }) => name === "Robot 12-20-26");
 
 /** The file dialog gives the file, and Rust copies it at once and converts it when `converted` says so. */
-function cadFile() {
+function cadFile(sha256 = "ab".repeat(32)) {
   const converted = Promise.withResolvers<unknown>();
   openDialog.mockResolvedValue([ROBOT_PATH]);
-  importRobotFile.mockResolvedValue({ sha256: "ab".repeat(32), name: "Robot 12-20-26", bytes: 1000, wasNew: true });
+  importRobotFile.mockResolvedValue({ sha256, name: "Robot 12-20-26", bytes: 1000, wasNew: true });
   convertRobotFile.mockReturnValue(converted.promise);
   robotFileModel.mockImplementation(async () => answer(JSON.stringify(FILE_REPORT), await plateGlb()));
   return converted;
@@ -1033,7 +1033,7 @@ test("Start from a CAD file does nothing when the dialog is closed without a fil
 });
 
 test("Cancel goes back to the project before, and leaves nothing on the server or on the laptop", async () => {
-  const converted = cadFile();
+  const converted = cadFile("cd".repeat(32)); // one that no robot of the other tests had in its list
   await opened();
   const before = server.projects.length;
   await projectButton.click();
