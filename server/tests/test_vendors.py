@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from ftccad_server import pages
 from ftccad_server.vendors import (
     GOBILDA, REV, Asked, Step, allowed, listed, read_asked, read_page, read_sitemap, step_addresses,
 )
@@ -195,3 +196,75 @@ def test_anything_else_is_not_a_part(text):
 ])
 def test_requests_only_go_to_the_vendors_own_pages(url, ok):
     assert allowed(GOBILDA, url) is ok
+
+
+# ---- large and awkward input: the time grows with its size, never faster ----
+
+TITLE = b"<h1 class='productView-title'>"
+PART = TITLE + b"A part</h1>"
+AWKWARD_PAGES = {
+    "links and cells in one row": PART + b"<table><tr>" + b"".join(
+        b"<td><a href=/content/%d.step>" % n for n in range(30_000)) + b"</table>",
+    "links in rows of their own": PART + b"<table>" + b"".join(
+        b"<tr><td>x<td><a href=/content/%d.step>" % n for n in range(20_000)) + b"</table>",
+    "a title in pieces": TITLE + b"%s<b>" % (b"a" * 50) * 150_000,
+    "a number in pieces": PART + b"<i data-product-sku>" + b"%s<b>" % (b"a" * 50) * 150_000,
+    "a cell in pieces": PART + b"<table><tr><td>" + b"%s<b>" % (b"a" * 50) * 150_000,
+    "a title of accents": TITLE + "\u0315\u0300".encode() * 500_000,
+    "a number of accents": PART + b"<i data-product-sku='" + "\u0315\u0300".encode() * 500_000 + b"'>",
+    "a long link": PART + b"<a href='/content/" + b"../a/" * 400_000 + b".step'>",
+    "comments": b"<!-- a -->" * 200_000 + PART,
+    "a comment that never ends": PART + b"<!--" * 500_000,
+    "a tag that never ends": PART + b"<a " + b"b='" * 500_000,
+}
+
+
+@pytest.mark.timeout(8)
+@pytest.mark.parametrize("what", list(AWKWARD_PAGES))
+def test_a_large_and_awkward_page_is_read_in_time(what):
+    page = read_page(REV, AWKWARD_PAGES[what])
+    assert len(page.name or "") <= 200 and len(page.sku or "") <= 40 and len(page.steps) <= 200
+    assert sum(len(step.name) + len(step.url) for step in page.steps) < 1_000_000
+
+
+AWKWARD_LISTS = {
+    "one long address": b"<loc>https://www.gobilda.com/" + b"1-" * 1_500_000 + b"</loc>",
+    "one long number": b"<loc>https://www.gobilda.com/" + b"1" * 3_000_000 + b"</loc>",
+    "no ends": b"<loc>" * 500_000,
+    "only spaces": b"<loc>a" + b" " * 3_000_000,
+    "signs": b"<loc>" + b"&amp" * 600_000 + b"</loc>",
+}
+
+
+@pytest.mark.timeout(8)
+@pytest.mark.parametrize("what", list(AWKWARD_LISTS))
+def test_a_large_and_awkward_list_is_read_in_time_and_names_no_part(what):
+    assert [part for url in read_sitemap(AWKWARD_LISTS[what]) if (part := listed(GOBILDA, url))] == []
+
+
+def test_a_part_can_be_asked_for_by_its_key_whatever_its_address():
+    """The app sends keys of up to 300 characters back (app.PartAsked)."""
+    for length in range(200, 400):
+        part = listed(GOBILDA, f"{GOBILDA.home}/{'a' * length}/")
+        assert part is None or len(part.key) <= 300
+    assert listed(GOBILDA, f"{GOBILDA.home}/{'a' * 200}/") is not None
+
+
+LINK = b"<a href='/content/cad/REV-31-1595.STEP'>"
+
+
+def test_a_tag_longer_than_any_page_has_ends_the_reading():
+    """html.parser takes a tag apart in one go: 10 MB of attributes held Python's lock for over a second, although they
+    are read in a thread, and took 1.5 GB."""
+    links = lambda page: [step.sku for step in read_page(REV, page).steps]   # noqa: E731
+    assert links(PART + LINK) == ["REV-31-1595"]
+    assert links(PART + LINK + b"<a " + b"b=c " * 750_000 + b">") == ["REV-31-1595"]   # what came before it counts
+    assert links(PART + b"<a " + b"b=c " * 750_000 + b">" + LINK) == []
+    assert links(PART + b"<script>" + b"a<b " * 750_000 + b"</script>" + LINK) == ["REV-31-1595"]   # not a tag
+
+
+def test_a_page_reads_the_same_in_one_piece_or_in_many(monkeypatch):
+    whole = [read_page(REV, page(name)) for name in ("rev_sprockets.html", "rev_control_hub.html")]
+    for size in (1, 7, 100):
+        monkeypatch.setattr(pages, "SLICE", size)
+        assert [read_page(REV, page(name)) for name in ("rev_sprockets.html", "rev_control_hub.html")] == whole

@@ -152,3 +152,26 @@ def test_a_zip_cut_short_is_refused(read):
     for broken in (data[:-30], data[:60] + b"\xff" * 20 + data[80:]):
         with pytest.raises(NotStep):
             read(broken)
+
+
+@pytest.mark.timeout(8)
+def test_long_and_awkward_names_in_a_zip_are_read_in_time(read):
+    name = "\u0315\u0300" * 15_000                       # 60 kB, the longest name a zip takes
+    data = zipped(*[(f"{n}{name}.step", STEP + b"%d" % n) for n in range(14)])
+    shown = [step[0] for step in read(data)]
+    assert len(shown) == 14 and all(len(text) <= 100 and text.endswith(".step") for text in shown)
+
+
+@pytest.mark.parametrize("comment", [0, 100, 65515, 65534, 65535])
+def test_a_long_list_behind_a_short_one_is_refused_unread(read, monkeypatch, comment):
+    """The end of the zip says "46 bytes of list", and the longer format's record before it says how long it really
+    is: zipfile follows that one, wherever the comment puts it."""
+    central = struct.pack("<4s4B4HL2L5H2L", b"PK\x01\x02", 20, 0, 20, 0, 0, 0, 0, 33, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) + b"a"
+    entries = 30_000
+    size = len(central) * entries
+    data = (central * entries + struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, entries, entries, size, 0)
+            + struct.pack("<4sLQL", b"PK\x06\x07", 0, size, 1)
+            + struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, 46, 0, comment) + b"c" * comment)
+    monkeypatch.setattr(zipfile, "ZipFile", lambda *a, **k: pytest.fail("the list was read"))
+    with pytest.raises(NotStep):
+        read(data)

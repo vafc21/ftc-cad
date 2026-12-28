@@ -3,6 +3,7 @@ stand-in (test_vendor_web.Site) that writes down every request; nothing here use
 import asyncio
 import hashlib
 import shutil
+import threading
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -247,6 +248,27 @@ async def test_only_so_many_parts_wait_in_line(library, site, monkeypatch):
     assert (await library.fetch(text="REV-41-1717"))["sku"] == "REV-41-1717"
 
 
+async def test_one_person_has_only_so_many_places_in_line(library, site):
+    going = asyncio.Event()
+
+    async def slow(request):
+        await going.wait()
+        return await real(request)
+    real, library._web._http = site.answer, httpx2.AsyncClient(transport=httpx2.MockTransport(slow))
+    mine = [asyncio.create_task(library.fetch(text=f"9999-0000-{n:04}", person="Ben")) for n in range(3)]
+    await asyncio.sleep(0)
+    assert await refusal(library.fetch(text="REV-31-1595", person="Ben")) == (
+        503, "The server is already bringing in 3 parts for you. Try again when one of them is here.")
+    joined = asyncio.create_task(library.fetch(text="9999-0000-0001", person="Ben"))   # one of those: no new place
+    other = asyncio.create_task(library.fetch(text="REV-31-1595", person="Noa"))
+    await asyncio.sleep(0)
+    assert not joined.done() and not other.done()
+    going.set()
+    assert (await other)["name"] == "Control Hub"
+    await asyncio.gather(*mine, joined, return_exceptions=True)
+    assert (await library.fetch(text="REV-41-1717", person="Ben"))["sku"] == "REV-41-1717"   # the places are free again
+
+
 async def test_a_part_that_goes_from_the_list_while_it_waits_is_no_such_part(library, site):
     asking = asyncio.create_task(library.fetch(key="rev:rev-21-2807"))
     await asyncio.sleep(0)
@@ -383,6 +405,38 @@ async def test_a_vendor_that_asks_for_quiet(library, site):
     site.answers[CHANNEL] = (429, {"retry-after": "20000"})
     site.now += 60
     assert (await refusal(library.fetch(key=KEY)))[1].endswith("Try again in 6 hours.")
+
+
+@pytest.mark.parametrize("typed", ["gobilda.com/.git/config", "9999-0000-0001"])
+async def test_a_typed_address_that_is_refused_closes_only_itself(library, site, typed):
+    """A website's guard answers 403 for an address that looks like an attack, whoever asks. It says nothing of others."""
+    address = f"{G}/.git/config/" if "git" in typed else f"{G}/content/step_files/9999-0000-0001.zip"
+    site.answers[address] = 403
+    refused = (502, "goBILDA refused this address. Check the part number or the link.")
+    assert await refusal(library.fetch(text=typed)) == refused
+    assert await library.fetch(key=KEY) == CHANNEL_PART
+    assert await refusal(library.fetch(text=typed)) == refused and urls(site).count(address) == 1
+    site.now += 3600   # after an hour it may be asked for again
+    await refusal(library.fetch(text=typed))
+    assert urls(site).count(address) == 2
+
+
+async def test_a_refusal_of_a_known_part_or_a_list_still_gives_the_shop_its_hour(library, site):
+    site.answers[CHANNEL] = 403
+    waits = (503, "goBILDA asked the server to wait. Try again in 60 minutes.")
+    assert await refusal(library.fetch(text=CHANNEL)) == waits        # typed, but a part of the list
+    assert await refusal(library.fetch(text="9999-0000-0001")) == waits
+    site.answers[LISTS[2]] = 403
+    site.now += timedelta(days=8).total_seconds()
+    await library.keep_up()
+    assert (await refusal(library.fetch(text="REV-31-1595")))[0] == 503
+
+
+async def test_so_does_a_refusal_of_a_known_parts_usual_address(library, site):
+    """The number was typed, but the lists know it."""
+    site.answers[HUB_STEP] = 403
+    assert await refusal(library.fetch(text="REV-31-1595")) == (
+        503, "REV asked the server to wait. Try again in 60 minutes.")
 
 
 @pytest.mark.parametrize("sent, status, sentence", [
@@ -543,3 +597,54 @@ async def test_closing_ends_a_download(library, site):
         await asyncio.sleep(0)
     await asyncio.wait_for(library.close(), 5)
     assert await refusal(asking) == (503, "The server is restarting. Try again in a minute.")
+
+
+# ---- large and awkward input ----
+
+COMMENTS = b"<!-- a -->" * 40 + b"<div>Sorry, this page was not found</div>"   # 441 bytes that once stopped the server
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("page, is_one", [
+    (COMMENTS, False), (b"<!--" * 500, False), (b"<!-- a -->" * 400, False), (b" " * 5000 + b"<html>", False),
+    (b"<!-- a -->\n" * 40 + b"<!DOCTYPE html>", True), (b"\r\n <HTML lang=en>", True), (b"<!-- <html> -->", False),
+    (b"", False)])
+def test_whether_it_is_a_web_page_is_told_in_time(tmp_path, page, is_one):
+    (tmp_path / "download").write_bytes(page)
+    assert parts_module._is_web_page(tmp_path / "download") is is_one
+
+
+async def test_pages_and_lists_are_never_read_on_the_event_loop(make, site, monkeypatch):
+    readers = {}
+
+    def watched(name):
+        real = getattr(parts_module, name)
+
+        def read(*args):
+            readers.setdefault(name, set()).add(threading.current_thread() is threading.main_thread())
+            return real(*args)
+        monkeypatch.setattr(parts_module, name, read)
+    for name in ("read_sitemap", "listed", "read_page", "steps_in"):
+        watched(name)
+    library = make()
+    await library.keep_up()
+    await library.fetch(key=KEY)
+    assert readers == {name: {False} for name in ("read_sitemap", "listed", "read_page", "steps_in")}
+
+
+async def test_a_list_with_far_too_many_parts_is_not_taken(make, site, monkeypatch, caplog):
+    """All parts are in memory, and every search goes through them."""
+    monkeypatch.setattr(parts_module, "MAX_PARTS", 20)
+    library = make()
+    await library.keep_up()
+    assert [row["count"] for row in library.search("")["catalogue"]] == [0, 0]
+    assert "goBILDA's list has over 20 parts, so it was not taken." in caplog.text
+
+
+@pytest.mark.timeout(8)
+async def test_a_page_with_many_links_is_refused_in_time(library, site):
+    """Its links name no part numbers, so none of them can be suggested."""
+    site.answers[CHANNEL] = b"<h1 class=productView-title>x</h1>" + b"".join(
+        b"<a href=/content/step_files/%d.zip>" % n for n in range(20_000))
+    status, sentence = await refusal(library.fetch(key=KEY))
+    assert (status, sentence) == (400, "This goBILDA page has 200 parts. Search for the one you need.")

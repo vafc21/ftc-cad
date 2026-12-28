@@ -2,13 +2,16 @@
 upkeep, its backup, and that no test and no server on a desk ever asks the vendors."""
 import asyncio
 import hashlib
+import os
 import sqlite3
+from datetime import UTC, datetime
 
 import httpx2
 import pytest
 
 import ftccad_server.parts as parts_module
 import ftccad_server.vendor_web as vendor_web
+from ftccad_server import parts_db
 from ftccad_server.admin import main
 from test_api import serving
 from test_part_files import OTHER, STEP
@@ -79,6 +82,20 @@ async def test_two_laptops_at_once_cause_one_download(api, site):   # noqa: F811
     assert [url for _, url in site.asked] == [HUB, HUB_STEP]
 
 
+async def test_places_in_line_count_for_each_person_not_each_laptop(api, monkeypatch):
+    asked = []
+
+    async def fetch_as(key, text, person):
+        asked.append(person)
+        return {}
+    monkeypatch.setattr(api.app.state.parts, "fetch", fetch_as)
+    person(api, "Ada", "mentor", laptop="ada")
+    for laptop in ("builder", "ada", "builder"):
+        assert (await fetch(api, laptop, text="REV-31-1595")).status_code == 200
+    ids = {who["name"]: who["id"] for who in api.store.team(datetime.now(UTC))}
+    assert asked == [ids["Ben"], ids["Ada"], ids["Ben"]]
+
+
 async def test_fetching_needs_the_right_to_keep_a_version(api, site):   # noqa: F811
     answer = await fetch(api, laptop="none", key=KEY)
     assert (answer.status_code, answer.json()) == (
@@ -140,6 +157,34 @@ async def test_the_server_stops_while_a_part_is_on_its_way(tmp_path, site, monke
         answer = await waiting
     assert (answer.status_code, answer.json()) == (503, {"error": "The server is restarting. Try again in a minute."})
     assert list((tmp_path / "data" / "parts").glob(".*")) == []
+
+
+@pytest.mark.parametrize("how", ["not ours", "locked", "broken inside"])
+async def test_without_a_usable_parts_db_everything_else_works(tmp_path, monkeypatch, caplog, how):
+    """Not ours: put back from the backup with sudo, so that it is root's."""
+    if how == "not ours" and os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    monkeypatch.setattr(parts_db, "BUSY_S", 0.1)
+    path = tmp_path / "data" / "parts" / parts_db.PARTS_DB_NAME
+    parts_db.PartsDb(path)
+    held = sqlite3.connect(path, isolation_level=None)
+    if how == "not ours":
+        path.chmod(0)
+    elif how == "locked":
+        held.execute("BEGIN EXCLUSIVE")
+    else:
+        held.execute("INSERT INTO parts(key, vendor, url, name, listed, steps) VALUES ('x', 'rev', '', '', 1, '[')")
+    async with serving(tmp_path) as server:
+        person(server, "Ben", "builder", laptop="builder")
+        sentence = {"error": "The part library can't be used right now. Ask Vlad to look at the server's log."}
+        for answer in (await search(server, "builder", q="hub"), await fetch(server, text="REV-31-1595")):
+            assert (answer.status_code, answer.json()) == (503, sentence)
+        async with server.http("builder") as http:
+            assert (await http.get("/projects")).status_code == 200
+    held.close()
+    path.chmod(0o600)
+    assert f"The part library is off, because {path} can't be used" in caplog.text
+    assert [file.name for file in path.parent.iterdir() if file.name.startswith("parts-unreadable")] == []
 
 
 async def test_a_server_without_a_way_to_the_vendors_never_asks(tmp_path, monkeypatch):

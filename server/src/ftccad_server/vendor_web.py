@@ -33,7 +33,7 @@ FILE_S = 600             # for a whole file
 MAX_REDIRECTS = 3
 QUIET_S = 900            # after "too many requests" without a time
 QUIET_BOUNDS_S = (60, 86400)
-REFUSED_S = 3600         # after a 403: the website doesn't want these requests
+REFUSED_S = 3600         # after a 403: the website doesn't want these requests, or not this one
 
 
 def network() -> httpx2.AsyncBaseTransport:
@@ -43,6 +43,10 @@ def network() -> httpx2.AsyncBaseTransport:
 
 class NotThere(Exception):
     """The vendor has nothing at this address."""
+
+
+class Refused(Exception):
+    """The vendor refuses this one address, which someone typed."""
 
 
 class NoAnswer(Exception):
@@ -64,23 +68,27 @@ class VendorWeb:
         self._http = httpx2.AsyncClient(transport=transport, trust_env=False, follow_redirects=False,
                                         headers={"User-Agent": AGENT}, timeout=httpx2.Timeout(30, connect=15))
         self._turns = {vendor: asyncio.Lock() for vendor in VENDORS}
+        self._refused_until: dict[str, float] = {}   # typed addresses that got a 403
 
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def page(self, vendor: Vendor, url: str) -> bytes:
+    async def page(self, vendor: Vendor, url: str, typed: bool = False) -> bytes:
+        """`typed`: someone typed this address, or the number it is made of, and nothing here knows it. A 403 then
+        refuses only this address (Refused): anyone could close the shop for all with a link that its guard dislikes."""
         body = bytearray()
-        async with self._answer(vendor, url, PAGE_S, "gzip") as answer:
+        async with self._answer(vendor, url, PAGE_S, "gzip", typed) as answer:
             async for chunk in answer.aiter_bytes():
                 body += chunk
                 if len(body) > MAX_PAGE:
                     raise NoAnswer
         return bytes(body)
 
-    async def file(self, vendor: Vendor, url: str, path: Path) -> None:
-        """Downloads to `path`, which the caller deletes. Nothing is asked for while the disk is almost full."""
+    async def file(self, vendor: Vendor, url: str, path: Path, typed: bool = False) -> None:
+        """Downloads to `path`, which the caller deletes. Nothing is asked for while the disk is almost full. `typed`:
+        see `page`."""
         _need_room(path.parent, 0)
-        async with self._answer(vendor, url, FILE_S, "identity") as answer:
+        async with self._answer(vendor, url, FILE_S, "identity", typed) as answer:
             length = answer.headers.get("content-length", "")
             if length.isdecimal():
                 if int(length) > files.MAX_FILE_BYTES:
@@ -95,8 +103,12 @@ class VendorWeb:
                     await to_thread.run_sync(file.write, chunk)
 
     @asynccontextmanager
-    async def _answer(self, vendor: Vendor, url: str, limit_s: float, encoding: str) -> AsyncIterator[httpx2.Response]:
+    async def _answer(self, vendor: Vendor, url: str, limit_s: float, encoding: str,
+                      typed: bool) -> AsyncIterator[httpx2.Response]:
         """The vendor's 200 to a GET, with its body still to be read. Follows redirects within the vendor's pages."""
+        first = url
+        if typed and self._refused_until.get(first, 0) > self._now():
+            raise Refused
         for _ in range(1 + MAX_REDIRECTS):
             if not allowed(vendor, url):
                 raise NotThere
@@ -107,6 +119,8 @@ class VendorWeb:
                         if answer.status_code == 200:
                             yield answer
                             return
+                        if typed and answer.status_code == 403:
+                            self._refuse(vendor, first)
                         to = self._refused(vendor, answer)
                 except (httpx2.HTTPError, httpx2.InvalidURL, TimeoutError) as error:
                     log.warning("%s did not answer: %s", vendor.label, type(error).__name__)
@@ -132,6 +146,14 @@ class VendorWeb:
                 yield
             finally:
                 self._db.asked(vendor.id, self._now())
+
+    def _refuse(self, vendor: Vendor, url: str) -> None:
+        now = self._now()
+        self._refused_until = {url: until for url, until in self._refused_until.items() if until > now}
+        self._refused_until[url] = now + REFUSED_S
+        log.warning("%s answered 403 for an address that someone typed: it is not asked for again for %d s.",
+                    vendor.label, REFUSED_S)
+        raise Refused
 
     def _refused(self, vendor: Vendor, answer: httpx2.Response) -> str:
         """Where a redirect leads; raises for every other answer."""

@@ -86,3 +86,26 @@ def test_a_score_that_left_the_board_goes_but_not_most_of_them_at_once():
     assert with_scores(old, board, TODAY).models[1].scores == {}
     with pytest.raises(BoardNotRead, match="most of the scores"):
         with_scores(old, {("claude", "Claude Opus 5.6", "max"): Score(score=0.6)}, TODAY)
+
+
+# ---- large and awkward input: the time grows with its size, never faster ----
+
+TABLE = "<table><tr><th>Harness</th></tr><tr><td>"
+AWKWARD = {
+    "a cell in pieces": TABLE + f"{'a' * 50}<i>" * 150_000,
+    "a bold cell in pieces": TABLE + "<b>" + f"{'a' * 50}<i>" * 150_000,
+    "a cell of signs": TABLE + "<" * 600_000,
+    "a name that is almost one": TABLE.replace("Harness", "Model</th><th>Score</th><th>Harness") + "a (" * 700_000
+                                 + "</td><td>0.5</td><td>Codex</td></tr></table>",
+    "a long score": TABLE.replace("Harness", "Model</th><th>Score</th><th>Harness") + "GPT-6 Luna (max)</td><td>0."
+                    + "1" * 2_000_000 + "</td><td>Codex</td></tr></table>",
+    "rows": "<table>" + "<tr>" * 400_000 + "</table>",
+    "tables": "<table><tr></table>" * 100_000,
+}
+
+
+@pytest.mark.timeout(8)
+@pytest.mark.parametrize("what", list(AWKWARD))
+def test_a_large_and_awkward_page_is_refused_in_time(what):
+    with pytest.raises(BoardNotRead):
+        read_board(AWKWARD[what])

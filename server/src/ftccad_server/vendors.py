@@ -1,21 +1,29 @@
 """The two vendors of the part library, goBILDA and REV: their lists of products, their product pages, the usual
 address of a STEP file, and what someone may type to name a part. Pure: no network, no files.
 
+What a shop sends can be anything, and up to 10 MB of it. So what is kept of it has limits, and nothing here takes more
+than linear time: no text grows piece by piece without an end, and no row, link or address is gone through again for
+each other one (test_vendors.py: "large and awkward input").
+
 Both shops run on the same software. Their robots.txt (read 2026-12-13) allows product pages and the sitemap and forbids
 /search.php, /viewfile.php and the account and cart pages; `allowed` is the one rule every request goes through."""
 from __future__ import annotations
 
 import html
 import re
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import unquote, urljoin, urlsplit
 
+from .pages import read_html
 from .people import clean_label
 
 MAX_PART_NAME = 200
-MAX_ASKED = 500   # characters someone may send as a part number or link
+MAX_ASKED = 500      # characters someone may send as a part number or link
+MAX_ADDRESS = 2000   # characters of an address; a longer one is never asked for
+MAX_SLUG = 250       # of its end, which names the part: the app may send a key of 300 back (app.PartAsked)
+MAX_TEXT = 1000      # characters of a name, a number or a cell that are looked at, before they are tidied
+MAX_LINKS = 200      # STEP files of a page, and cells of a table row; the rest is passed over
 
 
 @dataclass(frozen=True)
@@ -76,6 +84,8 @@ _SLUG = re.compile(r"[A-Za-z0-9._~+-]+(?:/[A-Za-z0-9._~+-]+){0,2}")
 
 def allowed(vendor: Vendor, url: str) -> bool:
     """Whether the server may ask for this address: https, the vendor's own host, and nothing its robots.txt forbids."""
+    if len(url) > MAX_ADDRESS:
+        return False
     try:
         at = urlsplit(url)
         port = at.port
@@ -96,7 +106,7 @@ def _slug(vendor: Vendor, url: str) -> str | None:
     if not allowed(vendor, url):
         return None
     slug = urlsplit(url).path.strip("/")
-    if _SLUG.fullmatch(slug) is None or ".php" in slug or slug.startswith("content/"):
+    if len(slug) > MAX_SLUG or _SLUG.fullmatch(slug) is None or ".php" in slug or slug.startswith("content/"):
         return None
     return slug
 
@@ -111,7 +121,7 @@ def page_address(vendor: Vendor, slug: str) -> str:
 
 # ---- the sitemaps ----
 
-_LOC = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>")
+_LOC = re.compile(r"<loc>\s{0,100}([^<\s]{1,%d})\s{0,100}</loc>" % MAX_ADDRESS)
 
 
 def read_sitemap(xml: bytes) -> list[str]:
@@ -210,8 +220,7 @@ def read_page(vendor: Vendor, body: bytes) -> Page:
     their numbers on cards, so neither is taken for this part's."""
     reader = _Reader(vendor)
     try:
-        reader.feed(body.decode("utf-8", "replace"))
-        reader.close()
+        read_html(reader, body.decode("utf-8", "replace"))
     except AssertionError:   # html.parser's word for a broken declaration: what came before it counts
         pass
     name = tidy(reader.title) or None
@@ -223,6 +232,11 @@ def read_page(vendor: Vendor, body: bytes) -> Page:
         fallback = name if len(found) == 1 else f"{name} ({number or url.rpartition('/')[2]})"
         steps.append(Step(url, number, tidy(title) or fallback or ""))
     return Page(name, sku, steps) if name else Page()
+
+
+def _more(text: str, data: str) -> str:
+    """`text` with the next piece of it, up to about MAX_TEXT characters. Space before it doesn't count."""
+    return text + (data if text else data.lstrip())[:MAX_TEXT] if len(text) < MAX_TEXT else text
 
 
 class _Reader(HTMLParser):
@@ -241,15 +255,17 @@ class _Reader(HTMLParser):
         if tag == "h1" and not self.title and "productView-title" in (values.get("class") or ""):
             self._in, self._until = "title", tag
         elif "data-product-sku" in values and not self.sku:
-            self.sku = values["data-product-sku"] or ""
+            self.sku = _more("", values["data-product-sku"] or "")
             if not self.sku:   # REV writes it inside
                 self._in, self._until = "sku", tag
         elif tag == "tr":
             self._end_row()
             self._cells = []
         elif tag in ("td", "th") and self._cells is not None:
-            self._cells.append("")
-        elif tag == "a" and (url := self._step(values.get("href") or "")) is not None:
+            if len(self._cells) < MAX_LINKS:
+                self._cells.append("")
+        elif (tag == "a" and len(self.steps) + len(self._links) < MAX_LINKS
+              and (url := self._step(values.get("href") or "")) is not None):
             if self._cells:
                 self._links.append((url, len(self._cells) - 1))
             else:
@@ -263,24 +279,23 @@ class _Reader(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self._in == "title":
-            self.title += data
+            self.title = _more(self.title, data)
         elif self._in == "sku":
-            self.sku += data
+            self.sku = _more(self.sku, data)
         elif self._cells:
-            self._cells[-1] += data
+            self._cells[-1] = _more(self._cells[-1], data)
 
     def close(self) -> None:
         super().close()
         self._end_row()
 
     def _end_row(self) -> None:
-        cells = [clean_label(cell) for cell in self._cells or ()]
-        with_links = {cell for _, cell in self._links}
-        for url, _ in self._links:
-            number = self._number_in(url)
-            names: Iterator[str] = (cell for at, cell in enumerate(cells)
-                                    if cell and at not in with_links and _number(self.vendor, cell) is None)
-            self.steps.setdefault(url, (next(names, ""), number))
+        if self._links:
+            with_links = {cell for _, cell in self._links}
+            cells = (clean_label(cell) for at, cell in enumerate(self._cells or ()) if at not in with_links)
+            name = next((cell for cell in cells if cell and _number(self.vendor, cell) is None), "")
+            for url, _ in self._links:
+                self.steps.setdefault(url, (name, self._number_in(url)))
         self._cells, self._links = None, []
 
     def _number_in(self, url: str) -> str | None:
@@ -288,6 +303,8 @@ class _Reader(HTMLParser):
 
     def _step(self, href: str) -> str | None:
         """The address of a STEP file of this vendor, always written the same way; None for any other link."""
+        if len(href) > MAX_ADDRESS:
+            return None
         try:
             url = urljoin(self.vendor.home + "/", href.strip())
         except ValueError:

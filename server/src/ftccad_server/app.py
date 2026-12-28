@@ -34,7 +34,7 @@ from .hub import Hub
 from .jobs import BROKEN, Jobs, Refused
 from .launch import Launcher
 from .models import load_models, with_new_scores
-from .parts import PartLibrary, PartRefused
+from .parts import NoPartLibrary, PartLibrary, PartRefused, open_library
 from .protocol import (
     BadMessage, ErrorMsg, JobDismiss, JobStart, JobStop, MeMsg, ServerMessage, Text, ToolResult, dump, parse_client,
 )
@@ -251,7 +251,7 @@ def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
     app.state.store, app.state.hub, app.state.tools, app.state.jobs, app.state.usage = store, hub, tools, jobs, usage
     app.state.share = share
     app.state.files = files = FileStore(settings.files_dir)
-    app.state.parts = parts = PartLibrary(settings.parts_dir, files, vendors)
+    app.state.parts = parts = open_library(settings.parts_dir, files, vendors)
     app.add_middleware(_Gate, store=store)
     _add_error_answers(app)
     _add_routes(app, store, hub, jobs, usage, share, files)
@@ -599,7 +599,7 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
         return None
 
 
-def _add_part_routes(app: FastAPI, parts: PartLibrary) -> None:
+def _add_part_routes(app: FastAPI, parts: PartLibrary | NoPartLibrary) -> None:
     @app.get("/parts/search")
     async def search_parts(q: Annotated[str, Query(max_length=500)] = "", vendor: Literal["gobilda", "rev"] | None = None,
                            limit: Annotated[int, Query(ge=1, le=100)] = 50):
@@ -613,7 +613,7 @@ def _add_part_routes(app: FastAPI, parts: PartLibrary) -> None:
         position = request.state.caller.position
         if not people.may(position, "keep"):
             raise _Refused(BRING_PARTS.format(people.SCREEN_WORDS[position]))
-        return await parts.fetch(body.key, body.text)
+        return await parts.fetch(body.key, body.text, request.state.caller.person_id)
 
 
 class _Refused(HTTPException):

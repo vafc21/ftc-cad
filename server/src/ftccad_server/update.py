@@ -87,6 +87,9 @@ class Update:
             except NotGenuine as error:
                 self.failed = True
                 self._say(f"{error}, so it was not used")
+            except OSError as error:   # a full disk, most likely; the server is back by now
+                self.failed = True
+                self._say(f"A file could not be written or read: {error.strerror}")
         return self._end("Nothing new.")
 
     def _end_what_was_cut_off(self) -> None:
@@ -110,9 +113,13 @@ class Update:
         self.said.append(text if text.endswith(".") else text + ".")
 
     def _end(self, otherwise: str) -> int:
+        if self.places.start.exists():   # recover has left it there
+            self.failed = True
+            self._say("The server did not start again. That is tried once more now, and every night. See: "
+                      "journalctl -u ftccad-server -e")
         self.state |= {"at": _now(), "said": " ".join(self.said) or otherwise}
+        print(self.state["said"], flush=True)   # first: a full disk can keep it from being saved
         self._save_state()
-        print(self.state["said"], flush=True)
         return 1 if self.failed else 0
 
     def _save_state(self) -> None:
@@ -151,7 +158,9 @@ class Update:
         except Trouble as why:
             here, silent = None, why
         if here is not None and (new := newer(here, listed)):   # the names mean newer models without a new program
-            return self._change("claude", now, listed, new)
+            if not self._waits("names"):
+                return self._change("claude", now, listed, new)
+            here = listed   # what they mean now did not pass, so a newer program is measured by the list
         with tempfile.TemporaryDirectory(prefix=".new-", dir=self._clean_claude_folder()) as work:
             newest = latest(Path(work), self.releases_url)
             if number(newest) <= number(installed):
@@ -293,7 +302,8 @@ class Update:
             doctor.insert(0, "--live")
         installed = self.installed_claude()
         what = _and([entries[id].label for id in new]) if new else f"Claude Code {version}"
-        key = "claude" if cli == "claude" else next(iter(new.values()))   # what a failed try is remembered by
+        # What a failed try is remembered by. A newer program is another try than the installed one's new names.
+        key = next(iter(new.values())) if cli == "codex" else "names" if version is None else "claude"
         done = [f"{entries[id].label} replaced {before[id]}" for id in new]
         if version is not None:
             done.append(f"Claude Code {version} replaced {installed}" + ("" if new else ", which no longer answered"))
@@ -474,16 +484,17 @@ def main(argv: Sequence[str] | None = None, update: Update | None = None) -> int
         if args.check:
             return update.check()
         if args.recover == "server":   # just before the server starts
-            if is_settled(places):
-                places.note.unlink(missing_ok=True)
+            if is_settled(places):   # looked at without the lock, so nothing may be changed here
                 return 0
             with lock(places):
-                recover(places, start=False)
-            print("The last update was cut off before its checks had ended, so the old version is back.")
+                if recover(places, start=False):
+                    print("The last update was cut off before its checks had ended, so the old version is back.")
             return 0
         if args.recover == "all":      # after the nightly run, however it ended
             with lock(places):
                 recover(places, start=True)
+            if places.start.exists():   # no failure: an install, which asks this too, may be what helps
+                print("The server did not start. See: journalctl -u ftccad-server -e", file=sys.stderr)
             return 0
         if not args.nightly:
             return by_hand(places)

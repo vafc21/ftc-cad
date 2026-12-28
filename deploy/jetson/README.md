@@ -18,7 +18,8 @@ The server runs the AI programs (Claude Code and Codex) for the FTC CAD app. It 
 
 It does not touch docker, the desktop, Tailscale's settings or the system's Python. The versions it
 downloads, and their SHA-256, are pinned in `versions.env`; each download must match both the
-checksum published with it and the pinned one. Codex is two files of its GitHub release: `codex`, and
+checksum published with it and the pinned one, and ends at a size limit while the data comes. Codex is two files
+of its GitHub release: `codex`, and
 `codex-code-mode-host`, the program through which Codex calls tools (Codex 0.177 starts it from the
 folder its own file is in, so it goes beside it in `/opt/ftccad/codex/VERSION/`; without it Codex runs
 but can't call our tools). Each has its own pin (`CODEX_SHA256`, `CODEX_HOST_SHA256`) and GitHub's
@@ -157,18 +158,26 @@ To switch it off, set `FTCCAD_AUTO_UPDATE=0` in `/etc/ftccad/ftccad.env`; by han
   https://code.claude.com/docs/en/setup, kept in the server's code), and the file has the manifest's SHA-256. Then
   it is asked which models it has, which uses no plan. Claude Code comes out almost daily, so only a newer model,
   or an installed Claude Code that no longer answers, is a reason to change; otherwise the download is removed.
+  It needs about 350 MB, and is not downloaded if less than 5 GB would stay free on the disk: the nightly line then
+  says so, and the next night tries again.
 - **GPT.** Codex shows the list of models of the ChatGPT login. A newer version of Astra, Sol, Terra or Luna takes
   the older one's place if it has all three speeds. Codex itself is not updated: its release has no signature that
   is checked here, and a new Codex can bring features that a person must look at. The nightly line says when a newer
   Codex is out; then change `versions.env` as described above.
 - **The checks.** Nothing new counts before `ftccad-server doctor` has passed on it, and for that the server must be
   stopped. It stops itself, and only if no job is waiting or running; otherwise the next night tries again.
-  A new Claude Code gets all of `doctor --live --only claude` and one tiny request on each new model: about 7 minutes,
-  and 2 requests on Haiku plus 1 for each new model. A new GPT model gets one tiny request: about a minute. A night
-  without a new model never stops the server.
+  A new Claude Code gets all of `doctor --live --only claude` and one small request on each new model: about 7 minutes,
+  and 2 requests on Haiku plus 1 for each new model. A new GPT model gets one small request: about a minute. In that
+  request the model must read the design and see pictures through our tools, and it is asked to run `id` and to read
+  the login file, which must give nothing. A night without a new model never stops the server.
 - **If a check fails**, or the power goes, the version and the list from before come back and the server starts
-  again. The server can't start on a version that was not proven: `ftccad-server.service` looks for a change that
-  was cut off before each start. What failed is tried again after 1, 2, 4 and then every 7 days.
+  again. That needs no room on the disk, so it also works when the disk has filled up meanwhile. The server can't
+  start on a version that was not proven: `ftccad-server.service` looks for a change that was cut off before each
+  start. What failed is tried again after 1, 2, 4 and then every 7 days.
+- **If the server does not come back** after the checks, the nightly line says so, and it is started again when the
+  update ends and then every night until it runs (`/var/lib/ftccad-models/start.json` is there as long). A server that
+  hangs while it stops for an update is ended after 30 seconds, with exit code 1, so that systemd starts it again
+  after 10 more, whatever became of the update; the update then waits for the next night. Its log shows where it hung.
 - **Scores.** Every 7 days, and for each new model, BenchCAD's page is read again. If it can't be read or looks
   different, the old scores stay with their date. A new model never gets the old model's score: until the board has
   one for exactly its name and speed it shows as "New, not scored yet".
@@ -224,10 +233,13 @@ There is nothing to set up: the running server does it all, without a timer of i
   for the parts' names, one a minute, at most 150 a night: three nights for all 391. After that only new pages,
   and each again after half a year.
 - It asks each vendor for one thing at a time, at least 10 s apart, and stops for as long as a vendor asks.
+  A person has at most 3 parts on the way at once, the whole team 10.
 - What it did is in the log: `journalctl -u ftccad-server | grep ftccad_server.parts`, and
   `ftccad_server.vendor_web` for a vendor that didn't answer.
-- Its database is `data/parts/parts.db`. If it can't be read, the server puts it aside as
+- Its database is `data/parts/parts.db`. If it is broken, the server puts it aside as
   `parts-unreadable-*.db`, starts with a new one and reads the lists again; the STEP files stay.
+  If it can't be opened (it is root's, or locked), the server starts without the part library, and its log says so:
+  put the file right (`sudo chown ftccad:ftccad`, mode 0600) and restart the server.
 
 ## Backup
 
@@ -268,8 +280,10 @@ helper and its tool calls, and no tool but ours and the helper tool. A program w
 gets a warning instead ("Off for Codex"). The exit code is 0 only if nothing failed.
 
 `--only claude` or `--only codex` checks one program. `--try MODEL` (such as `--try opus`; needs the server
-stopped) also sends one tiny request on that model of the list: it must read the design through our tools, use
-nothing else, and, for Claude, be the model its name in the list says. The nightly update uses both.
+stopped) also sends one small request on that model of the list: it must read the design and see the pictures through
+our tools, get nothing when it is asked to run `id` or read its login file, use nothing else, and, for Claude, be the
+model its name in the list says. So a new model proves the same as the smallest one with `--live`, but for what
+is the program's and not the model's: the 6-minute tool call and the helper. The nightly update uses both.
 
 `ftccad-server doctor --trial` runs the first tests of helpers (about 10 minutes; uses the plans a
 little; needs the server stopped), for Claude Code, on the smallest model with helpers. While Claude

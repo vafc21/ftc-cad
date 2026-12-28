@@ -490,11 +490,24 @@ def test_an_install_waits_for_an_update_that_is_at_work(places, jetson):
     assert "flock -n 9" in jetson["log"].read_text()
 
 
-def test_an_install_first_puts_back_an_update_that_was_cut_off(places, jetson):
+@pytest.mark.parametrize("before", [None, 0o644])
+def test_an_install_leaves_a_lock_that_only_root_can_open(places, jetson, before):
+    lock = places["paths"]["MODELS_STATE"] / "lock"
+    lock.parent.mkdir(parents=True)
+    if before is not None:
+        lock.touch(before)
+    (jetson["stubs"] / "flock").write_text("#!/bin/bash\nexit 0\n")
+    (jetson["stubs"] / "chmod").write_text("#!/bin/bash\nexec /bin/chmod \"$@\"\n")
+    run_install(places, jetson, root=True)
+    assert lock.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("note", ["switch.json", "start.json"])
+def test_an_install_first_puts_back_an_update_that_was_cut_off(places, jetson, note):
     state, venv = places["paths"]["MODELS_STATE"], places["paths"]["OPT"] / "venv" / "bin"
     state.mkdir(parents=True)
     venv.mkdir(parents=True)
-    (state / "switch.json").write_text("{}")
+    (state / note).write_text("{}")
     (venv / "python").write_text(f'#!/bin/bash\necho "python $*" >> "{jetson["log"]}"\nexit 1\n')
     (venv / "python").chmod(0o755)
     result, _ = run_install(places, jetson, "--plan")
@@ -644,6 +657,17 @@ if codex_ok; then echo "ok after"; fi
                             env={"PATH": jetson["path"], "HOME": "/nonexistent", "LANG": "C"}, cwd="/")
     calls = jetson["log"].read_text().splitlines() if jetson["log"].exists() else []
     return result, calls
+
+
+def test_every_download_of_install_sh_stops_at_its_limit(release, jetson):
+    script = text("install.sh")
+    assert re.findall(r"(?m)^(?!#).*\bcurl -.*$", script) == [re.search(r"(?m)^ +curl -fsSL .*$", script).group()]
+    (jetson["stubs"] / "curl").write_text("#!/bin/bash\nhead -c 9000000 /dev/zero\n")
+    file = release["tmp"] / "file"
+    harness = f"set -euo pipefail\n{install_functions()}\ndownload https://example.com/x '{file}' "
+    for limit, code in ((2, 23), (9, 0), ("", 0)):
+        result = subprocess.run(["bash", "-c", harness + str(limit)], env={"PATH": jetson["path"], "LANG": "C"})
+        assert (result.returncode == 0) is (code == 0) and file.stat().st_size == (2_000_000 if code else 9_000_000)
 
 
 def test_codex_and_its_tool_host_come_from_the_release_checked_and_owned_by_root(release, jetson):
