@@ -506,5 +506,4 @@ async def test_closing_ends_a_download(library, site):
     while ZIP not in urls(site):
         await asyncio.sleep(0)
     await asyncio.wait_for(library.close(), 5)
-    with pytest.raises((asyncio.CancelledError, PartRefused)):
-        await asking
+    assert await refusal(asking) == (503, "The server is restarting. Try again in a minute.")

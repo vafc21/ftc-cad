@@ -239,7 +239,7 @@ async def test_bad_hash_strings_are_400(api, bad):
         assert (got.status_code, got.json()) == (400, NOT_A_HASH)
         assert (await http.head(f"/files/{bad}")).status_code == 400
     assert stored(api) == []
-    others = {path.name for path in api.settings.data_dir.iterdir()} - {"files"}
+    others = {path.name for path in api.settings.data_dir.iterdir()} - {"files", "parts"}   # parts: the part library's
     assert all(name.startswith("ftccad.db") for name in others), others   # the database and its journal only
 
 

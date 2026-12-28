@@ -36,6 +36,11 @@ QUIET_BOUNDS_S = (60, 86400)
 REFUSED_S = 3600         # after a 403: the website doesn't want these requests
 
 
+def network() -> httpx2.AsyncBaseTransport:
+    """The real way to the vendors. Only `ftccad-server serve` uses it."""
+    return httpx2.AsyncHTTPTransport(trust_env=False)
+
+
 class NotThere(Exception):
     """The vendor has nothing at this address."""
 

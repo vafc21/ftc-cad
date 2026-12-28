@@ -70,6 +70,11 @@ class Settings:
         """The file store: imported STEP files, once per SHA-256."""
         return files_dir_of(self.data_dir)
 
+    @property
+    def parts_dir(self) -> Path:
+        """The part library's own database (parts.db), and downloads while they are checked."""
+        return parts_dir_of(self.data_dir)
+
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
         data_dir = data_dir_from_env(env)
@@ -96,6 +101,11 @@ def data_dir_from_env(env: Mapping[str, str]) -> Path:
 def files_dir_of(data_dir: Path) -> Path:
     """The file store in a data folder."""
     return data_dir / "files"
+
+
+def parts_dir_of(data_dir: Path) -> Path:
+    """The part library's folder in a data folder."""
+    return data_dir / "parts"
 
 
 def mcp_port_from_env(env: Mapping[str, str]) -> int:

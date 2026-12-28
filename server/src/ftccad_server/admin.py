@@ -19,9 +19,10 @@ from pathlib import Path
 
 from . import people
 from .adapters import Adapter, ClaudeAdapter, CodexAdapter
-from .config import DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env, files_dir_of
+from .config import DB_NAME, ConfigError, Settings, backup_dir_from_env, data_dir_from_env, files_dir_of, parts_dir_of
 from .files import backup_files
 from .launch import Launcher, sudo_launcher
+from .parts_db import PARTS_DB_NAME, backup_parts
 from .protocol import clean_text
 from .share import ShareBook, _starts_again, shown
 from .store import CLIS, JETSON, LayoutNotKnown, NameInUse, Store, TeamRefused, backup_database
@@ -49,8 +50,8 @@ def _set_up_logging() -> None:
     logging.getLogger("ftccad_server").setLevel(logging.INFO)
 
 
-def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher) -> None:
-    """Runs until Ctrl+C or SIGTERM."""
+def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher, vendors=None) -> None:
+    """Runs until Ctrl+C or SIGTERM. `vendors`: see app.create_app."""
     _set_up_logging()   # before the app is built
     from .app import create_app, serve   # not needed, and slow to load, for the other commands
 
@@ -58,7 +59,7 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
         stop = asyncio.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             asyncio.get_running_loop().add_signal_handler(sig, stop.set)
-        app = create_app(settings, adapters, launch)
+        app = create_app(settings, adapters, launch, vendors)
         if note := app.state.store.upgrade_note:   # this start took the database to a new layout
             log.info(note)
         await serve(app, settings, stop)
@@ -449,7 +450,9 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
             if settings.mcp_port != MCP_PORT:   # run-cli gives the programs our tools only there (R69)
                 raise ConfigError(f"FTCCAD_MCP_PORT must be {MCP_PORT}: run-cli always gives the AI programs "
                                   f"our tools on that port.")
-            run_server(settings, {"claude": ClaudeAdapter(), "codex": CodexAdapter(settings.mcp_port)}, sudo_launcher())
+            from .vendor_web import network
+            run_server(settings, {"claude": ClaudeAdapter(), "codex": CodexAdapter(settings.mcp_port)}, sudo_launcher(),
+                       vendors=network())
             return 0
         if args.command == "doctor":
             from . import doctor
@@ -471,6 +474,12 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
                 copied = backup_files(files_dir_of(db_path.parent), folder / "files")
             except OSError as error:
                 print(f"The database was saved, but the STEP files could not be copied: {error}", file=sys.stderr)
+                return 1
+            try:
+                backup_parts(parts_dir_of(db_path.parent) / PARTS_DB_NAME, folder)
+            except (OSError, sqlite3.Error) as error:
+                print(f"The database and the STEP files were saved, but the part library's list could not be copied: "
+                      f"{error}", file=sys.stderr)
                 return 1
             if copied:
                 print(f"Copied {copied} new file{'' if copied == 1 else 's'} to {folder / 'files'}.")

@@ -14,8 +14,9 @@ import time
 from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
+import httpx2
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
@@ -33,6 +34,7 @@ from .hub import Hub
 from .jobs import BROKEN, Jobs, Refused
 from .launch import Launcher
 from .models import load_models
+from .parts import PartLibrary, PartRefused
 from .protocol import (
     BadMessage, ErrorMsg, JobDismiss, JobStart, JobStop, MeMsg, ServerMessage, Text, ToolResult, dump, parse_client,
 )
@@ -61,6 +63,7 @@ AI_ON = "Only Vlad can switch the AI on, on the Jetson."   # the store's sentenc
 NOT_THIS_JOB = "That job is not from this project and laptop."
 FILE_NOT_SENT = "The robot's STEP file isn't on the server yet. Press Keep again to send it."
 NO_SUBSYSTEM = "A placed subsystem version isn't on the server."
+BRING_PARTS = "Builders and up can bring in parts. Your position: {}."
 
 PLAIN = {404: "There is nothing at this address.", 405: "This address can't do that."}
 
@@ -220,8 +223,22 @@ class JoinBody(_Body):
         return self
 
 
-def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher) -> FastAPI:
-    """The public app. `serve` runs it together with the MCP app in `app.state.tools`."""
+class PartAsked(_Body):
+    """Exactly one of the two: a part's key from a search, or a part number or product link as typed."""
+    key: Annotated[Text, Field(max_length=300)] | None = None
+    text: Annotated[Text, Field(max_length=500)] | None = None
+
+    @model_validator(mode="after")
+    def _one(self) -> PartAsked:
+        if (self.key is None) == (self.text is None):
+            raise ValueError("send a key or a text")
+        return self
+
+
+def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher,
+               vendors: httpx2.AsyncBaseTransport | None = None) -> FastAPI:
+    """The public app. `serve` runs it together with the MCP app in `app.state.tools`. `vendors`: the way to goBILDA's
+    and REV's websites; without one the part library asks nobody."""
     store = Store(settings.db_path, STORE_WAIT_S)
     hub = Hub(settings.laptop_wait_s)
     tools = ToolServer(hub)
@@ -234,9 +251,11 @@ def create_app(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
     app.state.store, app.state.hub, app.state.tools, app.state.jobs, app.state.usage = store, hub, tools, jobs, usage
     app.state.share = share
     app.state.files = files = FileStore(settings.files_dir)
+    app.state.parts = parts = PartLibrary(settings.parts_dir, files, vendors)
     app.add_middleware(_Gate, store=store)
     _add_error_answers(app)
     _add_routes(app, store, hub, jobs, usage, share, files)
+    _add_part_routes(app, parts)
     return app
 
 
@@ -271,6 +290,10 @@ def _add_error_answers(app: FastAPI) -> None:
         if refused.status in (411, 413):
             answer.headers["connection"] = "close"
         return answer
+
+    @app.exception_handler(PartRefused)
+    async def part_refused(request: Request, refused: PartRefused) -> JSONResponse:
+        return _error(refused.status, str(refused))
 
     @app.exception_handler(NotFound)
     async def not_found(request: Request, error: NotFound) -> JSONResponse:
@@ -575,6 +598,23 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
         return None
 
 
+def _add_part_routes(app: FastAPI, parts: PartLibrary) -> None:
+    @app.get("/parts/search")
+    async def search_parts(q: Annotated[str, Query(max_length=200)] = "", vendor: Literal["gobilda", "rev"] | None = None,
+                           limit: Annotated[int, Query(ge=1, le=100)] = 50):
+        """Both vendors' whole catalogues; without words, the parts that are here. Never waits for a vendor."""
+        return parts.search(q, vendor, limit)
+
+    @app.post("/parts/fetch")
+    async def fetch_part(body: PartAsked, request: Request):
+        """Brings a part's STEP file into the file store, once; GET /files/{sha256} gives it to every laptop. It adds
+        to what the team keeps, so it needs the right to keep a version."""
+        position = request.state.caller.position
+        if not people.may(position, "keep"):
+            raise _Refused(BRING_PARTS.format(people.SCREEN_WORDS[position]))
+        return await parts.fetch(body.key, body.text)
+
+
 class _Refused(HTTPException):
     """A right this caller's position lacks: 403 with people.refusal's sentence."""
 
@@ -677,11 +717,14 @@ async def serve(app: FastAPI, settings: Settings, stop: asyncio.Event) -> None:
     log.info("The server is running on %s, port %d.", settings.public_host, settings.public_port)
     stopped = asyncio.create_task(stop.wait())
     checking = asyncio.create_task(_stop_jobs_of_removed(app.state.store, app.state.jobs))
+    parts = asyncio.create_task(app.state.parts.run())
     try:
         await asyncio.wait([stopped, *running], return_when=asyncio.FIRST_COMPLETED)
     finally:
         stopped.cancel()
         checking.cancel()
+        parts.cancel()
+        await app.state.parts.close()
         # First: an AI program keeps a connection to the MCP port open.
         await asyncio.gather(app.state.jobs.close(), app.state.usage.close())
         await app.state.share.close()   # after the jobs: their ends start its timers

@@ -140,7 +140,7 @@ def test_doctor_runs_the_checks_and_gives_their_exit_code(env, capsys, monkeypat
 def test_serve_starts_the_programs_through_sudo(env, monkeypatch):
     import ftccad_server.admin as admin
     seen = {}
-    monkeypatch.setattr(admin, "run_server", lambda settings, adapters, launch: seen.update(launch=launch))
+    monkeypatch.setattr(admin, "run_server", lambda settings, adapters, launch, vendors: seen.update(launch=launch))
     assert main(["serve"], {**env, "FTCCAD_PUBLIC_HOST": "127.0.0.1"}) == 0
     assert seen["launch"].__qualname__.startswith("sudo_launcher.")
 

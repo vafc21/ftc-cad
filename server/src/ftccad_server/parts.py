@@ -24,7 +24,7 @@ from starlette.concurrency import iterate_in_threadpool
 from .files import FULL, FileRefused, FileStore
 from .part_files import NotStep, TooBig, steps_in
 from .part_search import Entry, search
-from .parts_db import Kept, Part, PartsDb
+from .parts_db import PARTS_DB_NAME, Kept, Part, PartsDb
 from .vendor_web import NoAnswer, NotThere, Quiet, VendorWeb
 from .vendors import (
     REV, VENDORS, Listed, Page, Vendor, key_of, listed, page_address, read_asked, read_page, read_sitemap,
@@ -65,7 +65,7 @@ class PartLibrary:
         """`transport`: the way to the vendors. Without one (the tests, a server on a desk) nothing is ever asked for,
         and only what is here can be found and used."""
         self.folder = Path(folder)
-        self.db = PartsDb(self.folder / "parts.db")
+        self.db = PartsDb(self.folder / PARTS_DB_NAME)
         for part in self.folder.glob(".*.part"):   # a download that a power cut broke off
             part.unlink(missing_ok=True)
         self._files, self._now = files, now
@@ -111,6 +111,8 @@ class PartLibrary:
             task = self._bringing[name] = asyncio.create_task(self._bring(vendor, part, sku, slug))
             task.add_done_callback(lambda done: self._brought(name, done))
         done, _ = await asyncio.wait({task}, timeout=WAIT_S)
+        if task.cancelled():
+            raise PartRefused(503, "The server is restarting. Try again in a minute.")
         if not done:
             raise PartRefused(504, f"{vendor.label} is slow right now. The server goes on with this part: "
                                    "try again in a minute.")

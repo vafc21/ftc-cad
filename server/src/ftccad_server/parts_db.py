@@ -18,6 +18,7 @@ from .vendors import Listed, Page
 
 log = logging.getLogger(__name__)
 
+PARTS_DB_NAME = "parts.db"
 LAYOUT = 1
 BUSY_S = 5
 
@@ -277,4 +278,4 @@ def backup_parts(path: Path, folder: Path) -> None:
         return
     folder = Path(folder)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _checked_copy(Path(path), folder / "parts.db")
+    _checked_copy(Path(path), folder / PARTS_DB_NAME)
