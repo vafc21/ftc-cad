@@ -31,18 +31,21 @@ const SHA = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 const PROJECT = "0b7e9c3a-52d1-4f8e-a6b4-7c2d9e1f3a85";
 const PLAIN = { kind: "internal", message: "Something went wrong in the app. Try again.", line: null };
 const REPORT: FileReport = {
+  kind: "step",
   units: "mm",
+  units_from: "file",
   total_size: [100, 60, 30],
   solids: 3,
   parts: [{ name: "Wheel", size: [40, 40, 10], count: 2 }],
   parts_cut: 0,
+  mesh: null,
 };
 
 beforeEach(() => void invoke.mockReset());
 
 test("the stage words are the spec's", () => {
   expect(STAGE_WORDS).toEqual({
-    read: "Reading the STEP file",
+    read: "Reading the file",
     save: "Saving a fast copy",
     model: "Making the 3D model",
     open: "Opening the robot's fast copy",
@@ -176,9 +179,9 @@ test("a second convert or placed run of the same thing joins the one that runs",
 });
 
 test("errors become EngineErrors", async () => {
-  const notStep = { kind: "not_step", message: "This isn't a STEP file.", line: null };
-  invoke.mockRejectedValue(notStep);
-  await expect(convertRobotFile(PROJECT, SHA, () => {})).rejects.toEqual(notStep);
+  const notCad = { kind: "not_cad", message: "This isn't a CAD file the app can read.", line: null };
+  invoke.mockRejectedValue(notCad);
+  await expect(convertRobotFile(PROJECT, SHA, () => {})).rejects.toEqual(notCad);
   const unreachable = { kind: "server", message: "The server can't be reached.", line: null };
   invoke.mockRejectedValue(unreachable);
   await expect(uploadFile(SHA, () => {})).rejects.toEqual(unreachable);

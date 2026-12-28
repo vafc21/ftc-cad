@@ -4,6 +4,9 @@ import { Icon } from "./Icons";
 /** The note of a project whose change waits for Keep or Undo. */
 export const CHANGE_READY = "change ready";
 
+/** Beside "Start from a CAD file", also on the first screen. */
+export const START_HELP = "A robot project from a STEP, IGES, STL, OBJ, 3MF or other CAD file. You can also drop the file on this window.";
+
 interface Props {
   title: string;
   /** Such as "version 3". */
@@ -23,9 +26,9 @@ interface Props {
   onCreated?: () => void;
   /** Why this person's position can't make a project, or `null`. */
   whyNotCreate?: string | null;
-  /** Asks for a STEP file and makes a robot project of it. Returns what is wrong, in words. */
-  onNewRobot: () => Promise<string | null>;
-  /** Why this person's position can't make a robot project, or `null`. */
+  /** Asks for CAD files and starts a robot project from them. Resolves once they are picked, or not. */
+  onNewRobot: () => Promise<void>;
+  /** Why no robot project can be started now, or `null`: this person's position, or another start. */
   whyNotNewRobot: string | null;
 }
 
@@ -71,10 +74,9 @@ export function ProjectMenu(props: Props) {
   async function newRobot() {
     if (cannotMakeRobot) return;
     setIsMakingRobot(true);
-    const problem = await onNewRobot();
+    await onNewRobot();
     setIsMakingRobot(false);
-    setProblem(problem);
-    if (problem === null) menu.current?.hidePopover();
+    menu.current?.hidePopover();
   }
 
   /** Changes that wait in projects that are not open, which the user would not see. */
@@ -158,18 +160,23 @@ export function ProjectMenu(props: Props) {
           </p>
         )}
         <button type="button" className="new-robot" aria-disabled={cannotMakeRobot || undefined}
-          aria-describedby={robotReason ?? undefined} onClick={() => void newRobot()}>
-          <Icon name="import" />New robot from a STEP file
+          aria-describedby={robotReason ?? "new-robot-help"} onClick={() => void newRobot()}>
+          <Icon name="import" />Start from a CAD file
         </button>
+        {!cannotMakeRobot && (
+          <p className="quiet" id="new-robot-help">
+            {START_HELP}
+          </p>
+        )}
         {whyNotNewRobot && (
           <p className="quiet" id="new-robot-why">
             {whyNotNewRobot}
           </p>
         )}
-        {/* The file dialog is open, then the robot is made. */}
+        {/* The file dialog is open. */}
         {isMakingRobot && (
           <p className="quiet" id="new-robot-making">
-            Import a STEP file
+            Pick a CAD file
           </p>
         )}
         {problem && (

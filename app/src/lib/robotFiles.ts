@@ -1,5 +1,5 @@
 /**
- * Imported STEP files on this laptop and on the server, and the engine's work for robots. The work is done in
+ * Imported CAD files on this laptop and on the server, and the engine's work for robots. The work is done in
  * src-tauri/src/robot.rs (file store, convert, placed subsystems, export) and transfer.rs (to and from the
  * server). Every function rejects with an `EngineError`.
  */
@@ -11,7 +11,7 @@ export type Stage = "read" | "save" | "model" | "open" | "place" | "write";
 
 /** What the screen says during each stage, and while a file is copied before its convert. */
 export const STAGE_WORDS: Record<Stage | "copying", string> = {
-  read: "Reading the STEP file",
+  read: "Reading the file",
   save: "Saving a fast copy",
   model: "Making the 3D model",
   open: "Opening the robot's fast copy",
@@ -20,14 +20,23 @@ export const STAGE_WORDS: Record<Stage | "copying", string> = {
   copying: "Copying the file",
 };
 
-/** What the engine measured of an imported file. Sizes in mm; `units` is the file's own ("mm", "in", ...). */
+/** The units that a file without its own can be read in. */
+export type Unit = "mm" | "in" | "m";
+
+/** What the engine measured of an imported file. Sizes in mm; `units` is what it was read in ("mm", "in", ...). */
 export interface FileReport {
+  /** What the file is, also in a zip: "step", "iges", "brep", "stl", "obj", "3mf" or "glb". */
+  kind: string;
   units: string;
+  /** "file": it says them. "assumed": it says none. "standard": its format has only these. "picked": by the user. */
+  units_from: string;
   total_size: Vec3;
   solids: number;
   parts: { name: string; size: Vec3; count: number }[];
   /** Parts left out of `parts`, which is cut short. */
   parts_cut: number;
+  /** Only for a file of triangles. `left_out`: why it can't go into an exported STEP file, "open" or "big". */
+  mesh: { triangles: number; left_out: string | null } | null;
 }
 
 /** A file copied into this laptop's store. `wasNew`: it was not there before this import. */
@@ -39,7 +48,7 @@ export interface Imported {
   wasNew: boolean;
 }
 
-/** "ready": converted by this engine. "stored": only the STEP file. "missing": not on this laptop. */
+/** "ready": converted by this engine. "stored": only the file itself. "missing": not on this laptop. */
 export type FileState = "ready" | "stored" | "missing";
 
 export interface Progress {
@@ -117,10 +126,16 @@ const placing = shared<ArrayBuffer, never>(new Map());
 /** Copies the file into the store, hashing it on the way. Over 500 MB or not readable: refused. */
 export const importRobotFile = (path: string): Promise<Imported> => command("import_robot_file", { path });
 
+/**
+ * Makes a new file of a stored one, which every laptop reads in `unit`. `null`: as if nobody had picked any, so the
+ * file as it was imported. (The robot's list and the server know a file only by its bytes, so the choice is in them.)
+ */
+export const robotFileInUnits = (sha256: string, unit: Unit | null): Promise<Imported> => command("robot_file_in_units", { sha256, unit });
+
 export const robotFileState = (sha256: string): Promise<FileState> => command("robot_file_state", { sha256 });
 
 /**
- * Reads the STEP once and keeps a fast copy, a 3D model and a report. Up to 15 minutes. Aborting `signal` stops
+ * Reads the file once and keeps a fast copy, a 3D model and a report. Up to 15 minutes. Aborting `signal` stops
  * it, unless another ask for the same file still wants it; it then rejects with kind "cancelled".
  */
 export const convertRobotFile = (
@@ -177,7 +192,7 @@ export const exportRobot = (
 /** Stops the convert or export with this cancel id, whether it runs, waits, or is still on its way. Designs go on. */
 export const cancelEngine = (id: string): Promise<void> => command("cancel_engine", { id });
 
-/** Removes the STEP file and what was made of it from this laptop. */
+/** Removes the file and what was made of it from this laptop. */
 export const forgetRobotFile = (sha256: string): Promise<void> => command("forget_robot_file", { sha256 });
 
 export const serverHasFile = (sha256: string): Promise<boolean> => command("server_has_file", { sha256 });

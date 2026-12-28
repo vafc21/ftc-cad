@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { EngineError } from "../lib/engine";
+import { isMesh, unitsOf } from "../lib/cadFiles";
 import { count, digits, sides } from "../lib/format";
 import { LIMIT_DEG, LIMIT_MM, type RobotItem, type Vec3, itemName } from "../lib/robot";
-import { STAGE_WORDS } from "../lib/robotFiles";
+import { type FileReport, STAGE_WORDS, type Unit } from "../lib/robotFiles";
 import type { ProjectInfo } from "../lib/serverClient";
 import type { ItemView } from "../state/robot";
 import { Icon } from "./Icons";
@@ -93,6 +94,7 @@ export function RobotItems({ name, items, views, refused, projects, picked, why,
                   <span className="dimensions">
                     <span className="for-readers"> · </span>
                     {sides(size)} mm
+                    {view?.step === "shown" && view.report && isMesh(view.report) && " · mesh"}
                   </span>
                 )}
               </button>
@@ -156,7 +158,11 @@ interface AtProps {
   projects: ProjectInfo[];
   /** Why this person may not move or remove it, or `null`. */
   why: string | null;
+  /** What the engine measured of a file, once it is shown. */
+  file?: FileReport;
   onMove: (at: Vec3, turn: Vec3) => void;
+  /** Reads the file in other units; `null`: as when it was imported. */
+  onReadIn?: (unit: Unit | null) => void;
   onRemove: () => void;
   onClose: () => void;
 }
@@ -165,7 +171,8 @@ interface AtProps {
  * Where the picked item is: X, Y, Z in mm and a turn about each axis in degrees. A number is taken with
  * Enter or on leaving its field; Escape closes the panel and forgets what wasn't taken.
  */
-export function AtPanel({ item, projects, why, onMove, onRemove, onClose }: AtProps) {
+export function AtPanel({ item, projects, why, file, onMove, onReadIn, onRemove, onClose }: AtProps) {
+  const units = file ? unitsOf(file) : null;
   const values = [...item.at, ...item.turn];
   const [texts, setTexts] = useState(() => values.map(digits));
   const [problems, setProblems] = useState<(string | null)[]>(() => values.map(() => null));
@@ -249,6 +256,16 @@ export function AtPanel({ item, projects, why, onMove, onRemove, onClose }: AtPr
               {problem}
             </p>
           ),
+      )}
+      {units && (
+        <div className="units">
+          <p className="quiet">{units.said}</p>
+          {units.other && (
+            <button type="button" {...greyed(why !== null, WHY_ID)} onClick={() => why === null && onReadIn?.(units.other!.unit)}>
+              {units.other.label}
+            </button>
+          )}
+        </div>
       )}
       <button type="button" className="remove" {...greyed(why !== null, WHY_ID)} onClick={() => why === null && onRemove()}>
         <Icon name="trash" />Remove from the robot

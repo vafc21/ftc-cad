@@ -1,4 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
+import { CAD_ENDINGS } from "../lib/cadFiles";
 import { STAGE_WORDS } from "../lib/robotFiles";
 import type { RobotState } from "../state/robot";
 import { clock, useNow } from "./RobotItems";
@@ -6,15 +7,16 @@ import { clock, useNow } from "./RobotItems";
 /** The stage of the import, which greyed Import points to. */
 export const IMPORT_STAGE_ID = "import-stage";
 
-/** The STEP file to import, from the system's open dialog, or `null` when it was closed without one. */
-export async function chooseStepFile(): Promise<string | null> {
-  const path = await open({
-    title: "Import a STEP file",
-    multiple: false,
+/** The CAD files to open, from the system's open dialog; none when it was closed without one. */
+export async function chooseCadFiles(title: string): Promise<string[]> {
+  const paths = await open({
+    title,
+    multiple: true,
     directory: false,
-    filters: [{ name: "STEP file", extensions: ["step", "stp"] }],
+    // Another program's own file can be picked too: the app then says how to make a STEP file of it.
+    filters: [{ name: "CAD files", extensions: CAD_ENDINGS }, { name: "All files", extensions: ["*"] }],
   });
-  return typeof path === "string" ? path : null;
+  return paths ?? [];
 }
 
 interface Props {
@@ -24,7 +26,7 @@ interface Props {
 }
 
 /**
- * Under the 3D view while a STEP file is copied and opened, where the item list and At can't be: the stage,
+ * Under the 3D view while CAD files are copied and opened, where the item list and At can't be: the stage,
  * the time so far, and that it takes minutes. Only the stage is a status, so a screen reader says each new
  * stage but not each second.
  */
@@ -35,6 +37,7 @@ export function ImportProgress({ importing, onCancel }: Props) {
       <p>
         <span role="status" id={IMPORT_STAGE_ID}>
           {importing && STAGE_WORDS[importing.stage]}
+          {importing?.nth !== undefined && `: ${importing.name}, ${importing.nth} of ${importing.of}`}
         </span>
         {importing && ` · ${clock(now - importing.since)}`}
       </p>

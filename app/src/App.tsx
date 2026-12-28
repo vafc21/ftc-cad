@@ -3,24 +3,27 @@ import "./App.css";
 import { AssistantPanel } from "./components/AssistantPanel";
 import { Design, type View } from "./components/Design";
 import { Icon, Mark } from "./components/Icons";
-import { chooseStepFile } from "./components/ImportProgress";
+import { DropTargets } from "./components/DropTargets";
+import { FailedIcon } from "./components/FailedIcon";
+import { chooseCadFiles } from "./components/ImportProgress";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { JoinDialog, shownAddress } from "./components/JoinDialog";
 import { CHANGE_READY, ProjectMenu } from "./components/ProjectMenu";
 import { type RobotExport, RobotDesign } from "./components/RobotDesign";
+import { CloseButton } from "./components/RobotItems";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { TeamScreen } from "./components/TeamScreen";
 import { UpdateLine } from "./components/UpdateLine";
 import { WelcomeDialog } from "./components/WelcomeDialog";
 import type { ExportState } from "./lib/engine";
 import plate from "./lib/plate.py?raw";
-import { EMPTY_ROBOT, writeRobot } from "./lib/robot";
 import * as robotFiles from "./lib/robotFiles";
 import { laptopNameFor } from "./lib/team";
 import { Updates, openReleasePage } from "./lib/updates";
-import { RobotEditor, fileStem } from "./state/robot";
+import { CadStart, OPENING } from "./state/cadStart";
+import { RobotEditor } from "./state/robot";
 import { type SessionState, isBusy, shownSource } from "./state/session";
-import { Workspace, openSession, whyNotHere } from "./state/workspace";
+import { Workspace, type WorkspaceState, openSession, whyNotHere, whyNotStart } from "./state/workspace";
 
 /** Shown as long as no project is open. */
 const EXAMPLE = { id: "local", name: "Example plate", source: plate };
@@ -65,6 +68,18 @@ export function App() {
   const [view, setView] = useState<View | null>(null);
   /** One for each robot project, for the app's life: a change that isn't kept survives opening another project. */
   const [robots] = useState(() => new Map<string, RobotEditor>());
+  const [start] = useState(
+    () =>
+      new CadStart({
+        editor: (id) => editorOf(id, workspace),
+        createRobot: (name, onMade, opens) => workspace.createRobot(name, onMade, opens),
+        onMade: (id, editor) => void robots.set(id, editor),
+        whyNot: () => whyNotStart(workspace.getState()),
+      }),
+  );
+  const { draft, said } = useSyncExternalStore(start.subscribe, start.getState);
+  /** A robot whose files are still being opened, over whatever project is open. */
+  const starting = draft?.isShown ? draft : null;
 
   useEffect(() => {
     workspace.start();
@@ -76,7 +91,7 @@ export function App() {
     return () => updates.stop();
   }, [updates]);
 
-  const session = openSession(state);
+  const session = starting ? null : openSession(state);
   const source = session && shownSource(session);
   const design = source === null ? EXAMPLE : { ...session!.project, source };
   const title = titleOf(Object.values(state.sessions));
@@ -97,6 +112,27 @@ export function App() {
     return robot.subscribe(openUnchanged);
   }, [robot, keptN, keptSource]);
 
+  // Its Cancel, or its whole screen, is gone when the files are open or given up: the focus goes to what is shown.
+  const wasStarting = useRef(false);
+  useEffect(() => {
+    if (wasStarting.current && !starting && document.activeElement === document.body) {
+      document.querySelector<HTMLElement>("h1 .project")?.focus();
+    }
+    wasStarting.current = starting !== null;
+  }, [starting]);
+
+  const openProject = (id: string) => {
+    if (id === draft?.id) {
+      start.show();
+      return Promise.resolve(null);
+    }
+    start.hide();
+    return workspace.open(id);
+  };
+  const whyNoStart = draft ? `Wait until "${draft.name}" is open.` : whyNotStart(state);
+  const startFrom = (paths: string[]) => void start.from(paths).catch((error: unknown) => console.error(error));
+  const pickAndStart = async () => startFrom((await chooseCadFiles("Start from a CAD file").catch(console.error)) ?? []);
+
   // For the taskbar, while the user is in another program.
   useEffect(() => {
     document.title = title;
@@ -112,19 +148,25 @@ export function App() {
       <header className="top">
         <div className="brand"><Mark /><span>FTC CAD</span></div>
         <ProjectMenu
-          title={design.name}
+          title={starting?.name ?? design.name}
           version={session && shownVersion(session)}
-          openId={state.openId}
-          projects={state.projects.map(({ id, name }) => ({ id, name, note: noteOf(state.sessions[id]) }))}
+          openId={starting?.id ?? state.openId}
+          projects={[
+            ...(draft ? [{ id: draft.id, name: draft.name, note: "opening" }] : []),
+            ...state.projects.map(({ id, name }) => ({ id, name, note: noteOf(state.sessions[id]) })),
+          ]}
           canUse={state.connection === "on"}
           isSetUp={state.connection !== "none"}
-          onOpen={(id) => workspace.open(id)}
-          onCreate={(name) => workspace.create(name)}
+          onOpen={openProject}
+          onCreate={(name) => {
+            start.hide();
+            return workspace.create(name);
+          }}
           onRefresh={() => void workspace.refreshProjects()}
           onCreated={focusMessage}
           whyNotCreate={whyNotHere(state, "make_project")}
-          onNewRobot={() => newRobot(workspace, robots)}
-          whyNotNewRobot={whyNotHere(state, "make_robot")}
+          onNewRobot={pickAndStart}
+          whyNotNewRobot={whyNotHere(state, "make_robot") ?? (draft && whyNoStart)}
         />
         {/* Always there, so that screen readers read out the line when it comes. It gives way first, cut
             with "…": the project's name and Download stay. */}
@@ -156,7 +198,18 @@ export function App() {
         </button>
       </header>
 
-      {state.isOpening ? (
+      {starting ? (
+        <RobotDesign
+          key={starting.id}
+          id={starting.id}
+          name={starting.name}
+          editor={starting.editor}
+          projects={state.projects}
+          whyNotChange={OPENING}
+          hasViewHelp={state.url !== undefined && !state.knowsView}
+          onViewTurned={workspace.viewTurned}
+        />
+      ) : state.isOpening ? (
         <Opening />
       ) : robot ? (
         <RobotDesign
@@ -195,6 +248,35 @@ export function App() {
         view={view}
         onJoin={() => openJoin("panel")}
         onProjects={openProjects}
+        onStart={() => void pickAndStart()}
+        whyNotStart={whyNoStart}
+        isStarting={starting !== null}
+      />
+
+      {said && (
+        <div className="message start-said" role={said.isProblem ? "alert" : "status"}>
+          {said.isProblem ? <FailedIcon /> : <Icon name="check" />}
+          <p>{said.text}</p>
+          {said.openId !== undefined && (
+            <button
+              type="button"
+              onClick={() => {
+                start.dismiss();
+                void openProject(said.openId!);
+              }}
+            >
+              Open
+            </button>
+          )}
+          <CloseButton onClick={() => start.dismiss()} />
+        </div>
+      )}
+      <DropTargets
+        robot={robot && { name: session!.project.name, why: whyNotAdd(state, robot) }}
+        whyNotNew={whyNoStart}
+        onAdd={(paths) => void robot?.importFiles(paths).catch((error: unknown) => console.error(error))}
+        onNew={startFrom}
+        onRefused={(why) => start.tell(why)}
       />
 
       {state.url !== undefined && state.name === null ? (
@@ -249,29 +331,19 @@ export function App() {
 function robotOf(robots: Map<string, RobotEditor>, id: string, workspace: Workspace): RobotEditor {
   let robot = robots.get(id);
   if (!robot) {
-    const deps = { files: robotFiles, projectVersion: workspace.projectVersion, keep: workspace.keepRobot, now: Date.now };
-    robot = new RobotEditor(id, deps);
+    robot = editorOf(id, workspace);
     robots.set(id, robot);
   }
   return robot;
 }
 
-/**
- * Asks for a STEP file, makes a robot project named after it, which opens, and imports the file into it.
- * Returns what is wrong, in words; closing the dialog without a file is not.
- */
-async function newRobot(workspace: Workspace, robots: Map<string, RobotEditor>): Promise<string | null> {
-  const path = await chooseStepFile().catch((error: unknown) => void console.error(error));
-  if (!path) return null;
-  const made = await workspace.createRobot(fileStem(path));
-  if ("problem" in made) return made.problem;
-  // A new robot's version 1 is the empty list. Opened here, not only when the robot is on screen: another
-  // project opened meanwhile would leave the editor without a kept version, and Keep would do nothing.
-  const robot = robotOf(robots, made.id, workspace);
-  robot.open({ n: 1, source: writeRobot(EMPTY_ROBOT) });
-  // The editor tells its own failures and progress on the robot's screen.
-  robot.importFile(path).catch((error: unknown) => console.error(error));
-  return null;
+const editorOf = (id: string, workspace: Workspace) =>
+  new RobotEditor(id, { files: robotFiles, projectVersion: workspace.projectVersion, keep: workspace.keepRobot, now: Date.now });
+
+/** Why files can't be added to the open robot now, or `null`. */
+function whyNotAdd(state: WorkspaceState, robot: RobotEditor): string | null {
+  const { importing } = robot.getState();
+  return whyNotHere(state, "change_robot") ?? (importing && `Wait until "${importing.name}" is added.`);
 }
 
 /** The release page, in the browser. */

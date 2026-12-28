@@ -1,5 +1,6 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { isMesh, leftOutWhy } from "../lib/cadFiles";
 import { type ExportState, toEngineError } from "../lib/engine";
 import { count, fileName, sides } from "../lib/format";
 import { type RobotItem, UNREADABLE, itemName } from "../lib/robot";
@@ -12,7 +13,7 @@ import { AddSubsystem } from "./AddSubsystem";
 import { ExportDialog } from "./ExportDialog";
 import { FailedIcon } from "./FailedIcon";
 import { Icon } from "./Icons";
-import { IMPORT_STAGE_ID, ImportProgress, chooseStepFile } from "./ImportProgress";
+import { IMPORT_STAGE_ID, ImportProgress, chooseCadFiles } from "./ImportProgress";
 import { AT_FIRST_FIELD, AtPanel, CloseButton, RobotItems, WHY_ID, greyed, itemButtonId, percent } from "./RobotItems";
 
 interface Props {
@@ -49,14 +50,26 @@ const WHY_NOT_EXPORT_ID = "robot-why-not-export";
 /** The editor tells its own failures; anything else is a fault of the app. */
 const report = (error: unknown) => console.error(error);
 
-/** What Rust exports: only the subsystems, unless `whole`; by their projects' current names. */
-const exportItems = (items: RobotItem[], projects: ProjectInfo[], whole: boolean) =>
+/** The files of the robot that are meshes, with why each can't go into a STEP file (`null`: it can). */
+const meshesOf = (items: RobotItem[], views: RobotState["views"]) =>
+  items.flatMap(({ id, name }) => {
+    const view = views[id];
+    return view?.step === "shown" && view.report && isMesh(view.report) ? [{ id, name, why: leftOutWhy(view.report) }] : [];
+  });
+
+const NO_BODIES = "There is nothing to export: these meshes can't go into a STEP file.";
+
+/**
+ * What Rust exports: only the subsystems, unless `whole`; by their projects' current names. The meshes that can't go
+ * into a STEP file are left out, which the export dialog has said.
+ */
+const exportItems = (items: RobotItem[], projects: ProjectInfo[], whole: boolean, leftOut: Set<string>) =>
   items.flatMap((item): ExportItem[] => {
     const { at, turn } = item;
     if (item.kind === "subsystem") {
       return [{ kind: "subsystem", projectId: item.project, version: item.version, name: itemName(item, projects), at, turn }];
     }
-    return whole ? [{ kind: "file", sha256: item.file, name: item.name, at, turn }] : [];
+    return whole && !leftOut.has(item.id) ? [{ kind: "file", sha256: item.file, name: item.name, at, turn }] : [];
   });
 
 /** Every item of a robot project at its place in one 3D view, the list of items, and their place in numbers. */
@@ -110,19 +123,24 @@ export const RobotDesign = memo(function RobotDesign({
   const isPlacing = items.some(({ key }) => !shown || !(key in shown.boxes || key in shown.refused));
   const isExporting = exported?.step === "saving";
   const exportingWords = isExporting ? STAGE_WORDS[exported.stage ?? "write"] : null;
+  const meshes = meshesOf(doc.items, views);
+  const leftOut = meshes.flatMap(({ why, ...mesh }) => (why === null ? [] : [{ ...mesh, why }]));
   // Rust exports what showing each item made: its converted file, or its placed subsystem.
   const whyNotExport =
     doc.items.length === 0
       ? "There is nothing to export."
       : doc.items.some((item) => views[item.id]?.step !== "shown")
         ? "Wait until every part of the robot is shown, then export again."
-        : null;
+        : leftOut.length === doc.items.length
+          ? NO_BODIES
+          : null;
   const cannotExport = isExporting || whyNotExport !== null;
   const isWorking =
     isKeeping || isExporting || isPlacing || isImporting || Object.values(views).some(({ step }) => step !== "shown" && step !== "failed");
   /** Said in the toolbar, as it greys out Keep, for as long as it does: the notice can be closed. */
   const tellsUnreadable = !canKeep && mayChange;
   const pickedItem = doc.items.find(({ id }) => id === picked);
+  const pickedView = pickedItem && views[pickedItem.id];
   const shownNotice = notice !== closed && !(tellsUnreadable && notice?.text === UNREADABLE) ? notice : null;
 
   // When the import ends or is cancelled, its Cancel goes away: the focus goes back to Import.
@@ -134,12 +152,12 @@ export const RobotDesign = memo(function RobotDesign({
 
   /** While the file dialog is open, Import opens no second one. */
   const isChoosing = useRef(false);
-  async function importStep() {
+  async function importFiles() {
     if (cannotImport || isChoosing.current) return;
     isChoosing.current = true;
-    const path = await chooseStepFile().catch(report);
+    const paths = await chooseCadFiles("Import CAD files").catch(report);
     isChoosing.current = false;
-    if (path) await editor.importFile(path).catch(report);
+    if (paths?.length) await editor.importFiles(paths).catch(report);
   }
 
   async function getLatest() {
@@ -182,7 +200,9 @@ export const RobotDesign = memo(function RobotDesign({
       });
       if (path === null) return setExported(null);
       const isUnsaved = editor.isChanged();
-      const items = exportItems(editor.getState().doc.items, projects, whole);
+      const { doc, views } = editor.getState();
+      const without = new Set(meshesOf(doc.items, views).flatMap(({ id, why }) => (why === null ? [] : [id])));
+      const items = exportItems(doc.items, projects, whole, without);
       await exportRobot(id, name, items, whole, path, (stage) =>
         setExported((now) => (now?.step === "saving" ? { step: "saving", stage } : now)),
       );
@@ -216,6 +236,8 @@ export const RobotDesign = memo(function RobotDesign({
       {isAskingExport && (
         <ExportDialog
           hasSubsystems={doc.items.some(({ kind }) => kind === "subsystem")}
+          leftOut={leftOut}
+          faceted={meshes.filter(({ why }) => why === null)}
           onExport={(whole) => void exportAs(whole)}
           onClose={closeExport}
         />
@@ -225,7 +247,7 @@ export const RobotDesign = memo(function RobotDesign({
         {isWorking && <div className="progress" />}
         <div className="robot-bar">
           <button type="button" ref={importButton} {...greyed(cannotImport, mayChange ? IMPORT_STAGE_ID : WHY_ID)}
-            onClick={() => void importStep()}>
+            onClick={() => void importFiles()}>
             <Icon name="import" />Import
           </button>
           <AddSubsystem projects={projects} why={why} onAdd={(project) => void editor.addSubsystem(project).catch(report)} />
@@ -280,6 +302,8 @@ export const RobotDesign = memo(function RobotDesign({
               item={pickedItem}
               projects={projects}
               why={why}
+              file={pickedView?.step === "shown" ? pickedView.report : undefined}
+              onReadIn={(unit) => void editor.readIn(pickedItem.id, unit).catch(report)}
               onMove={(at, turn) => editor.move(pickedItem.id, at, turn)}
               onRemove={() => editor.remove(pickedItem.id)}
               onClose={() => closeAt(pickedItem.id)}
@@ -295,6 +319,11 @@ export const RobotDesign = memo(function RobotDesign({
             {shownNotice.canGetLatest && (
               <button type="button" onClick={() => void getLatest()}>
                 Get latest
+              </button>
+            )}
+            {shownNotice.readIn && mayChange && (
+              <button type="button" onClick={() => void editor.readIn(shownNotice.readIn!.id, shownNotice.readIn!.unit).catch(report)}>
+                {shownNotice.readIn.label}
               </button>
             )}
             <CloseButton onClick={() => setClosed(shownNotice)} />

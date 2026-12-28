@@ -2,7 +2,7 @@ import { clearMocks, mockWindows } from "@tauri-apps/api/mocks";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { commands, page, userEvent } from "vitest/browser";
-import { render } from "vitest-browser-react";
+import { cleanup, render } from "vitest-browser-react";
 import { App } from "./App";
 import type { Report } from "./lib/engine";
 import plate from "./lib/plate.py?raw";
@@ -18,13 +18,16 @@ const save = vi.fn();
 const exportStep = vi.fn();
 /** The Rust command that runs a subsystem's kept version for a robot. */
 const placedModel = vi.fn();
-/** The file dialog of New robot from a STEP file, and the Rust commands that import the file. */
+/** The file dialog of Start from a CAD file, and the Rust commands that import the file. */
 const openDialog = vi.fn();
 const importRobotFile = vi.fn();
 const convertRobotFile = vi.fn();
 const robotFileModel = vi.fn();
 const serverHasFile = vi.fn();
 const exportRobot = vi.fn();
+const forgetRobotFile = vi.fn();
+/** What listens to files dragged over the window, by the event's name. */
+let dragListeners: Record<string, number>;
 /** Stand-ins for the Rust commands check_for_updates and open_release_page. */
 const checkUpdates = vi.fn<() => Promise<UpdateCheck>>();
 const openReleasePage = vi.fn();
@@ -60,6 +63,8 @@ beforeEach(async () => {
   robotFileModel.mockReset();
   serverHasFile.mockReset();
   exportRobot.mockReset().mockResolvedValue(null);
+  forgetRobotFile.mockReset().mockResolvedValue(null);
+  dragListeners = {};
   checkUpdates.mockReset().mockResolvedValue({ kind: "newest", version: "0.1.0" });
   openReleasePage.mockReset().mockResolvedValue(null);
   runDesign.mockReset().mockImplementation(({ source }) => {
@@ -80,15 +85,21 @@ beforeEach(async () => {
     if (command === "robot_file_model") return robotFileModel(args);
     if (command === "server_has_file") return serverHasFile(args);
     if (command === "export_robot") return exportRobot(args);
+    if (command === "forget_robot_file") return forgetRobotFile(args);
+    if (command === "cancel_engine") return null;
+    if (command === "plugin:event|listen") return (dragListeners[args.event] = args.handler);
+    if (command === "plugin:event|unlisten") return null;
     if (command === "plugin:window|set_title") return void titles.push(args.value);
     if (command === "check_for_updates") return checkUpdates();
     if (command === "open_release_page") return openReleasePage(args);
     return laptop.answer(command, args); // joining, and the name; it throws at any other command
   });
   mockWindows("main");
+  (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await cleanup(); // the app stops listening for dropped files, which needs the mocks
   clearMocks();
   vi.restoreAllMocks();
   localStorage.clear();
@@ -947,39 +958,71 @@ test("after a robot Keep conflict, Get latest opens the newest version and the p
   expect(robotProject().versions).toHaveLength(2);
 });
 
-test("New robot from a STEP file makes a robot named after the file and imports it", async () => {
-  const sha256 = "ab".repeat(32);
-  const report = { units: "mm", total_size: [60, 40, 6], solids: 1, parts: [], parts_cut: 0 };
-  openDialog.mockResolvedValue("C:\\robots\\Robot 12-20-26.step");
-  const copied = Promise.withResolvers<unknown>();
-  importRobotFile.mockReturnValue(copied.promise);
-  convertRobotFile.mockResolvedValue(report);
-  robotFileModel.mockImplementation(async () => answer(JSON.stringify(report), await plateGlb()));
+// ---- starting from a CAD file ----
+
+const FILE_REPORT = {
+  kind: "step", units: "mm", units_from: "file", total_size: [60, 40, 6], solids: 1, parts: [], parts_cut: 0, mesh: null,
+};
+const ROBOT_PATH = "C:\\robots\\Robot 12-20-26.step";
+const startButton = menu.getByRole("button", { name: "Start from a CAD file" });
+const shownItem = page.getByRole("button", { name: "Robot 12-20-26 · 60 x 40 x 6 mm" });
+const madeRobot = () => server.projects.find(({ name }) => name === "Robot 12-20-26");
+
+/** The file dialog gives the file, and Rust copies it at once and converts it when `converted` says so. */
+function cadFile() {
+  const converted = Promise.withResolvers<unknown>();
+  openDialog.mockResolvedValue([ROBOT_PATH]);
+  importRobotFile.mockResolvedValue({ sha256: "ab".repeat(32), name: "Robot 12-20-26", bytes: 1000, wasNew: true });
+  convertRobotFile.mockReturnValue(converted.promise);
+  robotFileModel.mockImplementation(async () => answer(JSON.stringify(FILE_REPORT), await plateGlb()));
+  return converted;
+}
+
+/** As Tauri tells of files dragged over the window. */
+const dragged = (event: "enter" | "over" | "drop" | "leave", paths: string[] = [ROBOT_PATH], x = 200) =>
+  (window as any).__TAURI_INTERNALS__.runCallback(dragListeners[`tauri://drag-${event}`], {
+    event, id: 1, payload: { paths, position: { x: x * devicePixelRatio, y: 200 * devicePixelRatio } },
+  });
+
+test("Start from a CAD file opens the file on a robot's screen at once, and makes the project when it is open", async () => {
+  const converted = cadFile();
   await opened();
   await projectButton.click();
-  await menu.getByRole("button", { name: "New robot from a STEP file" }).click();
+  await startButton.click();
 
-  await expect.element(projectButton).toHaveTextContent("Robot 12-20-26 version 1");
+  await expect.element(projectButton).toHaveTextContent("Robot 12-20-26");
   await expect.element(menu).not.toBeInTheDocument();
-  const made = server.projects.find(({ name }) => name === "Robot 12-20-26");
-  expect(made).toMatchObject({ kind: "robot", versions: ['{"robot": 1, "items": []}'] });
   expect(openDialog).toHaveBeenCalledExactlyOnceWith({
-    options: { title: "Import a STEP file", multiple: false, directory: false, filters: [{ name: "STEP file", extensions: ["step", "stp"] }] },
+    options: {
+      title: "Start from a CAD file",
+      multiple: true,
+      directory: false,
+      filters: [{ name: "CAD files", extensions: expect.arrayContaining(["step", "igs", "stl", "3mf", "zip"]) }, { name: "All files", extensions: ["*"] }],
+    },
   });
-  expect(importRobotFile).toHaveBeenCalledExactlyOnceWith({ path: "C:\\robots\\Robot 12-20-26.step" });
   await expect.element(page.getByText(/^Copying the file · \d:\d\d$/)).toBeVisible();
+  expect(importRobotFile).toHaveBeenCalledExactlyOnceWith({ path: ROBOT_PATH });
+  // Nothing can be changed yet, with the reason, and the chat of the project before it is gone.
+  await expect.element(robotMain.getByRole("button", { name: "Add a subsystem" })).toHaveAccessibleDescription("You can change the robot once its file is open.");
+  await expect.element(page.getByText("The assistant can't change a robot yet.")).toBeVisible();
+  expect(madeRobot()).toBeUndefined(); // it could still fail or be cancelled
 
-  copied.resolve({ sha256, name: "Robot 12-20-26", bytes: 1000, wasNew: true });
-  await expect.element(page.getByRole("button", { name: "Robot 12-20-26 · 60 x 40 x 6 mm" })).toBeVisible();
-  expect(convertRobotFile).toHaveBeenCalledWith(expect.objectContaining({ projectId: made!.id, sha256 }));
-  await expect.element(robotMain.getByRole("button", { name: "Keep", exact: true })).toBeVisible(); // not kept yet
+  converted.resolve(FILE_REPORT);
+  await expect.element(projectButton).toHaveTextContent("Robot 12-20-26 version 1");
+  await expect.element(shownItem).toBeVisible();
+  expect(madeRobot()).toMatchObject({ kind: "robot", versions: ['{"robot": 1, "items": []}'] });
+  await expect.element(robotMain.getByRole("button", { name: "Add a subsystem" })).not.toHaveAttribute("aria-disabled");
+  serverHasFile.mockResolvedValue(true);
+  await robotMain.getByRole("button", { name: "Keep", exact: true }).click(); // into the project that was made
+  await vi.waitFor(() => expect(madeRobot()!.versions).toHaveLength(2));
 });
 
-test("New robot from a STEP file does nothing when the dialog is closed without a file", async () => {
+test("Start from a CAD file does nothing when the dialog is closed without a file", async () => {
+  openDialog.mockResolvedValue(null);
   await opened();
   const before = server.projects.length;
   await projectButton.click();
-  await menu.getByRole("button", { name: "New robot from a STEP file" }).click();
+  await startButton.click();
   await vi.waitFor(() => expect(openDialog).toHaveBeenCalledOnce());
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(server.projects).toHaveLength(before);
@@ -987,32 +1030,113 @@ test("New robot from a STEP file does nothing when the dialog is closed without 
   await expect.element(projectButton).toHaveTextContent("Claw version 1");
 });
 
-test("a robot made while another project was opened still keeps its import", async () => {
-  const report = { units: "mm", total_size: [60, 40, 6], solids: 1, parts: [], parts_cut: 0 };
-  openDialog.mockResolvedValue("C:\\robots\\Robot 12-20-26.step");
-  importRobotFile.mockResolvedValue({ sha256: "ab".repeat(32), name: "Robot 12-20-26", bytes: 1000, wasNew: true });
-  convertRobotFile.mockResolvedValue(report);
-  robotFileModel.mockImplementation(async () => answer(JSON.stringify(report), await plateGlb()));
+test("Cancel goes back to the project before, and leaves nothing on the server or on the laptop", async () => {
+  const converted = cadFile();
+  await opened();
+  const before = server.projects.length;
+  await projectButton.click();
+  await startButton.click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  converted.reject({ kind: "cancelled", message: "Stopped.", line: null });
+  await expect.element(projectButton).toHaveTextContent("Claw version 1");
+  await expect.element(projectButton).toHaveFocus(); // Cancel is gone
+  await vi.waitFor(() => expect(forgetRobotFile).toHaveBeenCalledOnce());
+  expect(server.projects).toHaveLength(before);
+  expect(page.getByRole("alert").query()).toBeNull();
+});
+
+test("a file that can't be read leaves no project and says why where the user was", async () => {
+  const converted = cadFile();
+  await opened();
+  const before = server.projects.length;
+  await projectButton.click();
+  await startButton.click();
+  converted.reject({ kind: "damaged", message: "This STEP file can't be read. It may be damaged or only half copied.", line: null });
+  await expect.element(page.getByRole("alert")).toHaveTextContent(
+    "Robot 12-20-26.step: This STEP file can't be read. It may be damaged or only half copied. No project was made.",
+  );
+  await expect.element(projectButton).toHaveTextContent("Claw version 1");
+  expect(server.projects).toHaveLength(before);
+  await page.getByRole("alert").getByRole("button", { name: "Close" }).click();
+  await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+});
+
+test("a file goes on opening while another project is on screen, and is told when it is ready", async () => {
+  const converted = cadFile();
   serverHasFile.mockResolvedValue(true);
   await opened();
-  // The server makes the robot, but its answer comes only after Arm was opened.
-  const answered = Promise.withResolvers<void>();
-  server.answerLater = () => (server.lastRequest?.url.endsWith("/projects") && server.lastRequest.method === "POST" ? answered.promise : Promise.resolve());
   await projectButton.click();
-  await menu.getByRole("button", { name: "New robot from a STEP file" }).click();
-  await vi.waitFor(() => expect(server.projects.some(({ name }) => name === "Robot 12-20-26")).toBe(true));
-  await menu.getByRole("button", { name: "Arm" }).click();
+  await startButton.click();
+  await expect.element(projectButton).toHaveTextContent("Robot 12-20-26");
+  await openProject(/Arm/);
   await expect.element(size("arm 1")).toBeVisible();
-  answered.resolve();
-  await vi.waitFor(() => expect(robotFileModel).toHaveBeenCalled()); // imported while Arm is on screen
-  await expect.element(projectButton).toHaveTextContent("Arm version 1");
+  // It is in the list, to go back to; a second one waits.
+  await projectButton.click();
+  await expect.element(startButton).toHaveAccessibleDescription('Wait until "Robot 12-20-26" is open.');
+  await menu.getByRole("button", { name: "Robot 12-20-26 opening" }).click();
+  await expect.element(page.getByRole("button", { name: "Cancel" })).toBeVisible();
+  await openProject(/Arm/);
+  await expect.element(size("arm 1")).toBeVisible();
 
-  await openProject(/Robot 12-20-26/);
-  await expect.element(page.getByRole("button", { name: "Robot 12-20-26 · 60 x 40 x 6 mm" })).toBeVisible();
+  converted.resolve(FILE_REPORT);
+  const ready = page.getByRole("status").filter({ hasText: '"Robot 12-20-26" is ready.' });
+  await expect.element(ready).toBeVisible();
+  await expect.element(projectButton).toHaveTextContent("Arm version 1"); // the screen isn't taken away
+  await ready.getByRole("button", { name: "Open" }).click();
+  await expect.element(ready).not.toBeInTheDocument();
+  await expect.element(shownItem).toBeVisible();
   await robotMain.getByRole("button", { name: "Keep", exact: true }).click();
-  const made = () => server.projects.find(({ name }) => name === "Robot 12-20-26")!;
-  await vi.waitFor(() => expect(made().versions).toHaveLength(2));
+  await vi.waitFor(() => expect(madeRobot()!.versions).toHaveLength(2));
   await expect.element(projectButton).toHaveTextContent("Robot 12-20-26 version 2");
+});
+
+test("a file dropped on the window starts a project from it", async () => {
+  cadFile().resolve(FILE_REPORT);
+  await opened();
+  await vi.waitFor(() => expect(Object.keys(dragListeners)).toHaveLength(4));
+  dragged("enter");
+  await expect.element(page.getByText('Named "Robot 12-20-26"')).toBeVisible();
+  dragged("drop");
+  await expect.element(shownItem).toBeVisible();
+  expect(madeRobot()).toMatchObject({ kind: "robot" });
+});
+
+test("a file dropped on an open robot is added to it, or starts a new one", async () => {
+  cadFile().resolve(FILE_REPORT);
+  await robotOpened();
+  const before = server.projects.length;
+  dragged("enter");
+  await expect.element(page.getByText("Add to Robot")).toBeVisible();
+  dragged("drop");
+  await expect.element(shownItem).toBeVisible();
+  await expect.element(projectButton).toHaveTextContent("Robot version 1"); // the same robot
+  expect(server.projects).toHaveLength(before);
+  dragged("drop", [ROBOT_PATH], 1200); // the right half: New project
+  await vi.waitFor(() => expect(server.projects).toHaveLength(before + 1));
+});
+
+test("a builder who drops a file reads why no robot can be made", async () => {
+  server.person = { ...server.person, position: "builder" };
+  await opened();
+  await vi.waitFor(() => expect(Object.keys(dragListeners)).toHaveLength(4));
+  dragged("enter");
+  const over = page.getByRole("status").filter({ hasText: "Not now" });
+  await expect.element(over).toHaveTextContent("Mechanical leads and mentors can make a robot project. Your position: Builder.");
+  dragged("drop");
+  await expect.element(page.getByRole("alert")).toHaveTextContent("Mechanical leads and mentors can make a robot project.");
+  expect(importRobotFile).not.toHaveBeenCalled();
+});
+
+test("the first screen, with no project open, offers to start from a CAD file", async () => {
+  cadFile().resolve(FILE_REPORT);
+  server.projects = [];
+  settings = { ...settings, ...{ lastProject: null } };
+  await render(<App />);
+  const first = page.getByRole("complementary").getByRole("button", { name: "Start from a CAD file" });
+  await expect.element(first).toHaveAccessibleDescription(/You can also drop the file on this window\.$/);
+  await first.click();
+  await expect.element(shownItem).toBeVisible();
+  expect(madeRobot()).toMatchObject({ kind: "robot" });
 });
 
 test("a robot export goes on while another project is open, and says how it went back in the robot", async () => {

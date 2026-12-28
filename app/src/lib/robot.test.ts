@@ -84,5 +84,5 @@ test("names are cut to the 100 characters that the server takes, counted as it c
   // Both can be kept: the list they are in reads back.
   expect(parseRobot(writeRobot({ robot: 1, items: [file, sub] })).items).toEqual([file, sub]);
   // A file whose name is only its extension still gets a name.
-  expect(fileItem(SHA, "").name).toBe("STEP file");
+  expect(fileItem(SHA, "").name).toBe("CAD file");
 });

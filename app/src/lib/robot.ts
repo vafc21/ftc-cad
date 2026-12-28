@@ -5,7 +5,7 @@
 import type { ProjectInfo } from "./serverClient";
 
 export type Vec3 = [number, number, number];
-/** An imported STEP file, by the SHA-256 of its bytes. */
+/** An imported CAD file, by the SHA-256 of its bytes. */
 export interface FileItem {
   id: string;
   kind: "file";
@@ -125,7 +125,7 @@ const short = (name: string) => [...name].slice(0, MAX_NAME).join("");
 
 /** A new entry at the origin, unturned. */
 export function fileItem(sha256: string, name: string): FileItem {
-  return { id: crypto.randomUUID(), kind: "file", file: sha256, name: short(name) || "STEP file", at: [0, 0, 0], turn: [0, 0, 0] };
+  return { id: crypto.randomUUID(), kind: "file", file: sha256, name: short(name) || "CAD file", at: [0, 0, 0], turn: [0, 0, 0] };
 }
 
 /** The project's latest kept version, at the origin, unturned. */
