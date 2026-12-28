@@ -432,6 +432,13 @@ async def test_a_refusal_of_a_known_part_or_a_list_still_gives_the_shop_its_hour
     assert (await refusal(library.fetch(text="REV-31-1595")))[0] == 503
 
 
+async def test_so_does_a_refusal_of_a_known_parts_usual_address(library, site):
+    """The number was typed, but the lists know it."""
+    site.answers[HUB_STEP] = 403
+    assert await refusal(library.fetch(text="REV-31-1595")) == (
+        503, "REV asked the server to wait. Try again in 60 minutes.")
+
+
 @pytest.mark.parametrize("sent, status, sentence", [
     (b"<html>nothing here</html>", 502, "What goBILDA sent for this part is not a STEP file."),
     (zipped(("bomb.step", STEP + b"\0" * 20_000_000)), 502, "What goBILDA sent for this part is not a STEP file."),
