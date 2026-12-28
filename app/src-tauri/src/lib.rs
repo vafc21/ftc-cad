@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod files;
+pub mod parts;
 pub mod robot;
 pub mod sandbox;
 pub mod settings;
@@ -109,6 +110,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             run_design,
             export_step,
+            parts::open_part_page,
             robot::import_robot_file,
             robot::robot_file_state,
             robot::convert_robot_file,
