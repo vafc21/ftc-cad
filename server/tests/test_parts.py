@@ -293,6 +293,14 @@ async def test_a_file_the_store_lost_is_fetched_again(library, make, site, tmp_p
     assert await again.fetch(key=KEY) == CHANNEL_PART
 
 
+async def test_a_lost_file_of_a_part_known_only_by_number_is_fetched_from_where_it_was(library, make, site, tmp_path):
+    await library.fetch(text="1120-0011-0288")
+    (tmp_path / "files" / f"{CHANNEL_PART['files'][0]['file']}.gz").unlink()
+    site.asked.clear()
+    assert (await make().fetch(text="1120-0011-0288"))["files"] == CHANNEL_PART["files"]
+    assert urls(site) == [ZIP]
+
+
 # ---- refusals: one plain sentence each, and nothing kept ----
 
 @pytest.mark.parametrize("how", [{"text": "a wheel"}, {"text": "https://www.andymark.com/hub"}, {"key": "andymark:hub"},

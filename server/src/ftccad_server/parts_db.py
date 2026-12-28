@@ -170,11 +170,13 @@ class PartsDb:
                        "OR on_page NOT IN (SELECT key FROM parts WHERE listed))", (vendor,))
             self._set_vendor(db, vendor, read_at=at, tried_at=at, failures=0)
 
-    def add(self, vendor: str, part: Listed) -> None:
-        """A part the list doesn't have, because someone named it. It stays only if a file comes of it."""
+    def add(self, vendor: str, part: Listed, steps: Iterable[str] = ()) -> None:
+        """A part the list doesn't have, because someone named it. It stays only if a file comes of it. `steps`: where
+        its files are, if that is all there is to know of it."""
         with self._open() as db:
-            db.execute("INSERT OR IGNORE INTO parts(key, vendor, url, name, sku, listed) VALUES (?, ?, ?, ?, ?, 0)",
-                       (part.key, vendor, part.url, part.name, part.sku))
+            db.execute("INSERT OR IGNORE INTO parts(key, vendor, url, name, sku, listed, steps) "
+                       "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                       (part.key, vendor, part.url, part.name, part.sku, json.dumps(list(steps))))
 
     # ---- parts ----
 

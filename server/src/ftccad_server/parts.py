@@ -208,7 +208,7 @@ class PartLibrary:
         twin = self.db.with_number(vendor.id, sku) if sku else None
         if part is None:
             new = Listed(key_of(vendor, sku.casefold()), kept[0].url, sku, sku)
-            self.db.add(vendor.id, new)
+            self.db.add(vendor.id, new, [new.url])
             part = self.db.part(new.key)
         elif twin is not None and twin.key != part.key and twin.url == kept[0].url:
             self.db.drop(twin.key)   # this part, from when only its number was known
