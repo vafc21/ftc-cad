@@ -4,7 +4,7 @@ Without --live nothing uses the plans: the programs are asked their version, the
 features, and how much of the plans is used (which runs no model). With --live each program gets one
 small request on its smallest model, through the server's own MCP tools and a stand-in laptop; a
 program with helpers on also gets a second one that starts a helper. --only checks one program, and --try
-sends one tiny request on a named model: update.py uses both before a new program or model counts. With
+sends one small request on a named model: update.py uses both before a new program or model counts. With
 --trial Claude Code gets the first tests of helpers (spec section 7) on the `trial` request; Codex has none
 until its helpers can be watched (lockdown.TRIAL_CLIS).
 
@@ -757,7 +757,7 @@ async def _live_helpers(cli: str, adapter: Adapter, tools, laptop: _CheckLaptop,
 
 async def _try_one(model: Model, adapter: Adapter, tools, laptop: _CheckLaptop, launch: Launcher) -> Check:
     """--try: one tiny request, as a job on this model would run. It fails on all that fails --live's main part, but for
-    the long tool call, which is the program's and not the model's."""
+    the long tool call, which is the program's and not the model's (nor are the helpers, _live_helpers)."""
     name, first = f"{model.label} works", _word("walnut")
     heard, job_id = await _one_run(model.cli, adapter, tools, laptop, launch,
                                    adapter.command(model.id, "medium", None),
