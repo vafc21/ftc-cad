@@ -111,6 +111,15 @@ async def test_limit_cuts_the_results_not_the_total(library):
     assert library.search("hub", vendor="rev")["total"] == 0
 
 
+async def test_a_pasted_link_finds_its_part(library, site):
+    for link in (CHANNEL, "gobilda.com/1120-Series-U-Channel-11-hole-288mm-length?utm_source=" + "x" * 300):
+        assert found(library, link) == ["1120 Series U-Channel 11 Hole 288 mm Length"]
+    assert found(library, CHANNEL, vendor="rev") == []
+    assert found(library, f"{G}/not-in-the-list/") == []
+    await library.fetch(text="REV-41-1717")
+    assert found(library, f"{R}/content/cad/REV-41-1717.STEP") == ["REV-41-1717"]   # a link to the file
+
+
 async def test_an_empty_search_lists_what_the_team_has_newest_first(library, site):
     assert library.search("")["total"] == 0
     await library.fetch(key=KEY)

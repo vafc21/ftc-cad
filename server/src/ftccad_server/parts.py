@@ -27,7 +27,7 @@ from .part_search import Entry, search
 from .parts_db import PARTS_DB_NAME, Kept, Part, PartsDb
 from .vendor_web import NoAnswer, NotThere, Quiet, VendorWeb
 from .vendors import (
-    REV, VENDORS, Listed, Page, Vendor, key_of, listed, page_address, read_asked, read_page, read_sitemap,
+    REV, VENDORS, Asked, Listed, Page, Vendor, key_of, listed, page_address, read_asked, read_page, read_sitemap,
     step_addresses,
 )
 
@@ -91,7 +91,10 @@ class PartLibrary:
 
     def search(self, q: str, vendor: str | None = None, limit: int = 50) -> dict:
         """GET /parts/search. Without words: the parts that are here, newest first."""
-        if q.strip():
+        if "/" in q and (asked := read_asked(q)) is not None:   # a link
+            part = self._known(asked)
+            keys = [part.key] if part is not None and vendor in (None, part.vendor) else []
+        elif q.strip():
             keys = [entry.key for entry in search(self._entries.values(), q, vendor)]
         else:
             here = [part for part in self._parts.values() if part.files and vendor in (None, part.vendor)]
@@ -134,9 +137,12 @@ class PartLibrary:
         asked = read_asked(text or "")
         if asked is None:
             raise PartRefused(400, NOT_A_PART)
+        return asked.vendor, self._known(asked), asked.sku, asked.slug
+
+    def _known(self, asked: Asked) -> Part | None:
         if asked.sku is not None:
-            return asked.vendor, self._with_number(asked.vendor, asked.sku), asked.sku, None
-        return asked.vendor, self._parts.get(key_of(asked.vendor, asked.slug).casefold()), None, asked.slug
+            return self._with_number(asked.vendor, asked.sku)
+        return self._parts.get(key_of(asked.vendor, asked.slug).casefold())
 
     def _with_number(self, vendor: Vendor, sku: str) -> Part | None:
         found = self.db.with_number(vendor.id, sku)

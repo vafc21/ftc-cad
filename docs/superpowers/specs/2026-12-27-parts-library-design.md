@@ -73,7 +73,8 @@ the parts that are here, newest first.
 ```
 
 Every word must match, in any order; the start of a word is enough; "288mm" is "288 mm". First comes the very part
-number, then numbers as typed (3 holes before 33), then parts that are here, then the rest by name and size.
+number, then numbers as typed (3 holes before 33), then parts that are here, then the rest by name and size. A pasted
+product link finds its part.
 
 `POST /parts/fetch` with exactly one of `{"key": ...}` and `{"text": ...}` answers with that part and its files. It
 needs the right to keep a version (`keep`: Builders and up). It usually takes 10 to 25 s; a laptop waits at most 85 s,

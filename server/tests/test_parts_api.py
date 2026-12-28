@@ -55,7 +55,7 @@ async def test_everyone_with_a_laptop_may_search(api):
 
 
 @pytest.mark.parametrize("query, field", [({"limit": 0}, "limit"), ({"limit": 101}, "limit"), ({"limit": "x"}, "limit"),
-                                          ({"vendor": "andymark"}, "vendor"), ({"q": "x" * 201}, "q")])
+                                          ({"vendor": "andymark"}, "vendor"), ({"q": "x" * 501}, "q")])
 async def test_a_search_that_makes_no_sense_is_400(api, query, field):
     answer = await search(api, **query)
     assert (answer.status_code, answer.json()) == (400, {"error": f"The request is not valid: {field}."})

@@ -600,7 +600,7 @@ def _add_routes(app: FastAPI, store: Store, hub: Hub, jobs: Jobs, usage: Usage, 
 
 def _add_part_routes(app: FastAPI, parts: PartLibrary) -> None:
     @app.get("/parts/search")
-    async def search_parts(q: Annotated[str, Query(max_length=200)] = "", vendor: Literal["gobilda", "rev"] | None = None,
+    async def search_parts(q: Annotated[str, Query(max_length=500)] = "", vendor: Literal["gobilda", "rev"] | None = None,
                            limit: Annotated[int, Query(ge=1, le=100)] = 50):
         """Both vendors' whole catalogues; without words, the parts that are here. Never waits for a vendor."""
         return parts.search(q, vendor, limit)
