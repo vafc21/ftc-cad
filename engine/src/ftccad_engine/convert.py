@@ -36,7 +36,9 @@ def _convert_mesh(source: Source, out_dir: str, stage: Callable[[str], None]) ->
     assembly.save_copy(copy, out_dir)
     stage("model")
     assembly.write_glb(meshes.document_of(mesh.parts, out_dir), _model(out_dir))
-    return {"kind": source.kind, **meshes.report(mesh, sum(len(body.solids) for body in bodies or []), left_out)}
+    report = meshes.report(mesh, sum(len(body.solids) for body in bodies or []), left_out)
+    meshes.check_model(_model(out_dir), mesh, report["total_size"])
+    return {"kind": source.kind, **report}
 
 
 def _model(out_dir: str) -> str:

@@ -49,6 +49,9 @@ _FARTHEST = 1e9  # mm; a number beyond this is damage
 _SMOOTH = 0.4  # radians: corners flatter than this are shaded as one round surface (edges.ts draws lines from 25°)
 _POINT_STEP = 4  # digits after the point of a mm: corners of a body closer than this are one corner
 
+# OpenCASCADE's reader takes an STL for text if none of its first 134 bytes is above "~", and then finds nothing in it.
+# Those are this head, the count and one triangle, and small whole numbers have only small bytes.
+_STL_HEAD = b"FTC CAD\xff".ljust(80, b"\0")
 STL_TRIANGLE = np.dtype([("normal", "<f4", 3), ("corners", "<f4", (3, 3)), ("extra", "<u2")])
 
 
@@ -88,15 +91,22 @@ def read_mesh(kind: str, path: str, unit: str | None) -> Mesh:
             mesh = Mesh(reader(path, MM_PER_UNIT[units]), units, units_from)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError, struct.error):
         raise damaged(f"{NAMES[kind]} file") from None
+    for part in mesh.parts:
+        if not (np.abs(part.corners) < _FARTHEST).all():  # also when it is no number
+            raise damaged(f"{NAMES[kind]} file")
+        part.corners = _with_area(part.corners)
     mesh.parts = [part for part in mesh.parts if len(part.corners)]
     if not mesh.parts:
         raise ImportProblem("empty", f"There is no shape in this {NAMES[kind]} file.")
-    for part in mesh.parts:
-        if not np.abs(part.corners).max() < _FARTHEST:  # also when it is no number
-            raise damaged(f"{NAMES[kind]} file")
     if len(mesh.parts) > MAX_PARTS:
         mesh.parts = [Part("", None, np.concatenate([part.corners for part in mesh.parts]))]
     return mesh
+
+
+def _with_area(corners: np.ndarray) -> np.ndarray:
+    """Without the triangles that are only a point or a line: nothing shows them, so they aren't measured either."""
+    a, b, c = np.moveaxis(corners, 1, 0)
+    return corners[(a != b).any(1) & (b != c).any(1) & (c != a).any(1)]
 
 
 def short_count(count: int) -> str:
@@ -504,11 +514,12 @@ def document_of(parts: Iterable[Part], folder: str) -> TDocStd_Document:
         raw = np.zeros(len(part.corners), STL_TRIANGLE)
         raw["corners"] = part.corners
         with open(path, "wb") as file:
-            file.write(b"FTC CAD".ljust(80, b"\0") + struct.pack("<I", len(raw)))
+            file.write(_STL_HEAD + struct.pack("<I", len(raw)))
             raw.tofile(file)
         triangulation = RWStl.ReadFile_s(path, _SMOOTH, Message_ProgressRange())
-        if triangulation is None or triangulation.NbTriangles() == 0:
-            continue  # all its triangles are points or lines
+        # read_mesh left no triangle without an area, but a STL's numbers are shorter: tiny ones can become a point.
+        if triangulation is None or triangulation.NbTriangles() < max(1, len(_with_area(raw["corners"]))):
+            raise _wrong_model()
         face = TopoDS_Face()
         BRep_Builder().MakeFace(face, triangulation)
         label = shapes.AddShape(face, False)
@@ -518,6 +529,24 @@ def document_of(parts: Iterable[Part], folder: str) -> TDocStd_Document:
     if os.path.exists(path):
         os.remove(path)
     return doc
+
+
+def _wrong_model() -> ImportProblem:
+    return ImportProblem("model", "The app's 3D model of this file came out wrong, so it isn't shown. Save the file as STEP "
+                                  "in the program it comes from, then drop that here.")
+
+
+def check_model(path: str, mesh: Mesh, total_size: list[float]) -> None:
+    """Refuses a 3D model that isn't what the report says of the mesh: nobody would notice that a part is missing."""
+    try:
+        shown = read_mesh("glb", path, None).parts
+    except ImportProblem:
+        raise _wrong_model() from None
+    points = [part.corners.reshape(-1, 3) for part in shown]
+    size = np.max([p.max(0) for p in points], 0) - np.min([p.min(0) for p in points], 0)
+    # The model's numbers are shorter than the report's, which shows far away from the origin.
+    if len(shown) != len(mesh.parts) or np.abs(size - total_size).max() > 0.01 + 1e-3 * max(total_size):
+        raise _wrong_model()
 
 
 def body_document(bodies: list[Body]) -> TDocStd_Document:
