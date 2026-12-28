@@ -2,6 +2,7 @@ import { expect, test, vi } from "vitest";
 import type { Part } from "../lib/parts";
 import { type FileItem, type RobotItem, writeRobot } from "../lib/robot";
 import type { FileReport } from "../lib/robotFiles";
+import { laptopFilesOf } from "./laptopFiles";
 import { PartsLibrary } from "./parts";
 import { RobotEditor, type RobotDeps } from "./robot";
 
@@ -223,6 +224,16 @@ test("while a file is being removed, an import or a part of the same file waits,
   }
 });
 
+test("a file that a robot lists stays, also when an import brings it to this laptop and is given up", async () => {
+  const { files, stored } = laptopWith();
+  const store = laptopFilesOf(files as unknown as RobotDeps["files"]);
+  store.list(ARM); // kept on another laptop, and not here yet
+  stored.add(ARM);
+  await store.copy(async () => ({ sha256: ARM, name: "arm", bytes: 1, wasNew: true }));
+  await store.letGo(ARM);
+  expect(files.forgetRobotFile).not.toHaveBeenCalled();
+});
+
 /** Always the same numbers for one seed. */
 const random = (seed: number) => () => ((seed = (seed * 48271) % 2147483647) / 2147483647);
 
@@ -263,15 +274,19 @@ async function run(seed: number): Promise<string[]> {
       return !importing && !keeping && doc.items.every(({ id }) => ["shown", "failed"].includes(views[id]?.step));
     }) && libraries.every((library) => library.getState().jobs.every(({ step }) => step.at === "failed"));
   await vi.waitFor(() => expect(isIdle()).toBe(true), { timeout: 5000, interval: 2 });
-  await settle();
+  // Nothing in the state tells of a removal either.
+  const left = () => [...stored].filter((file) => !used.has(file));
+  await vi.waitFor(() => expect(left()).toEqual([]), { timeout: 5000, interval: 2 }).catch(() => {});
   const wrong: string[] = [];
   for (const editor of robots) {
     const { doc, kept, views } = editor.getState();
-    for (const one of [...doc.items, ...kept.items] as FileItem[]) if (!stored.has(one.file) || !ready.has(one.file)) wrong.push(`seed ${seed}: a robot's file is gone`);
+    for (const one of [...doc.items, ...kept.items] as FileItem[]) if (!stored.has(one.file)) wrong.push(`seed ${seed}: a robot's file is gone`);
+    // Only what is in the list: a file read in other units, kept and changed again at once was never shown.
+    for (const one of doc.items as FileItem[]) if (!ready.has(one.file)) wrong.push(`seed ${seed}: a robot's file isn't converted`);
     for (const { id } of doc.items) if (views[id].step === "failed") wrong.push(`seed ${seed}: an item failed`);
   }
   for (const library of libraries) for (const { step } of library.getState().jobs) wrong.push(`seed ${seed}: a part ${JSON.stringify(step)}`);
-  for (const file of stored) if (!used.has(file)) wrong.push(`seed ${seed}: a file is left that nobody ever used`);
+  for (const _ of left()) wrong.push(`seed ${seed}: a file is left that nobody ever used`);
   return wrong;
 }
 

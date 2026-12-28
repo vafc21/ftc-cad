@@ -1,4 +1,5 @@
 """Finding the CAD file in what the user dropped: marked files, zips and gzips, also hostile ones."""
+import errno
 import gzip
 import os
 import struct
@@ -168,6 +169,22 @@ def test_a_zip_damaged_in_the_middle_however_it_was_packed(opened, tmp_path, met
     data[middle:middle + 400] = bytes(byte ^ 0xA5 for byte in data[middle:middle + 400])
     kind, message = _refusal(opened, bytes(data))
     assert kind == "damaged" and "zip" in message
+
+
+@pytest.mark.parametrize("packed", [
+    lambda tmp_path: _zip(tmp_path, [("arm.step", STEP)]),
+    lambda tmp_path: gzip.compress(STEP),
+])
+def test_a_full_disk_is_not_told_as_a_damaged_zip(opened, tmp_path, monkeypatch, packed):
+    data = packed(tmp_path)
+
+    def full(*_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(unpack, "_copy", full)
+    with pytest.raises(OSError) as error:
+        opened(data)
+    assert error.value.errno == errno.ENOSPC
 
 
 def test_a_3mf_is_a_zip_of_its_own_kind(opened, tmp_path):
