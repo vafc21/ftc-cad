@@ -178,6 +178,7 @@ To switch it off, set `FTCCAD_AUTO_UPDATE=0` in `/etc/ftccad/ftccad.env`; by han
   update ends and then every night until it runs (`/var/lib/ftccad-models/start.json` is there as long). A server that
   hangs while it stops for an update is ended after 30 seconds, with exit code 1, so that systemd starts it again
   after 10 more, whatever became of the update; the update then waits for the next night. Its log shows where it hung.
+  A server that hears the update only after it has given up starts again in the same way.
 - **Scores.** Every 7 days, and for each new model, BenchCAD's page is read again. If it can't be read or looks
   different, the old scores stay with their date. A new model never gets the old model's score: until the board has
   one for exactly its name and speed it shows as "New, not scored yet".

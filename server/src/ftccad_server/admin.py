@@ -27,6 +27,7 @@ from .parts_db import PARTS_DB_NAME, backup_parts
 from .protocol import clean_text
 from .share import ShareBook, _starts_again, shown
 from .store import CLIS, JETSON, LayoutNotKnown, NameInUse, Store, TeamRefused, backup_database
+from .switch import Places
 from .words import moment, row_name, window_words
 
 log = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ def _set_up_logging() -> None:
 
 
 UPDATE_STOP_S = 30   # update.py waits longer than this, so a server that still runs then has said no
+UPDATE_NOTE = Places().note   # there as long as update.py waits, and until its checks are over
 
 
 def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Launcher, vendors=None) -> None:
@@ -60,6 +62,8 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
     _set_up_logging()   # before the app is built
     from .app import create_app, serve   # not needed, and slow to load, for the other commands
 
+    is_for_update = False
+
     async def run() -> None:
         stop = asyncio.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -67,6 +71,7 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
         app = create_app(settings, adapters, launch, vendors)
 
         def stop_for_update() -> None:
+            nonlocal is_for_update
             if not app.state.jobs.close_if_idle():
                 log.info("A job runs, so the server does not stop for an update.")
                 return
@@ -77,6 +82,7 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
             # updater would, and it may have given up by then: it counts from its question, which a server that
             # hangs can hear late.
             faulthandler.dump_traceback_later(UPDATE_STOP_S, exit=True)
+            is_for_update = True
             stop.set()
 
         asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, stop_for_update)
@@ -85,6 +91,22 @@ def run_server(settings: Settings, adapters: Mapping[str, Adapter], launch: Laun
         await serve(app, settings, stop)
 
     asyncio.run(run())
+    if is_for_update and _is_gone(UPDATE_NOTE):
+        # The question was heard only after update.py had given up (the loop stood still), and it has seen a server
+        # that runs. So nobody starts this one again but systemd, and only after a failure.
+        log.warning("The update did not wait for this stop, so the server starts again.")
+        sys.exit(1)
+
+
+def _is_gone(path: Path) -> bool:
+    """Only if that is sure: a stop that is told as a failure for nothing would keep every update from going on."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 # ---- limit: FTC CAD's share of each plan ----

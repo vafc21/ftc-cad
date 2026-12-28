@@ -10,8 +10,10 @@ GET /usage gives the numbers recorded in fixtures/usage.
 """
 import argparse
 import os
+from pathlib import Path
 
 from fake_cli import MODES, fake_adapters
+from ftccad_server import admin
 from ftccad_server.admin import run_server
 from ftccad_server.config import Settings
 from ftccad_server.launch import local_launcher
@@ -21,4 +23,5 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=MODES, nargs="?", default="plate")
     mode = parser.parse_args().mode
     settings = Settings.from_env({"FTCCAD_PUBLIC_HOST": "127.0.0.1", **os.environ})
+    admin.UPDATE_NOTE = Path(os.environ["FTCCAD_DATA_DIR"]).parent / "switch.json"   # update.py's
     run_server(settings, fake_adapters(mode, settings.mcp_port), local_launcher)

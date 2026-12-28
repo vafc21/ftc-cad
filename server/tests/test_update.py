@@ -534,6 +534,14 @@ def test_a_disk_that_fills_up_during_the_checks_does_not_leave_the_server_stoppe
         assert (models.read_text() if models.exists() else None) == before
 
 
+def test_a_disk_that_is_full_to_the_end_is_said_in_one_line(jetson):
+    jetson.publish(NEW, **OPUS)
+    jetson.file("in-doctor").write_text(FULL + 'ln -sf /dev/full "$ROOT/state/state.json.new"\n')
+    night = jetson.command("--nightly")
+    assert night.returncode == 1 and jetson.server == "active" and jetson.version == NEW
+    assert "No space left on device." in night.stdout and "Traceback" not in night.stderr
+
+
 def test_a_disk_that_is_full_before_never_stops_the_server(jetson):
     jetson.publish(NEW, **OPUS)
     jetson.file("state/switch.json.new").symlink_to("/dev/full")
@@ -662,6 +670,15 @@ def test_a_name_that_means_a_newer_model_and_keeps_failing_is_tried_less_and_les
         if len(jetson.calls(STOPPED)) > count:
             tried.append(day)
     assert tried == [0, 1, 3, 7, 14] and jetson.server == "active" and jetson.labels == LABELS
+
+
+def test_a_name_that_means_a_newer_model_that_fails_is_not_told_as_the_old_one(jetson):
+    """The program decides what `opus` means, so the version before does not come back."""
+    jetson.claude(OLD, jetson.claude_text(OLD, **OPUS))
+    jetson.file("doctor-fails").touch()
+    assert jetson.update() == 1
+    assert "Claude Opus 5.7 did not pass the checks" in jetson.said and "stays" not in jetson.said
+    assert f"Claude Code {OLD} runs it already in the place of Claude Opus 5.6" in jetson.said
 
 
 def test_while_that_waits_a_newer_program_is_looked_at_and_may_pass(jetson):

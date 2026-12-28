@@ -119,7 +119,11 @@ class Update:
                       "journalctl -u ftccad-server -e")
         self.state |= {"at": _now(), "said": " ".join(self.said) or otherwise}
         print(self.state["said"], flush=True)   # first: a full disk can keep it from being saved
-        self._save_state()
+        try:
+            self._save_state()
+        except OSError as error:   # the next night then finds what was tried, and what became of it
+            self.failed = True
+            print(f"This could not be saved: {error.strerror}.", flush=True)
         return 1 if self.failed else 0
 
     def _save_state(self) -> None:
@@ -319,7 +323,8 @@ class Update:
             del self.state["trying"]
             if version is not None:
                 self._drop(version)
-            return self._did_not_pass(key, what, str(why))
+            runs = f"Claude Code {installed} runs it already in the place of {_and([before[id] for id in new])}"
+            return self._did_not_pass(key, what, str(why), runs if key == "names" else None)
         del self.state["trying"]
         self.state.get("failed", {}).pop(key, None)
         if version is not None:
@@ -335,11 +340,14 @@ class Update:
         self.state["changes"] = [*self.state.get("changes", []), {"at": _now(), "text": text}][-KEPT_CHANGES:]
         self._save_state()
 
-    def _did_not_pass(self, key: str, what: str, why: str) -> None:
+    def _did_not_pass(self, key: str, what: str, why: str, runs: str | None = None) -> None:
+        """`runs`: said if the model before does not come back, because the installed program itself has changed."""
         self.failed = True
         again = self._wait_longer(key)
-        self._say(f"{what} did not pass the checks, so the version before stays: {why.rstrip('.')}. "
-                  f"Next try on {again}")
+        reason = why.rstrip(".")
+        self._say(f"{what} did not pass the checks" + (f": {reason}. {runs}, so look at it soon. " if runs else
+                                                       f", so the version before stays: {reason}. ")
+                  + f"Next try on {again}")
 
     def _wait_longer(self, key: str) -> date:
         """The day of the next try: tomorrow after the first failure, then later and later."""

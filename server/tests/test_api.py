@@ -1140,6 +1140,7 @@ async def test_an_update_stops_the_server_only_when_no_job_runs(tmp_path):
     """SIGUSR1 (update.py): the server decides and stops in one step, so no job can start in between."""
     command = Command(tmp_path)
     done = tmp_path / "go on"
+    (tmp_path / "switch.json").touch()   # the update waits for the answer
     async with command.run("gate") as process, command.ws() as desk:
         await desk.send(JobStart(project_id=command.project, base_version=1, message=str(done),
                                  model="opus", effort="high"))
@@ -1157,6 +1158,16 @@ async def test_an_update_stops_the_server_only_when_no_job_runs(tmp_path):
         assert await desk.closed() == 1012   # "the server is restarting"
     assert "A job runs, so the server does not stop for an update." in command.log
     assert "No job runs: the server stops for an update." in command.log
+
+
+async def test_a_server_that_hears_the_update_too_late_is_started_again(tmp_path):
+    """Its loop stood still for longer than the update waits. Nobody but systemd starts it then, and only after a
+    failure (Restart=on-failure)."""
+    command = Command(tmp_path)
+    async with command.run("plate") as process:
+        process.send_signal(signal.SIGUSR1)   # and there is no switch.json any more
+        assert await process.wait() == 1
+    assert "The update did not wait for this stop" in command.log and "Traceback" not in command.log
 
 
 HANGS = """import re, sys, threading, time
