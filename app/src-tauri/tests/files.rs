@@ -712,11 +712,9 @@ fn the_three_part_robot_converts_with_the_real_engine() {
     assert!(split(&model).1.starts_with(b"glTF"));
 }
 
-/// A 10 mm cube in the corner of the axes has only small bytes in its numbers, and OpenCASCADE
-/// once took it for a text without any triangle.
-#[test]
-fn a_small_cube_is_in_its_3d_model_with_the_real_engine() {
-    let corner = |i: usize| [i >> 2 & 1, i >> 1 & 1, i & 1].map(|side| side as f32 * 10.0);
+/// A cube in the corner of the axes, as binary STL.
+fn cube(side: f32) -> Vec<u8> {
+    let corner = |i: usize| [i >> 2 & 1, i >> 1 & 1, i & 1].map(|n| n as f32 * side);
     let mut stl = [&[b'x'; 80][..], &12u32.to_le_bytes()].concat();
     for [a, b, c, d] in [
         [0, 1, 3, 2],
@@ -738,10 +736,17 @@ fn a_small_cube_is_in_its_3d_model_with_the_real_engine() {
             stl.extend([0; 2]);
         }
     }
+    stl
+}
+
+/// A small one has only small bytes in its numbers, and OpenCASCADE once took it for a text
+/// without any triangle.
+#[test]
+fn a_small_cube_is_in_its_3d_model_with_the_real_engine() {
     let bench = Bench::new();
     let store = FileStore::new(&bench.path("data"));
     let path = bench.path("cube.stl");
-    fs::write(&path, stl).unwrap();
+    fs::write(&path, cube(10.0)).unwrap();
     let sha256 = store.import(&path).unwrap().sha256;
     let report = convert_file(
         &bench.engine,
@@ -759,6 +764,37 @@ fn a_small_cube_is_in_its_3d_model_with_the_real_engine() {
         shown.contains(r#""meshes":[{"#),
         "the 3D model is empty: {shown}"
     );
+}
+
+/// Robots whose project isn't made yet have one id (state/cadStart.ts).
+#[test]
+fn converts_at_once_with_one_id_dont_disturb_each_other_with_the_real_engine() {
+    let bench = Bench::new();
+    let store = FileStore::new(&bench.path("data"));
+    std::thread::scope(|scope| {
+        for side in [11.0, 12.0, 13.0, 14.0] {
+            let (bench, store) = (&bench, &store);
+            scope.spawn(move || {
+                let path = bench.path(&format!("cube {side}.stl"));
+                fs::write(&path, cube(side)).unwrap();
+                let sha256 = store.import(&path).unwrap().sha256;
+                let cancel_id = format!("cancel {side}");
+                convert_file(
+                    &bench.engine,
+                    store,
+                    "start",
+                    &sha256,
+                    &cancel_id,
+                    &mut |_| {},
+                )
+                .unwrap_or_else(|error| panic!("{error:?}\n{}", bench.log()));
+                let model = file_model(store, &sha256).unwrap();
+                assert_eq!(split(&model).0["total_size"], json!([side, side, side]));
+            });
+        }
+    });
+    let folders = fs::read_dir(bench.path("jobs")).unwrap().count();
+    assert_eq!(folders, 1);
 }
 
 /// An STL in millimetres, then read as inches, then in the exported robot: the way of a file
