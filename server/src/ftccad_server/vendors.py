@@ -27,13 +27,12 @@ class Vendor:
     step_folder: str
     step_ending: str
     numbers: re.Pattern      # a part number as typed: with, without or with other dashes
-    least_parts: int         # a first list shorter than this is not the whole catalogue
 
 
 GOBILDA = Vendor("gobilda", "goBILDA", "https://www.gobilda.com", frozenset({"www.gobilda.com", "gobilda.com"}),
-                 "/content/step_files/", ".zip", re.compile(r"(\d{4})[- ]?(\d{4})[- ]?(\d{4})"), 1000)
+                 "/content/step_files/", ".zip", re.compile(r"(\d{4})[- ]?(\d{4})[- ]?(\d{4})"))
 REV = Vendor("rev", "REV", "https://www.revrobotics.com", frozenset({"www.revrobotics.com", "revrobotics.com"}),
-             "/content/cad/", ".STEP", re.compile(r"(?:REV[- ]?)?(\d{2})[- ]?(\d{4})(?:[- ]?(PK\d{1,3}|RFB))?", re.I), 150)
+             "/content/cad/", ".STEP", re.compile(r"(?:REV[- ]?)?(\d{2})[- ]?(\d{4})(?:[- ]?(PK\d{1,3}|RFB))?", re.I))
 VENDORS = {vendor.id: vendor for vendor in (GOBILDA, REV)}
 
 
