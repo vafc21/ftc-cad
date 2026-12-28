@@ -1,0 +1,11 @@
+[Unit]
+Description=FTC CAD: looks for newer AI models every night
+
+[Timer]
+# Away from the backup at 03:30.
+OnCalendar=*-*-* 04:30:00
+# A night when the Jetson was off is made up for at the next start.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

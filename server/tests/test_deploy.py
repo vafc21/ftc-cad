@@ -118,6 +118,35 @@ def test_the_backup_runs_every_night_as_ftccad():
     assert service["User"] == ["ftccad"] and service["ExecStart"] == ["/opt/ftccad/bin/ftccad-server backup"]
 
 
+def test_the_models_are_looked_at_every_night_as_root_away_from_the_backup():
+    timer, service = unit("ftccad-models.timer"), unit("ftccad-models.service")
+    assert timer["OnCalendar"] == ["*-*-* 04:30:00"] and timer["Persistent"] == ["true"]
+    assert timer["WantedBy"] == ["timers.target"]
+    assert service["Type"] == ["oneshot"] and "User" not in service   # the programs and the list are root's
+    assert service["ExecStart"] == ["/opt/ftccad/bin/ftccad-server update-models --nightly"]
+    # However it ends, what it had begun is put back and the server started; that takes a while.
+    assert service["ExecStopPost"] == ["/opt/ftccad/bin/ftccad-server update-models --recover all"]
+    assert int(service["TimeoutStopSec"][0]) >= 240
+    # Never while the server is still starting: a server on its way up could miss the note of a change.
+    assert "ftccad-server.service" in service["After"][0]
+
+
+def test_the_longest_update_ends_within_the_time_systemd_gives_it():
+    from ftccad_server import claude_release, doctor, switch
+    service = unit("ftccad-models.service")
+    hours = int(re.fullmatch(r"(\d+)h", service["TimeoutStartSec"][0]).group(1))
+    # The program and 5 small files (download.py: each within twice its time and a minute), one long check for Claude,
+    # and a short one for each of the 4 GPT lines (at most doctor.TRY_S and some more).
+    downloads = 2 * claude_release.DOWNLOAD_S + 60 + 5 * (2 * 120 + 60)
+    assert hours * 3600 > downloads + switch.DOCTOR_S + 4 * (doctor.TRY_S + 120)
+
+
+def test_before_every_start_the_server_puts_back_a_change_that_was_cut_off():
+    """"+": as root. If it fails, the server does not start."""
+    assert unit("ftccad-server.service")["ExecStartPre"] == [
+        "+/opt/ftccad/bin/ftccad-server update-models --recover server"]
+
+
 def test_the_default_settings_work_and_leave_the_address_to_tailscale():
     env = {}
     for line in text("ftccad.env").splitlines():
@@ -177,6 +206,8 @@ READ_ONLY = {
     "systemctl": 'case "$1" in is-active|is-enabled) exit 3;; esac; exit 99',
     "ss": "exit 0",
     "sha256sum": "exit 99",
+    "flock": "exit 0",
+    "gpgv": "exit 99",
 }
 CHANGING = ["useradd", "groupadd", "usermod", "install", "mkdir", "chmod", "chown", "ln", "cp", "mv", "rm", "curl",
             "tar", "visudo", "systemd-tmpfiles", "sudo", "runuser", "mktemp", "tee", "touch"]
@@ -221,6 +252,7 @@ def test_plan_lists_every_change_and_changes_nothing(jetson):
                    "/opt/ftccad/claude/2.1.358/claude", "/var/lib/ftccad-claude/.local/bin/claude", "/var/lib/ftccad-codex/.codex",
                    "ftccad ALL = (ftccad-claude, ftccad-codex) NOPASSWD: /opt/ftccad/bin/run-cli, /opt/ftccad/bin/stop-cli",
                    "/etc/systemd/system/ftccad-server.service", "ftccad-backup.timer", "/etc/ftccad/ftccad.env",
+                   "/etc/systemd/system/ftccad-models.service", "ftccad-models.timer enabled", "/var/lib/ftccad-models",
                    "/etc/ftccad/claude-mcp.json", "/usr/local/bin/ftccad-server", f"Tailscale address {TAILSCALE}",
                    "Nothing has been changed."):
         assert needed in out, needed
@@ -309,9 +341,44 @@ def test_another_user_goes_through_sudo_as_ftccad(wrapper, jetson):
     assert f"sudo -u ftccad -- {wrapper['path'].resolve()} add-laptop desk" in jetson["log"].read_text()
 
 
+# ---- update-models: the one command that stays root ----
+
+@pytest.fixture
+def as_root(wrapper, jetson):
+    """The wrapper typed with sudo, and a python in the venv that says how it was started."""
+    (jetson["stubs"] / "id").write_text('#!/bin/bash\ncase "$1" in -u) echo 0;; *) echo root;; esac\n')
+    python = wrapper["env_file"].parent / "venv" / "bin" / "python"
+    python.write_text('#!/bin/bash\necho "args: $*"\nenv | cut -d= -f1 | sort | tr "\\n" " "\necho\npwd\n')
+    python.chmod(0o755)
+    return wrapper
+
+
+def test_update_models_runs_as_root_from_the_venv_with_nothing_of_the_callers_environment(as_root, jetson):
+    as_root["env_file"].write_text("echo the settings were run as root\n")   # they are not needed, so not read
+    result = subprocess.run([str(as_root["path"]), "update-models", "--check"], capture_output=True, text=True, cwd="/tmp",
+                            env={"PATH": jetson["path"], "PYTHONPATH": "/tmp/evil", "BASH_ENV": "", "LD_PRELOAD": ""})
+    args, names, folder = result.stdout.splitlines()
+    assert args == "args: -I -m ftccad_server.update --check" and folder == "/"
+    assert set(names.split()) <= {"PATH", "HOME", "LANG", "LC_ALL", "PWD", "SHLVL", "_"}
+    assert "sudo" not in (jetson["log"].read_text() if jetson["log"].exists() else "")
+
+
+def test_update_models_without_sudo_says_how(as_root, jetson):
+    (jetson["stubs"] / "id").write_text('#!/bin/bash\ncase "$1" in -u) echo 1000;; *) echo mra;; esac\n')
+    result = call(as_root, jetson, "update-models", "--check")
+    assert result.returncode == 1 and result.stdout == ""
+    assert result.stderr == "Run it with sudo: sudo ftccad-server update-models --check\n"
+
+
+@pytest.mark.parametrize("args", [["doctor", "update-models"], ["invite", "update-models"], ["update-models-x"], []])
+def test_every_other_command_still_leaves_root_behind(as_root, jetson, args):
+    call(as_root, jetson, *args)
+    assert f"sudo -u ftccad -- {as_root['path'].resolve()} {' '.join(args)}".rstrip() in jetson["log"].read_text()
+
+
 # ---- Important 1: root never works through a link in a folder a service user owns ----
 
-PLACES = ("OPT", "ETC", "SUDOERS", "UNITS", "TMPFILES", "LINK", "HOME_SERVER", "HOME_CLAUDE", "HOME_CODEX")
+PLACES = ("OPT", "ETC", "SUDOERS", "UNITS", "TMPFILES", "LINK", "HOME_SERVER", "HOME_CLAUDE", "HOME_CODEX", "MODELS_STATE")
 
 
 @pytest.fixture
@@ -381,6 +448,78 @@ def test_steps_in_a_service_users_folders_run_as_that_user():
         for line in body.group(1).splitlines():
             if re.search(r"\b(install|mkdir|chmod|chown|ln|python)\b", line) and "local " not in line:
                 assert "as_user" in line, (function, line)
+
+
+# ---- install.sh and what the nightly update has done ----
+
+def installed_claude(places, version, whole=True):
+    folder = places["paths"]["OPT"] / "claude"
+    (folder / version).mkdir(parents=True)
+    if whole:
+        (folder / version / "claude").write_text("#!/bin/sh\n")
+        (folder / version / "claude").chmod(0o755)
+    (folder / "current").symlink_to(version)
+
+
+def claude_line(places, jetson) -> str:
+    result, changed = run_install(places, jetson, "--plan")
+    assert result.returncode == 0 and changed == [], result.stdout + result.stderr
+    [line] = [line for line in result.stdout.splitlines() if re.match(r"  (ok|change) +Claude Code ", line)]
+    return " ".join(line.split())
+
+
+@pytest.mark.parametrize("version", ["2.1.1000", "2.2.0", "10.0.0"])
+def test_the_plan_keeps_a_newer_claude_code_that_the_nightly_update_installed(places, jetson, version):
+    installed_claude(places, version)
+    assert claude_line(places, jetson) == (f"ok Claude Code {version} is newer than the pinned 2.1.358: the nightly update "
+                                           "installed it after its checks, so it is kept")
+
+
+@pytest.mark.parametrize("version, whole", [("2.1.99", True), ("2.1.346", True), ("2.1.1000", False), ("9.x", True)])
+def test_an_older_or_broken_claude_code_is_replaced_by_the_pinned_one(places, jetson, version, whole):
+    installed_claude(places, version, whole)
+    assert claude_line(places, jetson).startswith("change Claude Code 2.1.358 from https://downloads.claude.ai/")
+
+
+def test_an_install_waits_for_an_update_that_is_at_work(places, jetson):
+    places["paths"]["MODELS_STATE"].mkdir(parents=True)
+    (jetson["stubs"] / "flock").write_text(f'#!/bin/bash\necho "flock $*" >> "{jetson['log']}"\nexit 1\n')
+    result, changed = run_install(places, jetson, root=True)
+    assert result.returncode == 1 and changed == []
+    assert "models is being checked now" in result.stderr and "nothing was changed" in result.stderr
+    assert "flock -n 9" in jetson["log"].read_text()
+
+
+def test_an_install_first_puts_back_an_update_that_was_cut_off(places, jetson):
+    state, venv = places["paths"]["MODELS_STATE"], places["paths"]["OPT"] / "venv" / "bin"
+    state.mkdir(parents=True)
+    venv.mkdir(parents=True)
+    (state / "switch.json").write_text("{}")
+    (venv / "python").write_text(f'#!/bin/bash\necho "python $*" >> "{jetson["log"]}"\nexit 1\n')
+    (venv / "python").chmod(0o755)
+    result, _ = run_install(places, jetson, "--plan")
+    assert "an update of the models that was cut off is put back first" in result.stdout
+    assert "--recover" not in jetson["log"].read_text()
+    result, changed = run_install(places, jetson, root=True)
+    assert result.returncode == 1 and changed == [] and "nothing was changed" in result.stderr
+    calls = jetson["log"].read_text()
+    assert "python -I -m ftccad_server.update --recover all" in calls and "flock" not in calls
+
+
+def test_the_nightly_update_is_switched_on_only_after_the_server_was_restarted():
+    """An older server does not know the updater's question whether a job runs."""
+    script = text("install.sh")
+    assert script.index("systemctl restart ftccad-server.service") < script.index("enable_now ftccad-models.timer")
+
+
+def test_install_sh_and_the_updater_use_the_same_places():
+    from ftccad_server.models import UPDATED_FILE
+    from ftccad_server.switch import Places
+    places = Places()
+    assert setting("install.sh", "OPT") == str(places.opt) and setting("install.sh", "ETC") == str(places.etc)
+    assert setting("install.sh", "MODELS_STATE") == str(places.state) and places.models == UPDATED_FILE
+    assert setting("install.sh", "HOME_CLAUDE") == str(places.homes / "ftccad-claude")
+    assert setting("install.sh", "HOME_CODEX") == str(places.homes / "ftccad-codex")
 
 
 # ---- minors 5 and 6 ----

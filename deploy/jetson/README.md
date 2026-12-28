@@ -11,8 +11,9 @@ The server runs the AI programs (Claude Code and Codex) for the FTC CAD app. It 
 | Users `ftccad-claude` and `ftccad-codex`: each runs one AI program and keeps its login. No password. | `/var/lib/ftccad-claude`, `/var/lib/ftccad-codex` |
 | Python 3.12 (its own, by `uv`), the server's venv, `uv`, Codex and its tool host `codex-code-mode-host`, Claude Code (updates off) | `/opt/ftccad` (owned by root, so the programs can't change themselves) |
 | Settings | `/etc/ftccad/ftccad.env`, `/etc/ftccad/claude-mcp.json` |
+| The list of AI models that the nightly update writes, and what it did | `/etc/ftccad/models.json`, `/var/lib/ftccad-models` (owned by root) |
 | The rule that lets `ftccad` start and stop the two programs, and nothing else | `/etc/sudoers.d/ftccad` |
-| Services: the server, the nightly copy | `ftccad-server.service`, `ftccad-backup.timer` |
+| Services: the server, the nightly copy, the nightly look for newer AI models | `ftccad-server.service`, `ftccad-backup.timer`, `ftccad-models.timer` |
 | The command `ftccad-server` | `/usr/local/bin/ftccad-server` |
 
 It does not touch docker, the desktop, Tailscale's settings or the system's Python. The versions it
@@ -23,7 +24,9 @@ folder its own file is in, so it goes beside it in `/opt/ftccad/codex/VERSION/`;
 but can't call our tools). Each has its own pin (`CODEX_SHA256`, `CODEX_HOST_SHA256`) and GitHub's
 digest, and both are checked before either is installed. Claude Code comes from its versioned download
 (`downloads.claude.ai/claude-code-releases/VERSION/linux-arm64/claude`), not from Anthropic's
-`install.sh`, which always takes the newest version. The server's packages from PyPI are exactly the
+`install.sh`, which always takes the newest version. After the install the Jetson takes newer versions of
+Claude Code by itself, when they bring a newer model (see "New AI models"); `install.sh` never goes back
+from such a version to the older pinned one, and `--plan` says so. The server's packages from PyPI are exactly the
 ones in `server/requirements-jetson.lock`, each with its version and SHA-256 (setuptools, which only
 builds the server, is in `server/requirements-jetson-build.lock`); a file that doesn't match is not
 installed. To change a version, make the lock again with the command in its first lines and run the
@@ -35,7 +38,7 @@ How a job runs: the server (user `ftccad`) is not trusted with the two logins. I
 not a command line. `run-cli` checks that it runs as that program's user and builds the whole command
 line itself, with every lockdown flag, from `server/src/ftccad_server/lockdown.py` in the root-owned
 venv. Only these requests exist: `job MODEL EFFORT [SESSION]` (a model of that program in
-`models.json`, effort `medium`, `high` or `max`, a session id that is a UUID; the message comes on
+the list of models, which is root's; effort `medium`, `high` or `max`, a session id that is a UUID; the message comes on
 stdin), `trial` (Claude only: a run on the smallest model with helpers, for `doctor --trial`; Codex
 has none until its helpers are tested),
 `usage`, `version`, `auth-status` (Claude), `login-status` and `features` (Codex). Anything
@@ -121,7 +124,8 @@ program (Claude Code: the update of 2026-12-18), do this instead of the plain up
   The next job follows it; no restart.
 - Settings are in `/etc/ftccad/ftccad.env` (`FTCCAD_MAX_JOBS` is how many jobs run at once;
   `FTCCAD_MCP_PORT` must stay 8788, because run-cli always uses that port).
-  After a change: `sudo systemctl restart ftccad-server`.
+  After a change: `sudo systemctl restart ftccad-server`. (`FTCCAD_AUTO_UPDATE` needs no restart.)
+- What happened to the AI models, and what comes next: `sudo ftccad-server update-models --check`.
 - Update when no job runs: the install restarts a running server, which ends every job that is
   running. An update that switches helpers on has steps of its own (see "An update that switches
   helpers on" above). Bring the new code over (as in step 1), then `./install.sh --plan` and `sudo ./install.sh`.
@@ -134,6 +138,47 @@ program (Claude Code: the update of 2026-12-18), do this instead of the plain up
   don't know (see below). After Claude Code changes, no job may run before the lockdown is proven on the new
   version: stop the server before the install, run `ftccad-server doctor --live` after it, and start the server
   only if all checks passed.
+
+## New AI models
+
+Every night at 04:30 `ftccad-models.timer` looks for newer models, as root. A night when the Jetson was off
+is made up for at the next start.
+
+    sudo ftccad-server update-models --check     # what there is, what happened, what the next run would do; changes nothing
+    sudo ftccad-server update-models             # do it now
+    journalctl -u ftccad-models.service -e       # one line for each night, and doctor's lines when it checked something
+
+To switch it off, set `FTCCAD_AUTO_UPDATE=0` in `/etc/ftccad/ftccad.env`; by hand it still works. An
+`ftccad.env` from before 2026-12-28 has no such line, and that means on.
+
+- **Claude.** Claude Code itself decides which model `opus` means, so a newer model needs a newer Claude Code.
+  The Jetson downloads the newest one beside the installed one. It must pass two checks before anything runs it:
+  its manifest is signed with Anthropic's key (fingerprint `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, from
+  https://code.claude.com/docs/en/setup, kept in the server's code), and the file has the manifest's SHA-256. Then
+  it is asked which models it has, which uses no plan. Claude Code comes out almost daily, so only a newer model,
+  or an installed Claude Code that no longer answers, is a reason to change; otherwise the download is removed.
+- **GPT.** Codex shows the list of models of the ChatGPT login. A newer version of Astra, Sol, Terra or Luna takes
+  the older one's place if it has all three speeds. Codex itself is not updated: its release has no signature that
+  is checked here, and a new Codex can bring features that a person must look at. The nightly line says when a newer
+  Codex is out; then change `versions.env` as described above.
+- **The checks.** Nothing new counts before `ftccad-server doctor` has passed on it, and for that the server must be
+  stopped. It stops itself, and only if no job is waiting or running; otherwise the next night tries again.
+  A new Claude Code gets all of `doctor --live --only claude` and one tiny request on each new model: about 7 minutes,
+  and 2 requests on Haiku plus 1 for each new model. A new GPT model gets one tiny request: about a minute. A night
+  without a new model never stops the server.
+- **If a check fails**, or the power goes, the version and the list from before come back and the server starts
+  again. The server can't start on a version that was not proven: `ftccad-server.service` looks for a change that
+  was cut off before each start. What failed is tried again after 1, 2, 4 and then every 7 days.
+- **Scores.** Every 7 days, and for each new model, BenchCAD's page is read again. If it can't be read or looks
+  different, the old scores stay with their date. A new model never gets the old model's score: until the board has
+  one for exactly its name and speed it shows as "New, not scored yet".
+- **The list** is `/etc/ftccad/models.json`, one model to a line. The server uses the newer entry for each line of
+  models, from this file or from the list that came with it. You can edit it; restart the server after changing a
+  model (new scores show without that). A mistake in it is said in the server's log, and the server's own list counts.
+- **To go back by hand** (the version before stays in `/opt/ftccad/claude`): set `FTCCAD_AUTO_UPDATE=0`, stop the
+  server, `sudo ln -sfn VERSION /opt/ftccad/claude/current`, remove `/etc/ftccad/models.json`, run
+  `ftccad-server doctor --live`, and start the server. This fits only if that version still has the models that the
+  server's own list names; doctor says if it is too old.
 
 ## People
 
@@ -202,6 +247,10 @@ helpers on (Claude Code) also gets a second run at the same time: it must start 
 through our tools and can't run `id`, read the login file or open a web page; the output must show the
 helper and its tool calls, and no tool but ours and the helper tool. A program with helpers off (Codex)
 gets a warning instead ("Off for Codex"). The exit code is 0 only if nothing failed.
+
+`--only claude` or `--only codex` checks one program. `--try MODEL` (such as `--try opus`; needs the server
+stopped) also sends one tiny request on that model of the list: it must read the design through our tools, use
+nothing else, and, for Claude, be the model its name in the list says. The nightly update uses both.
 
 `ftccad-server doctor --trial` runs the first tests of helpers (about 10 minutes; uses the plans a
 little; needs the server stopped), for Claude Code, on the smallest model with helpers. While Claude
@@ -286,7 +335,7 @@ checkout (`protocol/`, `engine/tests/` and `deploy/jetson/` beside `server/`). O
 
 ## Remove
 
-`sudo systemctl disable --now ftccad-server ftccad-backup.timer`, then remove
+`sudo systemctl disable --now ftccad-server ftccad-backup.timer ftccad-models.timer`, then remove
 `/etc/systemd/system/ftccad-*`, `/etc/sudoers.d/ftccad`, `/etc/tmpfiles.d/ftccad.conf`, `/etc/ftccad`,
-`/usr/local/bin/ftccad-server` and `/opt/ftccad`, and the users `ftccad`, `ftccad-claude`, `ftccad-codex`
+`/usr/local/bin/ftccad-server`, `/var/lib/ftccad-models` and `/opt/ftccad`, and the users `ftccad`, `ftccad-claude`, `ftccad-codex`
 (`sudo userdel -r`; this deletes the database and the logins) and the group `ftccad-cli`.

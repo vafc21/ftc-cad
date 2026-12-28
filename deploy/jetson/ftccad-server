@@ -5,12 +5,24 @@
 # remove-laptop LAPTOP, owner NAME. (add-laptop moved to invite: laptops join with a code.)
 # It always runs as the ftccad user (through sudo when someone else types it), with the settings in
 # /etc/ftccad/ftccad.env. Laptops connect to this computer's Tailscale address unless that file sets one.
+# The one exception is update-models [--check]: the AI programs are root's, so it needs sudo and stays root. It
+# runs only the root-owned venv's own module, without the settings and without the caller's environment.
 set -euo pipefail
 
 ENV_FILE=/etc/ftccad/ftccad.env
 VENV=/opt/ftccad/venv
 SERVER_USER=ftccad
 
+if [ "${1:-}" = update-models ]; then
+    if [ "$(id -u)" != 0 ]; then
+        echo "Run it with sudo: sudo ftccad-server $*" >&2
+        exit 1
+    fi
+    shift
+    cd /
+    exec env -i HOME=/root LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        "$VENV/bin/python" -I -m ftccad_server.update "$@"
+fi
 if [ "$(id -un)" != "$SERVER_USER" ]; then
     exec sudo -u "$SERVER_USER" -- "$(readlink -f "$0")" "$@"
 fi

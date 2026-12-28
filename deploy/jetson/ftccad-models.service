@@ -1,0 +1,15 @@
+[Unit]
+Description=FTC CAD: looks for newer AI models, and uses them once they have passed the checks
+Wants=network-online.target
+# After the server: while that is still starting, the update could not tell whether it runs.
+After=network-online.target ftccad-server.service
+
+[Service]
+# As root: the AI programs and the list of models are root's, so that the server can't change them.
+Type=oneshot
+ExecStart=/opt/ftccad/bin/ftccad-server update-models --nightly
+# However it ended (also killed): a change that did not pass is put back, and the server started again.
+ExecStopPost=/opt/ftccad/bin/ftccad-server update-models --recover all
+TimeoutStartSec=3h
+TimeoutStopSec=300
+Nice=10
