@@ -21,6 +21,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 import ftccad_server.app as app_module
 import ftccad_server.jobs as jobs_module
+import ftccad_server.models as models_module
 import ftccad_server.share as share_module
 import ftccad_server.usage as usage_module
 from fake_cli import PLATE, fake_adapters
@@ -1131,3 +1132,39 @@ async def test_a_signal_stops_the_programs_then_the_server_and_the_next_start_te
     async with command.run("plate"), command.ws() as desk:
         end = await desk.got.end(job)
         assert (end.state, end.reason) == ("failed", "The server was restarted.")
+
+
+async def test_an_update_stops_the_server_only_when_no_job_runs(tmp_path):
+    """SIGUSR1 (update.py): the server decides and stops in one step, so no job can start in between."""
+    command = Command(tmp_path)
+    done = tmp_path / "go on"
+    async with command.run("gate") as process, command.ws() as desk:
+        await desk.send(JobStart(project_id=command.project, base_version=1, message=str(done),
+                                 model="opus", effort="high"))
+        job = await job_of(desk)
+        await desk.got.until(lambda m: getattr(m, "state", None) == "running")
+        process.send_signal(signal.SIGUSR1)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(process.wait(), 1)
+        done.touch()
+        assert (await desk.got.end(job)).state == "done"   # the job went on, and ended as always
+        began = time.monotonic()
+        process.send_signal(signal.SIGUSR1)
+        assert await process.wait() == 0   # not a failure, so systemd does not start it again
+        assert time.monotonic() - began < 10
+        assert await desk.closed() == 1012   # "the server is restarting"
+    assert "A job runs, so the server does not stop for an update." in command.log
+    assert "No job runs: the server stops for an update." in command.log
+
+
+async def test_a_new_reading_of_the_board_shows_without_a_restart(server, tmp_path, monkeypatch):
+    updated = tmp_path / "models.json"
+    monkeypatch.setattr(models_module, "UPDATED_FILE", updated)
+    source = {"name": "BenchCAD", "url": "https://benchcad.com/leaderboard", "read_on": "2027-01-05"}
+    async with server.http() as http:
+        before = (await http.get("/models")).json()
+        updated.write_text(json.dumps({"scores_from": source, "models": [
+            {"cli": "claude", "id": "opus", "label": before[1]["label"], "scores": {"max": {"score": 0.99}}}]}))
+        after = (await http.get("/models")).json()
+    assert [model["id"] for model in after] == [model["id"] for model in before]
+    assert after[1]["ranks"] == {"medium": None, "high": None, "max": {"rank": 1, "score": 0.99, "about": False}}

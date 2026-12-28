@@ -347,6 +347,13 @@ class Jobs:
             for message in _as_messages(result):
                 await self._hub.send(result["laptop_id"], message)
 
+    def close_if_idle(self) -> bool:
+        """False if a job is queued or running. Otherwise no new one starts from now on: the server is to stop."""
+        if self._jobs:
+            return False
+        self._closing = True
+        return True
+
     async def close(self) -> None:
         """Ends every AI program and saves the drafts. The jobs end as they would after a crash."""
         self._closing = True

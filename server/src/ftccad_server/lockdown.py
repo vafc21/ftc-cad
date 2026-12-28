@@ -10,7 +10,8 @@ from the root-owned venv) builds the command line here, with the same adapters t
     auth-status                       Claude Code
     login-status | features           Codex
 
-MODEL must be one of that program's models in models.json, EFFORT one of EFFORTS, SESSION_ID a UUID.
+MODEL must be one of that program's models in the list (models.py: models.json and, on the Jetson, the root-owned
+/etc/ftccad/models.json), EFFORT one of EFFORTS, SESSION_ID a UUID.
 Our tools are always at 127.0.0.1:MCP_PORT. Anything else is refused, and the refusal never repeats
 what was asked. A run with helpers also gets the environment that holds its helpers to its model (extra_env):
 run-cli sets it here, the server can't.
@@ -22,7 +23,7 @@ import signal
 import sys
 
 from . import adapters
-from .adapters import _CODEX_DISABLE, SMALLEST_MODELS, ClaudeAdapter, CodexAdapter
+from .adapters import _CODEX_DISABLE, ClaudeAdapter, CodexAdapter, smallest_model
 
 MCP_PORT = 8788
 MCP_CONFIG = "/etc/ftccad/claude-mcp.json"
@@ -41,7 +42,7 @@ def _fixed(cli: str) -> dict[str, list[str]]:
     adapter = _adapter(cli)
     lines = {"usage": adapter.usage_command(), "version": [cli, "--version"]}
     if cli in TRIAL_CLIS:
-        lines["trial"] = adapter.command(SMALLEST_MODELS[cli], "medium", None, helpers=True)
+        lines["trial"] = adapter.command(smallest_model(cli), "medium", None, helpers=True)
     if cli == "claude":
         lines["auth-status"] = ["claude", "auth", "status"]
     else:
@@ -110,7 +111,7 @@ def extra_env(cli: str, request: list[str]) -> dict[str, str]:
     that holds them to the run's model. Call it only after build() took the request."""
     mode = request[0] if request else None
     if mode == "trial":
-        return _adapter(cli).helper_env(SMALLEST_MODELS[cli])
+        return _adapter(cli).helper_env(smallest_model(cli))
     if mode == "job" and adapters.HELPERS_ON[cli]:
         return _adapter(cli).helper_env(request[1])
     return {}

@@ -397,7 +397,7 @@ from ftccad_server import adapters as adapters_module  # noqa: E402
 from ftccad_server.adapters import (  # noqa: E402
     CAD_TOOLS, CLAUDE_BUILTIN_HELPERS, CLAUDE_HELPER_MODEL_ENV, CLAUDE_HELPER_MODEL_FORCE_ENV, CLAUDE_HELPER_TOOL,
     CLAUDE_HELPER_LIMIT_ENV, CLAUDE_HELPER_TOOL_NAMES, CODEX_ALLOWED_FEATURES,
-    CODEX_HELPER_FEATURES, CODEX_HELPER_SETTINGS, HELPERS_ON, MAX_HELPERS, SMALLEST_MODELS, claude_agents_json,
+    CODEX_HELPER_FEATURES, CODEX_HELPER_SETTINGS, HELPERS_ON, MAX_HELPERS, claude_agents_json, smallest_model,
 )
 
 CODEX_FIXTURES_PENDING = pytest.mark.skip(reason="Codex fixtures pending: recorded after the Codex tools fix")
@@ -414,7 +414,7 @@ def test_helpers_are_on_for_claude_and_off_for_codex_after_the_first_tests():
     """The first tests on the Jetson (2026-12-18, deploy/jetson/README.md): Claude Code passed; Codex's helpers
     can't be watched yet, so they stay off (spec 11.3)."""
     assert HELPERS_ON == {"claude": True, "codex": False}
-    assert MAX_HELPERS == 3 and SMALLEST_MODELS == {"claude": "haiku", "codex": "gpt-6-luna"}
+    assert MAX_HELPERS == 3 and (smallest_model("claude"), smallest_model("codex")) == ("haiku", "gpt-6-luna")
     assert CAD_TOOLS == ("read_design", "write_design", "run_design", "take_pictures")
 
 

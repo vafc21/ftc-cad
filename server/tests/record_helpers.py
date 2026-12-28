@@ -21,11 +21,11 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from ftccad_server.adapters import SMALLEST_MODELS, ClaudeAdapter, CodexAdapter, claude_mcp_config, stdin_text
+from ftccad_server.adapters import ClaudeAdapter, CodexAdapter, claude_mcp_config, smallest_model, stdin_text
+from ftccad_server.doctor import other_model as model_of_another_line
 from ftccad_server.launch import lines, local_launcher
 
 FIXTURES = Path(__file__).parent / "fixtures" / "cli"
-OTHER_MODELS = {"claude": "sonnet", "codex": "gpt-6.1-terra"}
 FIRST_WORD, SECOND_WORD = "maple-5e1f0a", "harbor-8c2d4b"
 LIMIT_S = 600
 
@@ -112,7 +112,7 @@ async def record(cli: str, other_model: bool) -> list[str]:
             adapter = ClaudeAdapter(str(config))
         else:
             adapter = CodexAdapter(port)
-        model = SMALLEST_MODELS[cli]
+        model = smallest_model(cli)
         job_id = str(uuid.uuid4())
 
         async def on_wait(waiting: bool) -> None:
@@ -123,7 +123,7 @@ async def record(cli: str, other_model: bool) -> list[str]:
                          draft=design, verified_source=None, report=None, on_wait=on_wait)
         laptop.words[job_id] = SECOND_WORD
         token = tools.open(ctx)
-        asked = f" on the model {OTHER_MODELS[cli]}" if other_model else ""
+        asked = f" on the model {model_of_another_line(cli)}" if other_model else ""
         message = stdin_text(PROMPT.format(model=asked), "", first=False)
         env = {**adapter.env(token), **adapter.helper_env(model)}   # as run-cli gives it
         process = await local_launcher(job_id, cli, adapter.command(model, "medium", None, helpers=True), env)

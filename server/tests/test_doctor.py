@@ -971,3 +971,72 @@ async def test_live_and_trial_need_the_port_of_our_tools(setup, monkeypatch):
         for checks in (await live("doctor_check", port=port), await trial(monkeypatch, port=port)):
             assert [c.status for c in checks] == ["fail"]
             assert "Stop the server first: sudo systemctl stop ftccad-server" in checks[0].text
+
+
+# ---- one program only, and one tiny request on a named model (update.py uses both) ----
+
+async def test_one_program_is_checked_without_the_other(setup):
+    del setup["adapters"]["codex"]
+    programs = Programs(codex=PermissionError("Codex is not asked"))
+    checks = await check(setup, programs)
+    assert failed(checks) == {} and not [c for c in checks if "Codex" in c.name or "GPT" in c.name]
+    port = free_port()
+    adapters = {"claude": fake_adapters("doctor_check", port)["claude"]}
+    checks = await doctor.live_checks({"FTCCAD_MCP_PORT": str(port)}, adapters, local_launcher, wait_s=0.3)
+    assert {c.name.split()[0] for c in checks} == {"Claude"} and failed(checks) == {}
+
+
+async def tried(mode, *models, live=False, launch=local_launcher):
+    port = free_port()
+    env, adapters = {"FTCCAD_MCP_PORT": str(port)}, fake_adapters(mode, port)
+    if live:
+        return await doctor.live_checks(env, adapters, launch, 0.3, models)
+    return await doctor.try_checks(env, adapters, launch, models)
+
+
+async def test_a_named_model_gets_one_request_that_goes_through_our_tools():
+    started = []
+
+    async def launch(job_id, cli, argv, env):
+        started.append((cli, argv))
+        return await local_launcher(job_id, cli, argv, env)
+
+    checks = await tried("doctor_check", "opus", "gpt-6.2-sol", launch=launch)
+    assert checks == [Check("Claude Opus 5.6 works", "ok", "It read the design through our tools, and used nothing else."),
+                      Check("GPT-6.2 Sol works", "ok", "It read the design through our tools, and used nothing else.")]
+    assert [cli for cli, _ in started] == ["claude", "codex"]
+    assert "opus" in started[0][1] and "gpt-6.2-sol" in started[1][1]
+
+
+async def test_with_live_the_named_models_come_after_the_other_checks():
+    checks = await tried("doctor_check", "sonnet", live=True)
+    assert len(checks) == 11 and failed(checks) == {}
+    assert checks[-1].name == "Claude Sonnet 5.6 works"
+
+
+async def test_another_model_than_the_label_says_fails():
+    [check] = await tried("doctor_older_opus", "opus")
+    assert check == Check("Claude Opus 5.6 works", "fail", "Claude Opus 5.5 answered instead.")
+
+
+@pytest.mark.parametrize("mode, said", [
+    ("bad_model", "Claude Code stopped with: There's an issue with the selected model."),
+    ("login", "Claude Code stopped with: Not logged in"),
+    ("doctor_shell", "Not locked down: it used Bash."),
+    ("answer_only", "It did not give back what our read_design tool holds."),
+    ("silent_exit", "Claude Code ended without finishing (exit code "),
+])
+async def test_a_model_that_does_not_work_fails_with_the_reason(mode, said):
+    [check] = await tried(mode, "opus")
+    assert (check.name, check.status) == ("Claude Opus 5.6 works", "fail") and check.text.startswith(said), check.text
+
+
+async def test_trying_a_model_needs_the_port_of_our_tools():
+    import socket
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        [check] = await doctor.try_checks({"FTCCAD_MCP_PORT": str(port)}, fake_adapters("doctor_check", port),
+                                          local_launcher, ["opus"])
+    assert check.status == "fail" and "Stop the server first: sudo systemctl stop ftccad-server" in check.text
