@@ -8,7 +8,7 @@ import { EMPTY_ROBOT, writeRobot } from "../lib/robot";
 import type { RobotEditor } from "./robot";
 
 /** Why nothing can be changed in a project that isn't made yet. */
-export const OPENING = "You can change the robot once its file is open.";
+export const OPENING = "You can change and export the robot once its file is open.";
 
 /** A robot whose files are still being opened. */
 export interface Draft {

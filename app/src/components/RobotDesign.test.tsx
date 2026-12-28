@@ -226,6 +226,20 @@ test("the progress bar shows until the 3D view has placed every item", async () 
   expect(document.querySelector(".progress")).toBeNull();
 });
 
+test("in a narrow window a press on an item picks it: no row moves under the mouse", async () => {
+  await page.viewport(720, 420);
+  const items = [robot, ...["Motor mount", "Scan of the claw"].map((name, i) => ({ ...robot, id: `cccccccc-cccc-4ccc-8ccc-cccccccccc0${i}0`.slice(0, 36), name }))];
+  const editor = fakeEditor({ doc: { robot: 1, items }, views: Object.fromEntries(items.map(({ id }) => [id, shown[robot.id]])) });
+  await render(editor);
+  for (const { id, name } of items) {
+    await page.getByRole("button", { name: `${name} · 570 x 446 x 376 mm` }).click();
+    expect(editor.pick).toHaveBeenLastCalledWith(id);
+  }
+  // With the keyboard, the sizes show: nothing is being pressed.
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByText("570 x 446 x 376 mm").first()).toBeVisible();
+});
+
 // ---- Import ----
 
 const STEP_PATH = "C:\\robots\\Robot 12-20-26.step";

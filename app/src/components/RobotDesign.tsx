@@ -128,7 +128,9 @@ export const RobotDesign = memo(function RobotDesign({
   // Rust exports what showing each item made: its converted file, or its placed subsystem.
   const whyNotExport =
     doc.items.length === 0
-      ? "There is nothing to export."
+      ? isImporting && why !== null
+        ? why // a new robot whose file is still opening: one reason for everything
+        : "There is nothing to export."
       : doc.items.some((item) => views[item.id]?.step !== "shown")
         ? "Wait until every part of the robot is shown, then export again."
         : leftOut.length === doc.items.length
@@ -227,7 +229,7 @@ export const RobotDesign = memo(function RobotDesign({
           type="button"
           ref={exportButton}
           className={isChanged ? undefined : "primary"}
-          {...greyed(cannotExport, isExporting ? EXPORTING_ID : WHY_NOT_EXPORT_ID)}
+          {...greyed(cannotExport, isExporting ? EXPORTING_ID : whyNotExport === why ? WHY_ID : WHY_NOT_EXPORT_ID)}
           onClick={() => !cannotExport && setIsAskingExport(true)}
         >
           <Icon name="export" />Export STEP
@@ -256,7 +258,7 @@ export const RobotDesign = memo(function RobotDesign({
               {why}
             </p>
           )}
-          {whyNotExport && !isExporting && (
+          {whyNotExport && whyNotExport !== why && !isExporting && (
             <p className="why" id={WHY_NOT_EXPORT_ID}>
               {whyNotExport}
             </p>
@@ -322,7 +324,7 @@ export const RobotDesign = memo(function RobotDesign({
               </button>
             )}
             {shownNotice.readIn && mayChange && (
-              <button type="button" onClick={() => void editor.readIn(shownNotice.readIn!.id, shownNotice.readIn!.unit).catch(report)}>
+              <button type="button" className="read-in" onClick={() => void editor.readIn(shownNotice.readIn!.id, shownNotice.readIn!.unit).catch(report)}>
                 {shownNotice.readIn.label}
               </button>
             )}

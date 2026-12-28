@@ -1003,7 +1003,9 @@ test("Start from a CAD file opens the file on a robot's screen at once, and make
   await expect.element(page.getByText(/^Copying the file · \d:\d\d$/)).toBeVisible();
   expect(importRobotFile).toHaveBeenCalledExactlyOnceWith({ path: ROBOT_PATH });
   // Nothing can be changed yet, with the reason, and the chat of the project before it is gone.
-  await expect.element(robotMain.getByRole("button", { name: "Add a subsystem" })).toHaveAccessibleDescription("You can change the robot once its file is open.");
+  await expect.element(robotMain.getByRole("button", { name: "Add a subsystem" })).toHaveAccessibleDescription("You can change and export the robot once its file is open.");
+  await expect.element(exportButton).toHaveAccessibleDescription("You can change and export the robot once its file is open."); // said once for all
+  expect(page.getByText("There is nothing to export.").query()).toBeNull();
   await expect.element(page.getByText("The assistant can't change a robot yet.")).toBeVisible();
   expect(madeRobot()).toBeUndefined(); // it could still fail or be cancelled
 

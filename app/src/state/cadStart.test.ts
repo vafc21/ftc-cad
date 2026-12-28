@@ -147,5 +147,5 @@ test("one at a time, and only for those who may", async () => {
   void start.from(["/robots/arm.step"]);
   await start.from(["/robots/claw.step"]);
   expect(state()).toMatchObject({ draft: { name: "arm" }, said: { text: 'Wait until "arm" is open.', isProblem: true } });
-  expect(OPENING).toBe("You can change the robot once its file is open.");
+  expect(OPENING).toBe("You can change and export the robot once its file is open.");
 });

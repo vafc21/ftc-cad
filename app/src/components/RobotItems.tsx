@@ -94,7 +94,7 @@ export function RobotItems({ name, items, views, refused, projects, picked, why,
                   <span className="dimensions">
                     <span className="for-readers"> · </span>
                     {sides(size)} mm
-                    {view?.step === "shown" && view.report && isMesh(view.report) && " · mesh"}
+                    {view?.step === "shown" && view.report && isMesh(view.report) && <span className="mesh"> · mesh</span>}
                   </span>
                 )}
               </button>

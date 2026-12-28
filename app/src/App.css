@@ -486,9 +486,13 @@ details[open] > summary .i-next { rotate: 90deg; }
 .message .line { display: inline; font-weight: 600; }
 /* A CAD file being imported: under the 3D view, as messages are, so it covers neither the items nor At. */
 .message.importing { flex-wrap: wrap; gap: 4px 12px; }
-.importing p:first-child { font-weight: 600; font-variant-numeric: tabular-nums; }
+.importing p:first-child { flex: 1 0 auto; max-width: 100%; font-weight: 600; font-variant-numeric: tabular-nums; }
 .message.importing .quiet { flex: 1 1 200px; font-size: 12px; }
 .message.importing button { margin-left: auto; }
+/* In a narrow window its button goes under the words, which keeps them short and the view high. */
+.message:has(.read-in) { flex-wrap: wrap; row-gap: 6px; }
+.message:has(.read-in) > p { flex: 1 1 220px; }
+.message .read-in { margin-left: auto; }
 /* How a start from a CAD file ended: over the view, as no project may be open. */
 .start-said {
   grid-area: middle;
@@ -1329,7 +1333,9 @@ p.code-shown { text-align: center; }
   .parts[open] { min-width: 146px; }
   /* A single tab stop for scrolling the list. Reveal all measurements together. */
   .parts[open]:focus-within { max-width: min(46%, 300px); }
-  .parts:not(:focus-within) .dimensions {
+  /* In a robot's list only for the keyboard: a press moves the focus too, and rows that grow then would slide away
+     under the mouse before it is let go. */
+  .parts:not(:focus-within) .dimensions, .parts.items:not(:has(:focus-visible)) .dimensions {
     position: absolute;
     inset: 0;
     padding: 0;
@@ -1503,7 +1509,10 @@ p.code-shown { text-align: center; }
 .items .item:focus-visible { outline-offset: -2px; }
 .items .item[aria-pressed="true"] { background: var(--control); font-weight: 650; }
 .items .item .icon { color: var(--quiet); }
-.items .item .name { min-width: 0; overflow-wrap: anywhere; }
+/* The size goes under the name rather than break it in the middle of a word. */
+.items .item { flex-wrap: wrap; row-gap: 0; }
+.items .item .name { flex: 1 1 84px; min-width: 0; overflow-wrap: anywhere; }
+.items .item .mesh { white-space: nowrap; }
 .items .item .dimensions { font-weight: 400; }
 .item-state {
   display: flex;
