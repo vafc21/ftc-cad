@@ -140,8 +140,10 @@ if [ -e "$MODELS_STATE/switch.json" ] || [ -e "$MODELS_STATE/start.json" ]; then
     fi
 fi
 if [ $PLAN = 0 ] && [ -d "$MODELS_STATE" ]; then
+    (umask 077 && : >>"$MODELS_STATE/lock")
     exec 9>"$MODELS_STATE/lock"
     flock -n 9 || die "an update of the models is being checked now; nothing was changed. Try again in about 10 minutes."
+    chmod 0600 "$MODELS_STATE/lock" # one from before too: whoever can read it could hold the lock
 fi
 WORK= # the downloads and other temporary files; gone when install.sh ends, however it ends
 if [ $PLAN = 0 ]; then

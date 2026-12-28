@@ -75,9 +75,11 @@ class Locked(Exception):
 
 @contextlib.contextmanager
 def lock(places: Places) -> Iterator[None]:
-    """One update at a time. install.sh takes the same lock. It goes with its process, however that ends."""
+    """One update at a time. install.sh takes the same lock. It goes with its process, however that ends. Only root may
+    open the file: whoever can read it can hold the lock, and the server does not start while it is held."""
     places.state.mkdir(mode=0o755, exist_ok=True)
-    with open(places.state / "lock", "w") as file:
+    with open(os.open(places.state / "lock", os.O_WRONLY | os.O_CREAT, 0o600), "w") as file:
+        os.fchmod(file.fileno(), 0o600)   # also one that was there before
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

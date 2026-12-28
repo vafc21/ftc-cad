@@ -559,6 +559,16 @@ def test_after_a_power_cut_a_server_that_was_stopped_by_hand_since_stays_stopped
     assert jetson.update() == 0 and jetson.server == "inactive" and jetson.nothing_is_left()
 
 
+def test_only_root_can_open_the_lock(jetson):
+    """Whoever can open it, if only to read, can hold it: that stopped updates, installs and a start of the server."""
+    lock_file = jetson.file("state/lock")
+    for made_before in (False, True):
+        if made_before:
+            lock_file.chmod(0o644)
+        assert jetson.command("--nightly").returncode == 0
+        assert lock_file.stat().st_mode & 0o777 == 0o600
+
+
 def test_two_updates_do_not_run_at_once(jetson):
     with open(jetson.file("state/lock"), "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)

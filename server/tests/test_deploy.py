@@ -490,6 +490,18 @@ def test_an_install_waits_for_an_update_that_is_at_work(places, jetson):
     assert "flock -n 9" in jetson["log"].read_text()
 
 
+@pytest.mark.parametrize("before", [None, 0o644])
+def test_an_install_leaves_a_lock_that_only_root_can_open(places, jetson, before):
+    lock = places["paths"]["MODELS_STATE"] / "lock"
+    lock.parent.mkdir(parents=True)
+    if before is not None:
+        lock.touch(before)
+    (jetson["stubs"] / "flock").write_text("#!/bin/bash\nexit 0\n")
+    (jetson["stubs"] / "chmod").write_text("#!/bin/bash\nexec /bin/chmod \"$@\"\n")
+    run_install(places, jetson, root=True)
+    assert lock.stat().st_mode & 0o777 == 0o600
+
+
 @pytest.mark.parametrize("note", ["switch.json", "start.json"])
 def test_an_install_first_puts_back_an_update_that_was_cut_off(places, jetson, note):
     state, venv = places["paths"]["MODELS_STATE"], places["paths"]["OPT"] / "venv" / "bin"
