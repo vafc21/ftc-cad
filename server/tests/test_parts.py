@@ -248,6 +248,27 @@ async def test_only_so_many_parts_wait_in_line(library, site, monkeypatch):
     assert (await library.fetch(text="REV-41-1717"))["sku"] == "REV-41-1717"
 
 
+async def test_one_person_has_only_so_many_places_in_line(library, site):
+    going = asyncio.Event()
+
+    async def slow(request):
+        await going.wait()
+        return await real(request)
+    real, library._web._http = site.answer, httpx2.AsyncClient(transport=httpx2.MockTransport(slow))
+    mine = [asyncio.create_task(library.fetch(text=f"9999-0000-{n:04}", person="Ben")) for n in range(3)]
+    await asyncio.sleep(0)
+    assert await refusal(library.fetch(text="REV-31-1595", person="Ben")) == (
+        503, "The server is already bringing in 3 parts for you. Try again when one of them is here.")
+    joined = asyncio.create_task(library.fetch(text="9999-0000-0001", person="Ben"))   # one of those: no new place
+    other = asyncio.create_task(library.fetch(text="REV-31-1595", person="Noa"))
+    await asyncio.sleep(0)
+    assert not joined.done() and not other.done()
+    going.set()
+    assert (await other)["name"] == "Control Hub"
+    await asyncio.gather(*mine, joined, return_exceptions=True)
+    assert (await library.fetch(text="REV-41-1717", person="Ben"))["sku"] == "REV-41-1717"   # the places are free again
+
+
 async def test_a_part_that_goes_from_the_list_while_it_waits_is_no_such_part(library, site):
     asking = asyncio.create_task(library.fetch(key="rev:rev-21-2807"))
     await asyncio.sleep(0)
@@ -384,6 +405,31 @@ async def test_a_vendor_that_asks_for_quiet(library, site):
     site.answers[CHANNEL] = (429, {"retry-after": "20000"})
     site.now += 60
     assert (await refusal(library.fetch(key=KEY)))[1].endswith("Try again in 6 hours.")
+
+
+@pytest.mark.parametrize("typed", ["gobilda.com/.git/config", "9999-0000-0001"])
+async def test_a_typed_address_that_is_refused_closes_only_itself(library, site, typed):
+    """A website's guard answers 403 for an address that looks like an attack, whoever asks. It says nothing of others."""
+    address = f"{G}/.git/config/" if "git" in typed else f"{G}/content/step_files/9999-0000-0001.zip"
+    site.answers[address] = 403
+    refused = (502, "goBILDA refused this address. Check the part number or the link.")
+    assert await refusal(library.fetch(text=typed)) == refused
+    assert await library.fetch(key=KEY) == CHANNEL_PART
+    assert await refusal(library.fetch(text=typed)) == refused and urls(site).count(address) == 1
+    site.now += 3600   # after an hour it may be asked for again
+    await refusal(library.fetch(text=typed))
+    assert urls(site).count(address) == 2
+
+
+async def test_a_refusal_of_a_known_part_or_a_list_still_gives_the_shop_its_hour(library, site):
+    site.answers[CHANNEL] = 403
+    waits = (503, "goBILDA asked the server to wait. Try again in 60 minutes.")
+    assert await refusal(library.fetch(text=CHANNEL)) == waits        # typed, but a part of the list
+    assert await refusal(library.fetch(text="9999-0000-0001")) == waits
+    site.answers[LISTS[2]] = 403
+    site.now += timedelta(days=8).total_seconds()
+    await library.keep_up()
+    assert (await refusal(library.fetch(text="REV-31-1595")))[0] == 503
 
 
 @pytest.mark.parametrize("sent, status, sentence", [

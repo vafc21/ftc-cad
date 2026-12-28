@@ -3,6 +3,7 @@ upkeep, its backup, and that no test and no server on a desk ever asks the vendo
 import asyncio
 import hashlib
 import sqlite3
+from datetime import UTC, datetime
 
 import httpx2
 import pytest
@@ -77,6 +78,20 @@ async def test_two_laptops_at_once_cause_one_download(api, site):   # noqa: F811
     first, second = await asyncio.gather(fetch(api, text="REV-31-1595"), fetch(api, laptop="desk", text=HUB))
     assert first.json() == second.json() and first.json()["files"][0]["file"] == hashlib.sha256(OTHER).hexdigest()
     assert [url for _, url in site.asked] == [HUB, HUB_STEP]
+
+
+async def test_places_in_line_count_for_each_person_not_each_laptop(api, monkeypatch):
+    asked = []
+
+    async def fetch_as(key, text, person):
+        asked.append(person)
+        return {}
+    monkeypatch.setattr(api.app.state.parts, "fetch", fetch_as)
+    person(api, "Ada", "mentor", laptop="ada")
+    for laptop in ("builder", "ada", "builder"):
+        assert (await fetch(api, laptop, text="REV-31-1595")).status_code == 200
+    ids = {who["name"]: who["id"] for who in api.store.team(datetime.now(UTC))}
+    assert asked == [ids["Ben"], ids["Ada"], ids["Ben"]]
 
 
 async def test_fetching_needs_the_right_to_keep_a_version(api, site):   # noqa: F811

@@ -25,7 +25,7 @@ from .files import FULL, FileRefused, FileStore
 from .part_files import NotStep, TooBig, steps_in
 from .part_search import Entry, search
 from .parts_db import PARTS_DB_NAME, Kept, Part, PartsDb
-from .vendor_web import NoAnswer, NotThere, Quiet, VendorWeb
+from .vendor_web import NoAnswer, NotThere, Quiet, Refused, VendorWeb
 from .vendors import (
     REV, VENDORS, Asked, Listed, Page, Vendor, key_of, listed, page_address, read_asked, read_page, read_sitemap,
     step_addresses,
@@ -36,6 +36,7 @@ log = logging.getLogger(__name__)
 WAIT_S = 85                             # how long a laptop waits for a part; the download goes on after that
 MAX_FILES = 6                           # of one page at once: 10 s apart, they fit in that time
 MAX_IN_LINE = 10                        # parts being brought in or waiting for it, of all laptops
+MAX_EACH = 3                            # of these, asked for by one person: nobody fills the line for all
 NO_STEP_FOR = timedelta(days=1)         # a part without a STEP file is not asked for again
 LIST_EVERY = timedelta(days=7)
 LIST_RETRY = timedelta(hours=1)         # after a failed list; twice as long each time, up to a day
@@ -73,6 +74,7 @@ class PartLibrary:
         self._files, self._now = files, now
         self._web = VendorWeb(self.db, transport, now, sleep) if transport is not None else None
         self._bringing: dict[str, asyncio.Task[str]] = {}   # what is being brought in: the task gives the part's key
+        self._asked_by: dict[str, str | None] = {}          # and who asked for it first
         self._one_at_a_time = {vendor: asyncio.Lock() for vendor in VENDORS}
         self._reloading = asyncio.Lock()
         self.db.forget_files(files.has)
@@ -103,8 +105,9 @@ class PartLibrary:
         return {"results": [_shown(self._parts[key.casefold()]) for key in keys[:limit]], "total": len(keys),
                 "catalogue": self._catalogue}
 
-    async def fetch(self, key: str | None = None, text: str | None = None) -> dict:
-        """POST /parts/fetch: the part with its files. Raises PartRefused, or FileRefused on a full disk."""
+    async def fetch(self, key: str | None = None, text: str | None = None, person: str | None = None) -> dict:
+        """POST /parts/fetch: the part with its files. `person`: the id of who asks. Raises PartRefused, or FileRefused
+        on a full disk."""
         vendor, part, sku, slug = self._named(key, text)
         if part is not None and part.files:
             return _shown(part)
@@ -114,8 +117,12 @@ class PartLibrary:
         task = self._bringing.get(name)
         if task is None and len(self._bringing) >= MAX_IN_LINE:
             raise PartRefused(503, "The server is bringing in other parts. Try again in a minute.")
+        if task is None and list(self._asked_by.values()).count(person) >= MAX_EACH:
+            raise PartRefused(503, f"The server is already bringing in {MAX_EACH} parts for you. Try again when one of "
+                                   "them is here.")
         if task is None:   # its own task: it goes on if this laptop leaves, and the next one to ask joins it
             task = self._bringing[name] = asyncio.create_task(self._bring(vendor, part, sku, slug))
+            self._asked_by[name] = person
             task.add_done_callback(lambda done: self._brought(name, done))
         done, _ = await asyncio.wait({task}, timeout=WAIT_S)
         if task.cancelled():
@@ -153,6 +160,7 @@ class PartLibrary:
 
     def _brought(self, name: str, task: asyncio.Task[str]) -> None:
         self._bringing.pop(name, None)
+        self._asked_by.pop(name, None)
         if not task.cancelled() and (error := task.exception()) is not None:   # read here, as nobody may be waiting
             if not isinstance(error, (PartRefused, FileRefused)):
                 log.error("a part could not be brought in", exc_info=error)
@@ -174,6 +182,8 @@ class PartLibrary:
                 raise _none_such(vendor) from None
             except NoAnswer:
                 raise _silent(vendor) from None
+            except Refused:
+                raise PartRefused(502, f"{vendor.label} refused this address. Check the part number or the link.") from None
             except Quiet as quiet:
                 raise PartRefused(503, f"{vendor.label} asked the server to wait. "
                                        f"Try again in {_time(quiet.seconds)}.") from None
@@ -190,7 +200,7 @@ class PartLibrary:
     async def _bring_files(self, vendor: Vendor, part: Part | None, sku: str | None, slug: str | None) -> Part:
         if part is None and slug is not None:
             new = listed(vendor, page_address(vendor, slug))
-            read = await self._page(vendor, new.url) if new else Page()
+            read = await self._page(vendor, new.url, typed=True) if new else Page()
             if read.name is None:
                 raise NotThere
             self.db.add(vendor.id, new)
@@ -211,7 +221,7 @@ class PartLibrary:
         given = part.steps if part else []
         kept = [file for url in given for file in await self._file(vendor, url, usual=False)]
         for url in step_addresses(vendor, sku) if sku and not kept else ():
-            if url not in given and (kept := await self._file(vendor, url, usual=True)):
+            if url not in given and (kept := await self._file(vendor, url, usual=True, typed=part is None)):
                 break
         if not kept:
             if part is None:
@@ -234,18 +244,19 @@ class PartLibrary:
         numbers = {part.steps[0]: part.sku for part in self._parts.values() if part.on_page and len(part.steps) == 1}
         return next((numbers[url] for url in urls if numbers.get(url)), None)
 
-    async def _page(self, vendor: Vendor, url: str) -> Page:
-        return await to_thread.run_sync(read_page, vendor, await self._web.page(vendor, url))
+    async def _page(self, vendor: Vendor, url: str, typed: bool = False) -> Page:
+        return await to_thread.run_sync(read_page, vendor, await self._web.page(vendor, url, typed))
 
-    async def _file(self, vendor: Vendor, url: str, usual: bool) -> list[Kept]:
+    async def _file(self, vendor: Vendor, url: str, usual: bool, typed: bool = False) -> list[Kept]:
         """The STEP files at an address, now in the file store; none if there is nothing. `usual`: the address is
-        where the file should be, not one the vendor gave, so a page that says "not found" means nothing there."""
+        where the file should be, not one the vendor gave, so a page that says "not found" means nothing there.
+        `typed`: it is made of a number that someone typed and nothing here knows (vendor_web.page)."""
         before = self.db.files_from(url)
         if before and all(self._files.has(file.sha256) for file in before):
             return before
         download = self.folder / f".{uuid.uuid4()}.part"
         try:
-            await self._web.file(vendor, url, download)
+            await self._web.file(vendor, url, download, typed)
             found = await to_thread.run_sync(steps_in, download, url.rpartition("/")[2])
             for step in found:
                 if not self._files.has(step.sha256):

@@ -613,7 +613,7 @@ def _add_part_routes(app: FastAPI, parts: PartLibrary) -> None:
         position = request.state.caller.position
         if not people.may(position, "keep"):
             raise _Refused(BRING_PARTS.format(people.SCREEN_WORDS[position]))
-        return await parts.fetch(body.key, body.text)
+        return await parts.fetch(body.key, body.text, request.state.caller.person_id)
 
 
 class _Refused(HTTPException):
